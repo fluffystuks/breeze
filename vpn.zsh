@@ -73,15 +73,87 @@ _vpn_update_cfg() {
     done
   fi
 
-  if [ "$ok" != "1" ]; then
-    echo "Ошибка: сервер не вернул Clash/mihomo YAML (возможно, это V2Ray/base64 или таймаут)."
-    head -c 160 "$tmp_raw" 2>/dev/null; echo ""
-    rm -f "$tmp_raw"
-    return 1
-  fi
-
   local tmp_new
   tmp_new="$(mktemp /tmp/mihomo_new.XXXXXX)"
+
+  if [ "$ok" != "1" ]; then
+    local is_uri="0"
+    if grep -qE '^(vless|vmess|trojan|ss|ssr|hy2|hysteria2|tuic)://' "$tmp_raw" 2>/dev/null; then
+      is_uri="1"
+    elif base64 -d < "$tmp_raw" 2>/dev/null | grep -qE '^(vless|vmess|trojan|ss|ssr|hy2|hysteria2|tuic)://' || base64 -D < "$tmp_raw" 2>/dev/null | grep -qE '^(vless|vmess|trojan|ss|ssr|hy2|hysteria2|tuic)://'; then
+      is_uri="1"
+    fi
+
+    if [ "$is_uri" != "1" ]; then
+      echo "Ошибка: сервер не вернул ни Clash YAML, ни V2Ray/base64 подписку."
+      head -c 160 "$tmp_raw" 2>/dev/null; echo ""
+      rm -f "$tmp_raw" "$tmp_new"
+      return 1
+    fi
+
+    echo "Обнаружена V2Ray/base64 подписка — создаю лёгкий Clash-конфиг..."
+    if [ "$os" = "Linux" ]; then
+      sudo install -m 600 "$tmp_raw" "$cfg_dir/sub.txt"
+    else
+      cp "$tmp_raw" "$cfg_dir/sub.txt"
+      chmod 600 "$cfg_dir/sub.txt"
+    fi
+    rm -f "$tmp_raw"
+
+    cat <<'EOF' > "$tmp_new"
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: error
+ipv6: false
+find-process-mode: off
+geodata-loader: memconservative
+external-controller: 127.0.0.1:9090
+external-controller-cors:
+  allow-origins:
+    - "*"
+  allow-private-network: true
+external-ui: ui
+external-ui-url: "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip"
+tun:
+  enable: true
+  stack: mixed
+  dns-hijack:
+    - any:53
+  auto-route: true
+  auto-detect-interface: true
+  strict-route: false
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  nameserver:
+    - 1.1.1.1
+    - 8.8.8.8
+proxy-providers:
+  sub:
+    type: file
+    path: ./sub.txt
+    health-check:
+      enable: true
+      url: https://www.gstatic.com/generate_204
+      interval: 300
+      lazy: true
+proxy-groups:
+  - name: PROXY
+    type: select
+    use:
+      - sub
+rules:
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - DOMAIN-SUFFIX,ru,DIRECT
+  - MATCH,PROXY
+EOF
+  else
   local has_cors="0"
   grep -q '^external-controller-cors:' "$tmp_raw" && has_cors="1"
   local has_ec="0"
@@ -133,6 +205,7 @@ _vpn_update_cfg() {
     { print }
   ' "$tmp_raw" > "$tmp_new"
   rm -f "$tmp_raw"
+  fi
 
   echo "Проверяю конфиг через mihomo -t..."
   if ! "$mihomo_bin" -t -f "$tmp_new" -d "$cfg_dir"; then

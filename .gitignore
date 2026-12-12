@@ -6,3 +6,4 @@ config.yaml.new
 .DS_Store
 __pycache__/
 *.pyc
+sub.txt

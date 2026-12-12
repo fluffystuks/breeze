@@ -65,44 +65,117 @@ function Update-MihomoConfig {
     }
 
     if ($text -notmatch "proxies:" -and $text -notmatch "proxy-providers:") {
-        $preview = $text.Substring(0, [Math]::Min(160, $text.Length)).Replace("`r", "").Replace("`n", " ")
-        Write-Host "Ошибка: сервер вернул не Clash/mihomo YAML (возможно, это V2Ray/base64 или HTML):" -ForegroundColor Red
-        Write-Host "  $preview" -ForegroundColor DarkGray
-        return $false
-    }
+        # Check if response is plain or base64-encoded V2Ray/Happ URI list (vless://, trojan://, etc.)
+        $isUriList = ($text -match "(?m)^(vless|vmess|trojan|ss|ssr|hy2|hysteria2|tuic)://")
+        if (-not $isUriList) {
+            try {
+                $b64 = $text.Trim() -replace "\s", ""
+                $pad = $b64.Length % 4
+                if ($pad -gt 0) { $b64 += "=" * (4 - $pad) }
+                $decoded = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($b64))
+                if ($decoded -match "(?m)^(vless|vmess|trojan|ss|ssr|hy2|hysteria2|tuic)://") {
+                    $isUriList = $true
+                }
+            } catch {}
+        }
 
-    $text = [regex]::Replace($text, "(?m)^unified-delay:\s*\S+", "unified-delay: false")
-    $text = [regex]::Replace($text, "(?m)^log-level:\s*\S+", "log-level: error")
-    $text = [regex]::Replace($text, "(?m)^tcp-concurrent:\s*\S+", "tcp-concurrent: false")
+        if (-not $isUriList) {
+            $preview = $text.Substring(0, [Math]::Min(160, $text.Length)).Replace("`r", "").Replace("`n", " ")
+            Write-Host "Ошибка: сервер вернул неизвестный формат (не Clash YAML и не V2Ray/base64):" -ForegroundColor Red
+            Write-Host "  $preview" -ForegroundColor DarkGray
+            return $false
+        }
 
-    foreach ($k in @("external-ui", "external-ui-url", "find-process-mode", "geodata-loader")) {
-        $text = [regex]::Replace($text, "(?m)^${k}:.*\r?\n?", "")
-    }
-
-    $extraLines = @(
-        "external-ui: ui",
-        'external-ui-url: "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip"',
-        "find-process-mode: off",
-        "geodata-loader: memconservative"
-    )
-    if ($text -notmatch "(?m)^external-controller-cors:") {
-        $extraLines = @(
-            "external-controller-cors:",
-            "  allow-origins:",
-            '    - "*"',
-            "  allow-private-network: true"
-        ) + $extraLines
-    }
-    $extra = $extraLines -join "`n"
-
-    if ($text -match "(?m)^external-controller:") {
-        $text = [regex]::Replace($text, "(?m)^(external-controller:\s*.*)$", "`$1`n$extra", 1)
+        Write-Host "Обнаружена V2Ray/base64 подписка — создаю лёгкий Clash-конфиг..." -ForegroundColor Cyan
+        $SubFile = Join-Path $MihomoDir "sub.txt"
+        [System.IO.File]::WriteAllText($SubFile, $text.Trim() + "`n", [System.Text.UTF8Encoding]::new($false))
+        $text = @"
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: error
+ipv6: false
+find-process-mode: off
+geodata-loader: memconservative
+external-controller: 127.0.0.1:9090
+external-controller-cors:
+  allow-origins:
+    - "*"
+  allow-private-network: true
+external-ui: ui
+external-ui-url: "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip"
+tun:
+  enable: true
+  stack: mixed
+  dns-hijack:
+    - any:53
+  auto-route: true
+  auto-detect-interface: true
+  strict-route: false
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  nameserver:
+    - 1.1.1.1
+    - 8.8.8.8
+proxy-providers:
+  sub:
+    type: file
+    path: ./sub.txt
+    health-check:
+      enable: true
+      url: https://www.gstatic.com/generate_204
+      interval: 300
+      lazy: true
+proxy-groups:
+  - name: PROXY
+    type: select
+    use:
+      - sub
+rules:
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - DOMAIN-SUFFIX,ru,DIRECT
+  - MATCH,PROXY
+"@
     } else {
-        $text = "external-controller: 127.0.0.1:9090`n$extra`n$text"
-    }
+        $text = [regex]::Replace($text, "(?m)^unified-delay:\s*\S+", "unified-delay: false")
+        $text = [regex]::Replace($text, "(?m)^log-level:\s*\S+", "log-level: error")
+        $text = [regex]::Replace($text, "(?m)^tcp-concurrent:\s*\S+", "tcp-concurrent: false")
 
-    $text = [regex]::Replace($text, "(?m)(^tun:\r?\n\s+enable:\s*)\S+", "`${1}true", 1)
-    $text = [regex]::Replace($text, "(?m)(^sniffer:\r?\n\s+enable:\s*)\S+", "`${1}false", 1)
+        foreach ($k in @("external-ui", "external-ui-url", "find-process-mode", "geodata-loader")) {
+            $text = [regex]::Replace($text, "(?m)^${k}:.*\r?\n?", "")
+        }
+
+        $extraLines = @(
+            "external-ui: ui",
+            'external-ui-url: "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip"',
+            "find-process-mode: off",
+            "geodata-loader: memconservative"
+        )
+        if ($text -notmatch "(?m)^external-controller-cors:") {
+            $extraLines = @(
+                "external-controller-cors:",
+                "  allow-origins:",
+                '    - "*"',
+                "  allow-private-network: true"
+            ) + $extraLines
+        }
+        $extra = $extraLines -join "`n"
+
+        if ($text -match "(?m)^external-controller:") {
+            $text = [regex]::Replace($text, "(?m)^(external-controller:\s*.*)$", "`$1`n$extra", 1)
+        } else {
+            $text = "external-controller: 127.0.0.1:9090`n$extra`n$text"
+        }
+
+        $text = [regex]::Replace($text, "(?m)(^tun:\r?\n\s+enable:\s*)\S+", "`${1}true", 1)
+        $text = [regex]::Replace($text, "(?m)(^sniffer:\r?\n\s+enable:\s*)\S+", "`${1}false", 1)
+    }
 
     [System.IO.File]::WriteAllText($NewCfg, $text, [System.Text.UTF8Encoding]::new($false))
 
