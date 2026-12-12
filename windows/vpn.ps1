@@ -134,6 +134,16 @@ dns:
   nameserver:
     - 1.1.1.1
     - 8.8.8.8
+sniffer:
+  enable: true
+  override-destination: true
+  sniff:
+    TLS:
+      ports: [443, 8443]
+    HTTP:
+      ports: [80, 8080-8880]
+    QUIC:
+      ports: [443, 8443]
 proxy-providers:
   sub:
     type: file
@@ -192,7 +202,7 @@ rules:
         }
 
         $text = [regex]::Replace($text, "(?m)(^tun:\r?\n\s+enable:\s*)\S+", "`${1}true", 1)
-        $text = [regex]::Replace($text, "(?m)(^sniffer:\r?\n\s+enable:\s*)\S+", "`${1}false", 1)
+        $text = [regex]::Replace($text, "(?m)(^sniffer:\r?\n\s+enable:\s*)\S+", "`${1}true", 1)
     }
 
     $CustomRulesFile = Join-Path $MihomoDir "custom-rules.txt"

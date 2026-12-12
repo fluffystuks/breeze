@@ -136,6 +136,16 @@ dns:
   nameserver:
     - 1.1.1.1
     - 8.8.8.8
+sniffer:
+  enable: true
+  override-destination: true
+  sniff:
+    TLS:
+      ports: [443, 8443]
+    HTTP:
+      ports: [80, 8080-8880]
+    QUIC:
+      ports: [443, 8443]
 proxy-providers:
   sub:
     type: file
@@ -207,7 +217,7 @@ EOF
       print; next
     }
     in_sniffer && !sniffer_done && /^[ \t]+enable:/ {
-      sub(/enable:[ \t]*[^ \t]+/, "enable: false")
+      sub(/enable:[ \t]*[^ \t]+/, "enable: true")
       sniffer_done = 1
       print; next
     }
