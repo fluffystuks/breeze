@@ -287,6 +287,9 @@ _vpn_cmd_autostart() {
           sudo plutil -replace KeepAlive -bool true "$plist" 2>/dev/null || true
         fi
         echo "Автозапуск VPN включён (launchd)"
+        if pgrep -x mihomo-tray >/dev/null 2>&1; then
+          _vpn_cmd_tray "$os" "$cfg_dir" autostart on
+        fi
         ;;
       off)
         mkdir -p "$cfg_dir"
@@ -471,12 +474,19 @@ _vpn_cmd_tray() {
       fi
       (nohup "$bin" --cfg-dir "$cfg_dir" --script "$script_path" >/dev/null 2>&1 &)
       echo "Иконка mihomo-lite запущена в Menu Bar"
+      if [ ! -f "$cfg_dir/autostart.off" ] && [ -n "$(_vpn_macos_plist)" ] && [ ! -f "$agent" ]; then
+        _vpn_cmd_tray "$os" "$cfg_dir" autostart on
+      fi
       ;;
     off)
       if pkill -x mihomo-tray 2>/dev/null; then
         echo "Иконка в Menu Bar закрыта"
       else
         echo "Иконка в Menu Bar не запущена"
+      fi
+      if [ -f "$agent" ]; then
+        launchctl unload "$agent" 2>/dev/null || true
+        rm -f "$agent"
       fi
       ;;
     status)
@@ -511,6 +521,7 @@ _vpn_cmd_tray() {
     <string>--script</string>
     <string>$script_path</string>
   </array>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><false/>
 </dict>

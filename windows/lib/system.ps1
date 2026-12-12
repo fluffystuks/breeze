@@ -193,9 +193,26 @@ function Invoke-VpnAutostart {
     $taskName = "mihomo-lite-autostart"
     switch ($sub) {
         "on" {
-            $cmd = "schtasks /Create /TN `"$taskName`" /TR `"`"$MihomoBin`" -d `"$MihomoDir`"`" /SC ONLOGON /RL HIGHEST /F"
-            Start-Process -FilePath "cmd.exe" -ArgumentList "/c $cmd" -Verb RunAs -WindowStyle Hidden -Wait
-            Write-Host "Автозапуск VPN включён (Task Scheduler: $taskName)" -ForegroundColor Green
+            $regScript = Join-Path $MihomoDir "autostart-setup.ps1"
+            New-Item -ItemType Directory -Force -Path $MihomoDir | Out-Null
+            $escBin = $MihomoBin.Replace("'", "''")
+            $escDir = $MihomoDir.Replace("'", "''")
+            $setupCode = @"
+`$action   = New-ScheduledTaskAction -Execute '$escBin' -Argument '-d "$escDir"' -WorkingDirectory '$escDir'
+`$trigger  = New-ScheduledTaskTrigger -AtLogOn
+`$trigger.Delay = 'PT5S'
+`$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable
+`$principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Highest
+Register-ScheduledTask -TaskName '$taskName' -Action `$action -Trigger `$trigger -Settings `$settings -Principal `$principal -Force | Out-Null
+"@
+            [System.IO.File]::WriteAllText($regScript, $setupCode, [System.Text.UTF8Encoding]::new($true))
+            Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$regScript`"" -Verb RunAs -WindowStyle Hidden -Wait
+            Remove-Item $regScript -Force -ErrorAction SilentlyContinue
+            Write-Host "Автозапуск VPN включён (Task Scheduler: $taskName, задержка 5с)" -ForegroundColor Green
+            $trayRunning = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*tray.ps1*" })
+            if ($trayRunning.Count -gt 0) {
+                Invoke-VpnTray -MihomoDir $MihomoDir -Arg "autostart" -Rest @("on")
+            }
         }
         "off" {
             Start-Process -FilePath "schtasks.exe" -ArgumentList "/Delete /TN `"$taskName`" /F" -Verb RunAs -WindowStyle Hidden -Wait
@@ -388,17 +405,22 @@ function Invoke-VpnTray {
             }
             Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$trayScript`" -MihomoDir `"$MihomoDir`"" -WindowStyle Hidden
             Write-Host "Иконка mihomo-lite запущена в трее" -ForegroundColor Green
+            & schtasks.exe /Query /TN "mihomo-lite-autostart" *> $null
+            if ($LASTEXITCODE -eq 0) {
+                Invoke-VpnTray -MihomoDir $MihomoDir -Arg "autostart" -Rest @("on")
+            }
         }
         "off" {
             $procs = Get-TrayProcesses
             if ($procs.Count -eq 0) {
                 Write-Host "Иконка в трее не запущена"
-                return
+            } else {
+                foreach ($p in $procs) {
+                    Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+                }
+                Write-Host "Иконка в трее закрыта"
             }
-            foreach ($p in $procs) {
-                Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
-            }
-            Write-Host "Иконка в трее закрыта"
+            Remove-ItemProperty -Path $runKey -Name $runName -ErrorAction SilentlyContinue
         }
         "status" {
             $procs = Get-TrayProcesses
@@ -418,12 +440,16 @@ function Invoke-VpnTray {
             $asSub = if ($Rest.Count -gt 0) { $Rest[0].ToLower() } else { "on" }
             switch ($asSub) {
                 "on" {
-                    $cmdVal = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$trayScript`" -MihomoDir `"$MihomoDir`""
-                    Set-ItemProperty -Path $runKey -Name $runName -Value $cmdVal
-                    Write-Host "Автозапуск иконки в трее включён" -ForegroundColor Green
+                    New-Item -ItemType Directory -Force -Path $MihomoDir | Out-Null
+                    $vbsPath = Join-Path $MihomoDir "tray-launch.vbs"
+                    $vbsCode = "CreateObject(`"WScript.Shell`").Run `"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"`"$trayScript`"`" -MihomoDir `"`"$MihomoDir`"`"`", 0, False"
+                    [System.IO.File]::WriteAllText($vbsPath, $vbsCode + "`r`n", [System.Text.Encoding]::Unicode)
+                    Set-ItemProperty -Path $runKey -Name $runName -Value "wscript.exe //B `"$vbsPath`""
+                    Write-Host "Автозапуск иконки в трее включён (асинхронно, без окна консоли)" -ForegroundColor Green
                 }
                 "off" {
                     Remove-ItemProperty -Path $runKey -Name $runName -ErrorAction SilentlyContinue
+                    Remove-Item (Join-Path $MihomoDir "tray-launch.vbs") -Force -ErrorAction SilentlyContinue
                     Write-Host "Автозапуск иконки в трее выключен"
                 }
                 default { Write-Host "Использование: vpn tray autostart <on|off>" -ForegroundColor Red }
