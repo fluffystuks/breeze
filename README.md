@@ -12,15 +12,24 @@
 
 ## Установка
 
-### macOS и Linux
+### macOS
 ```bash
 git clone https://github.com/fluffystuks/mihomo-lite.git ~/Developments/mihomo-lite
 cd ~/Developments/mihomo-lite
 chmod +x install.sh
 ./install.sh
-source ~/.zshrc   # или source ~/.bashrc на Linux
+source ~/.zshrc
 ```
-*На macOS `mihomo` ставится через Homebrew, а на Linux — автоматически скачивается последний релиз с GitHub и настраивается `systemd`-сервис `mihomo.service`.*
+
+### Linux
+```bash
+git clone https://github.com/fluffystuks/mihomo-lite.git ~/mihomo-lite
+cd ~/mihomo-lite
+chmod +x install.sh
+./install.sh
+source ~/.bashrc
+```
+*Скрипт сам скачает последний бинарник `mihomo` с GitHub и настроит `systemd`-сервис `mihomo.service`.*
 
 ### Windows (PowerShell)
 1. Скачайте `mihomo.exe` с [GitHub Releases](https://github.com/MetaCubeX/mihomo/releases) и положите в `%LOCALAPPDATA%\mihomo\mihomo.exe` (или в `PATH`).
