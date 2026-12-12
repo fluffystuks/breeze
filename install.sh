@@ -32,11 +32,12 @@ elif [ "$OS" = "Linux" ]; then
       *) echo "Неподдерживаемая архитектура: $ARCH"; exit 1 ;;
     esac
 
-    DL_URL="$(curl -fsSL https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | grep -oE "https://[^\"]+mihomo-${ASSET_ARCH}-v[0-9.]+\.gz" | head -n 1)"
-    if [ -z "$DL_URL" ]; then
-      echo "Не удалось получить ссылку на релиз mihomo. Скачайте вручную: https://github.com/MetaCubeX/mihomo/releases"
+    TAG="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/MetaCubeX/mihomo/releases/latest | awk -F/ '{print $NF}')"
+    if [ -z "$TAG" ]; then
+      echo "Не удалось получить версию mihomo. Скачайте вручную: https://github.com/MetaCubeX/mihomo/releases"
       exit 1
     fi
+    DL_URL="https://github.com/MetaCubeX/mihomo/releases/download/${TAG}/mihomo-${ASSET_ARCH}-${TAG}.gz"
 
     TMP_GZ="$(mktemp /tmp/mihomo.XXXXXX.gz)"
     curl -fsSL "$DL_URL" -o "$TMP_GZ"
