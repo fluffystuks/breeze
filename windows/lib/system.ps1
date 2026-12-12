@@ -66,6 +66,7 @@ function Invoke-VpnOn {
         }
     }
     if ($started) {
+        & ipconfig.exe /flushdns *> $null
         Write-Host "VPN ON (mihomo TUN)" -ForegroundColor Green
     } else {
         Write-Host "Ошибка: mihomo не ответил на http://127.0.0.1:9090. Проверьте конфиг: & `"$MihomoBin`" -t -d `"$MihomoDir`"" -ForegroundColor Red
@@ -79,6 +80,7 @@ function Invoke-VpnOff {
     } catch {
         Start-Process -FilePath "taskkill" -ArgumentList "/F /IM mihomo.exe" -Verb RunAs -WindowStyle Hidden -Wait
     }
+    & ipconfig.exe /flushdns *> $null
     Write-Host "VPN OFF"
 }
 

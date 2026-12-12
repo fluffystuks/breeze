@@ -106,6 +106,7 @@ function vpn {
             if (Get-Process -Name mihomo -ErrorAction SilentlyContinue) {
                 try {
                     Invoke-VpnApi -MihomoDir $MihomoDir -Path "/configs" -Method "Patch" -Body (@{ mode = $m } | ConvertTo-Json -Compress) -TimeoutSec 2 | Out-Null
+                    try { Invoke-VpnApi -MihomoDir $MihomoDir -Path "/connections" -Method "Delete" -TimeoutSec 2 | Out-Null } catch {}
                     Write-Host "Режим переключён на: $m" -ForegroundColor Green
                 } catch {
                     Write-Host "Не удалось переключить режим через API" -ForegroundColor Red
@@ -120,7 +121,7 @@ function vpn {
         "doctor"                  { Invoke-VpnDoctor -MihomoDir $MihomoDir -MihomoBin $MihomoBin -CfgPath $CfgPath }
         "ui" {
             $sec = Get-VpnSecret -MihomoDir $MihomoDir
-            $uiUrl = if ($sec) { "http://127.0.0.1:9090/ui/?hostname=127.0.0.1&port=9090&secret=$sec" } else { "http://127.0.0.1:9090/ui/" }
+            $uiUrl = if ($sec) { "http://127.0.0.1:9090/ui/#/setup?hostname=127.0.0.1&port=9090&secret=$sec&http=true" } else { "http://127.0.0.1:9090/ui/" }
             Start-Process $uiUrl
         }
         { $_ -in @("rule","rules") } { Invoke-VpnRuleCommand -MihomoDir $MihomoDir -MihomoBin $MihomoBin -Arg $Arg -Rest $Rest }

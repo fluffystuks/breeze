@@ -121,6 +121,7 @@ vpn() {
           fi
           _vpn_save_mode "$cfg_dir" "$m"
           _vpn_curl_api "$cfg_dir" -X PATCH "http://127.0.0.1:9090/configs" -H "Content-Type: application/json" -d "{\"mode\":\"$m\"}" >/dev/null
+          _vpn_curl_api "$cfg_dir" -X DELETE "http://127.0.0.1:9090/connections" >/dev/null 2>&1 || true
           echo "Режим переключён на: $m"
           ;;
         *)
@@ -137,7 +138,7 @@ vpn() {
       local sec ui_url="http://127.0.0.1:9090/ui/"
       sec="$(_vpn_get_secret "$cfg_dir")"
       if [ -n "$sec" ]; then
-        ui_url="http://127.0.0.1:9090/ui/?hostname=127.0.0.1&port=9090&secret=$sec"
+        ui_url="http://127.0.0.1:9090/ui/#/setup?hostname=127.0.0.1&port=9090&secret=$sec&http=true"
       fi
       if [ "$os" = "Darwin" ]; then
         open "$ui_url"

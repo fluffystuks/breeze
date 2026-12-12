@@ -39,19 +39,32 @@ function Invoke-VpnApi {
         [int]$TimeoutSec = 4
     )
     $sec = Get-VpnSecret -MihomoDir $MihomoDir
-    $headers = @{}
-    if ($sec) { $headers["Authorization"] = "Bearer $sec" }
-    $params = @{
-        Method     = $Method
-        Uri        = "http://127.0.0.1:9090$Path"
-        Headers    = $headers
-        TimeoutSec = $TimeoutSec
+    $req = [System.Net.HttpWebRequest]::Create("http://127.0.0.1:9090$Path")
+    $req.Method = $Method.ToUpper()
+    $req.Timeout = $TimeoutSec * 1000
+    $req.ReadWriteTimeout = $TimeoutSec * 1000
+    $req.Proxy = $null
+    if ($sec) {
+        $req.Headers.Add("Authorization", "Bearer $sec")
     }
     if ($Body) {
-        $params["Body"] = $Body
-        $params["ContentType"] = "application/json"
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($Body)
+        $req.ContentType = "application/json; charset=utf-8"
+        $req.ContentLength = $bytes.Length
+        $reqStream = $req.GetRequestStream()
+        $reqStream.Write($bytes, 0, $bytes.Length)
+        $reqStream.Close()
     }
-    return Invoke-RestMethod @params
+    $resp = $req.GetResponse()
+    try {
+        $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        $raw = $reader.ReadToEnd()
+        $reader.Close()
+    } finally {
+        $resp.Close()
+    }
+    if (-not $raw -or -not $raw.Trim()) { return $null }
+    return ($raw | ConvertFrom-Json)
 }
 
 function Invoke-MihomoReload {

@@ -57,9 +57,15 @@ struct TrayState {
 final class MihomoClient {
     let cfgDir: String
     let baseURL = "http://127.0.0.1:9090"
+    let session: URLSession
 
     init(cfgDir: String) {
         self.cfgDir = cfgDir
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        self.session = URLSession(configuration: cfg)
     }
 
     func readSecret() -> String {
@@ -115,7 +121,7 @@ final class MihomoClient {
 
         let sem = DispatchSemaphore(value: 0)
         var result: [String: Any]? = nil
-        let task = URLSession.shared.dataTask(with: req) { data, response, _ in
+        let task = session.dataTask(with: req) { data, response, _ in
             defer { sem.signal() }
             if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
                 if let data = data, !data.isEmpty,
@@ -131,7 +137,7 @@ final class MihomoClient {
         return result
     }
 
-    func fetchState() -> TrayState {
+    func fetchState(includeProxies: Bool = true, previous: TrayState? = nil) -> TrayState {
         var st = TrayState()
         guard isProcessRunning() else {
             return st
@@ -143,6 +149,13 @@ final class MihomoClient {
             return st
         }
         st.mode = (cfg["mode"] as? String ?? "rule").lowercased()
+
+        if !includeProxies, let prev = previous, !prev.resolvedServer.isEmpty {
+            st.group = prev.group
+            st.currentNode = prev.currentNode
+            st.resolvedServer = prev.resolvedServer
+            return st
+        }
 
         if let proxiesResp = requestJSON(path: "/proxies", timeout: 2.0),
            let proxies = proxiesResp["proxies"] as? [String: [String: Any]] {
@@ -243,16 +256,17 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         statusItem.menu = menu
 
-        refreshAsync()
+        refreshAsync(includeProxies: true)
         timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
-            self?.refreshAsync()
+            self?.refreshAsync(includeProxies: false)
         }
     }
 
-    func refreshAsync(completion: (() -> Void)? = nil) {
+    func refreshAsync(includeProxies: Bool = true, completion: (() -> Void)? = nil) {
+        let prev = state
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self = self else { return }
-            let newState = self.client.fetchState()
+            let newState = self.client.fetchState(includeProxies: includeProxies, previous: prev)
             DispatchQueue.main.async {
                 self.state = newState
                 self.updateIcon()
@@ -465,7 +479,8 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self = self else { return }
             self.client.saveMode(mode)
             _ = self.client.requestJSON(path: "/configs", method: "PATCH", body: ["mode": mode], timeout: 2.0)
-            self.refreshAsync()
+            _ = self.client.requestJSON(path: "/connections", method: "DELETE", timeout: 2.0)
+            self.refreshAsync(includeProxies: false)
         }
     }
 
@@ -476,7 +491,8 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self = self else { return }
             let enc = group.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? group
             _ = self.client.requestJSON(path: "/proxies/\(enc)", method: "PUT", body: ["name": node], timeout: 3.0)
-            self.refreshAsync()
+            _ = self.client.requestJSON(path: "/connections", method: "DELETE", timeout: 2.0)
+            self.refreshAsync(includeProxies: true)
         }
     }
 
@@ -501,7 +517,7 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let sec = client.readSecret()
         let urlStr = sec.isEmpty
             ? "http://127.0.0.1:9090/ui/"
-            : "http://127.0.0.1:9090/ui/?hostname=127.0.0.1&port=9090&secret=\(sec)"
+            : "http://127.0.0.1:9090/ui/#/setup?hostname=127.0.0.1&port=9090&secret=\(sec)&http=true"
         if let url = URL(string: urlStr) {
             NSWorkspace.shared.open(url)
         }

@@ -164,7 +164,7 @@ function Update-TrayState {
 
 function Open-VpnUi {
     $sec = Get-VpnSecret -MihomoDir $MihomoDir
-    $uiUrl = if ($sec) { "http://127.0.0.1:9090/ui/?hostname=127.0.0.1&port=9090&secret=$sec" } else { "http://127.0.0.1:9090/ui/" }
+    $uiUrl = if ($sec) { "http://127.0.0.1:9090/ui/#/setup?hostname=127.0.0.1&port=9090&secret=$sec&http=true" } else { "http://127.0.0.1:9090/ui/" }
     Start-Process $uiUrl
 }
 
@@ -200,6 +200,7 @@ function Build-TrayMenu {
             try {
                 Set-VpnMode -MihomoDir $MihomoDir -Mode "rule"
                 Invoke-VpnApi -MihomoDir $MihomoDir -Path "/configs" -Method "Patch" -Body '{"mode":"rule"}' -TimeoutSec 2 | Out-Null
+                try { Invoke-VpnApi -MihomoDir $MihomoDir -Path "/connections" -Method "Delete" -TimeoutSec 2 | Out-Null } catch {}
                 Update-TrayState -FetchProxies $true
             } catch {
                 Show-TrayNotice "mihomo-lite" "Не удалось переключить режим" "Error"
@@ -212,6 +213,7 @@ function Build-TrayMenu {
             try {
                 Set-VpnMode -MihomoDir $MihomoDir -Mode "direct"
                 Invoke-VpnApi -MihomoDir $MihomoDir -Path "/configs" -Method "Patch" -Body '{"mode":"direct"}' -TimeoutSec 2 | Out-Null
+                try { Invoke-VpnApi -MihomoDir $MihomoDir -Path "/connections" -Method "Delete" -TimeoutSec 2 | Out-Null } catch {}
                 Update-TrayState -FetchProxies $false
             } catch {
                 Show-TrayNotice "mihomo-lite" "Не удалось поставить на паузу" "Error"
@@ -255,6 +257,7 @@ function Build-TrayMenu {
                     $enc = [uri]::EscapeDataString($script:State.Group)
                     $body = (@{ name = $chosen } | ConvertTo-Json -Compress)
                     Invoke-VpnApi -MihomoDir $MihomoDir -Path "/proxies/$enc" -Method "Put" -Body $body -TimeoutSec 3 | Out-Null
+                    try { Invoke-VpnApi -MihomoDir $MihomoDir -Path "/connections" -Method "Delete" -TimeoutSec 2 | Out-Null } catch {}
                     Update-TrayState -FetchProxies $true
                 } catch {
                     Show-TrayNotice "mihomo-lite" "Ошибка переключения сервера" "Error"
@@ -283,6 +286,7 @@ function Build-TrayMenu {
                     Set-VpnMode -MihomoDir $MihomoDir -Mode $modeId
                     $body = (@{ mode = $modeId } | ConvertTo-Json -Compress)
                     Invoke-VpnApi -MihomoDir $MihomoDir -Path "/configs" -Method "Patch" -Body $body -TimeoutSec 2 | Out-Null
+                    try { Invoke-VpnApi -MihomoDir $MihomoDir -Path "/connections" -Method "Delete" -TimeoutSec 2 | Out-Null } catch {}
                     Update-TrayState -FetchProxies $true
                 } catch {
                     Show-TrayNotice "mihomo-lite" "Не удалось сменить режим" "Error"
