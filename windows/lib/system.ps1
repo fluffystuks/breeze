@@ -32,6 +32,7 @@ function Show-VpnHelp {
 Система:
   autostart [on|off|status]            Автозапуск VPN при входе в Windows
   autoupdate [on [часы]|off|status]    Автообновление подписки (по умолч. раз в 2 ч.)
+  tray [on|off|status|autostart]       Иконка в системном трее (статус, пауза, серверы)
   upgrade                              Обновить бинарник ядра mihomo.exe
   uninstall                            Полное удаление задач, конфигов и профиля
   help                                 Показать эту справку
@@ -83,6 +84,8 @@ function Invoke-VpnOff {
 
 function Invoke-VpnRestart {
     param([string]$MihomoDir, [string]$MihomoBin, [string]$CfgPath)
+    Invoke-VpnTray -MihomoDir $MihomoDir -Arg "off" | Out-Null
+    Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "mihomo-lite-tray" -ErrorAction SilentlyContinue
     vpn off
     Start-Sleep -Milliseconds 500
     vpn on
@@ -351,6 +354,81 @@ function Invoke-VpnUpgrade {
     Remove-Item $tmpZip, $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
     Write-Host "mihomo обновлён до $tag" -ForegroundColor Green
     if ($wasRunning) { vpn on }
+}
+
+
+function Invoke-VpnTray {
+    param([string]$MihomoDir, [string]$Arg = "", [string[]]$Rest = @())
+    $sub = if ($Arg) { $Arg.ToLower() } else { "on" }
+    $trayScript = Join-Path $script:VpnBaseDir "tray.ps1"
+    $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+    $runName = "mihomo-lite-tray"
+
+    function Get-TrayProcesses {
+        try {
+            return @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.CommandLine -like "*tray.ps1*" })
+        } catch {
+            return @()
+        }
+    }
+
+    switch ($sub) {
+        "on" {
+            if (-not (Test-Path $trayScript)) {
+                Write-Host "Ошибка: не найден $trayScript" -ForegroundColor Red
+                return
+            }
+            $existing = Get-TrayProcesses
+            if ($existing.Count -gt 0) {
+                Write-Host "Иконка в трее уже запущена (PID: $(($existing | Select-Object -ExpandProperty ProcessId) -join ', '))"
+                return
+            }
+            Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$trayScript`" -MihomoDir `"$MihomoDir`"" -WindowStyle Hidden
+            Write-Host "Иконка mihomo-lite запущена в трее" -ForegroundColor Green
+        }
+        "off" {
+            $procs = Get-TrayProcesses
+            if ($procs.Count -eq 0) {
+                Write-Host "Иконка в трее не запущена"
+                return
+            }
+            foreach ($p in $procs) {
+                Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+            }
+            Write-Host "Иконка в трее закрыта"
+        }
+        "status" {
+            $procs = Get-TrayProcesses
+            if ($procs.Count -gt 0) {
+                Write-Host "Трей: запущен (PID: $(($procs | Select-Object -ExpandProperty ProcessId) -join ', '))" -ForegroundColor Green
+            } else {
+                Write-Host "Трей: не запущен (запустить: vpn tray on)"
+            }
+            $autoVal = (Get-ItemProperty -Path $runKey -Name $runName -ErrorAction SilentlyContinue).$runName
+            if ($autoVal) {
+                Write-Host "Автозапуск трея: включён" -ForegroundColor Green
+            } else {
+                Write-Host "Автозапуск трея: выключен (включить: vpn tray autostart on)"
+            }
+        }
+        "autostart" {
+            $asSub = if ($Rest.Count -gt 0) { $Rest[0].ToLower() } else { "on" }
+            switch ($asSub) {
+                "on" {
+                    $cmdVal = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$trayScript`" -MihomoDir `"$MihomoDir`""
+                    Set-ItemProperty -Path $runKey -Name $runName -Value $cmdVal
+                    Write-Host "Автозапуск иконки в трее включён" -ForegroundColor Green
+                }
+                "off" {
+                    Remove-ItemProperty -Path $runKey -Name $runName -ErrorAction SilentlyContinue
+                    Write-Host "Автозапуск иконки в трее выключен"
+                }
+                default { Write-Host "Использование: vpn tray autostart <on|off>" -ForegroundColor Red }
+            }
+        }
+        default { Write-Host "Использование: vpn tray <on|off|status|autostart [on|off]>" -ForegroundColor Red }
+    }
 }
 
 function Invoke-VpnUninstall {

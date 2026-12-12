@@ -127,6 +127,7 @@ function vpn {
         { $_ -in @("rule","rules") } { Invoke-VpnRuleCommand -MihomoDir $MihomoDir -MihomoBin $MihomoBin -Arg $Arg -Rest $Rest }
         "autostart"               { Invoke-VpnAutostart -Arg $Arg }
         "autoupdate"              { Invoke-VpnAutoupdate -MihomoDir $MihomoDir -Arg $Arg -Rest $Rest }
+        "tray"                    { Invoke-VpnTray -MihomoDir $MihomoDir -Arg $Arg -Rest $Rest }
         "upgrade"                 { Invoke-VpnUpgrade -MihomoDir $MihomoDir -MihomoBin $MihomoBin -CfgPath $CfgPath }
         "uninstall"               { Invoke-VpnUninstall -MihomoDir $MihomoDir }
         { $_ -in @("help","-h","--help") } { Show-VpnHelp }
@@ -139,7 +140,7 @@ function vpn {
 
 Register-ArgumentCompleter -CommandName vpn -ParameterName Action -ScriptBlock {
     param($cmd, $param, $wordToComplete)
-    @("on","off","restart","status","add","update","ui","ping","use","mode","trace","doctor","preset","rule","autostart","autoupdate","upgrade","uninstall","help") |
+    @("on","off","restart","status","add","update","ui","ping","use","mode","trace","doctor","preset","rule","autostart","autoupdate","tray","upgrade","uninstall","help") |
         Where-Object { $_ -like "$wordToComplete*" } |
         ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
 }
@@ -152,6 +153,7 @@ Register-ArgumentCompleter -CommandName vpn -ParameterName Arg -ScriptBlock {
         "rules"      { @("list","add","rm","edit","apply") }
         "autostart"  { @("on","off","status") }
         "autoupdate" { @("on","off","status") }
+        "tray"       { @("on","off","status","autostart") }
         default      { @() }
     }
     $list | Where-Object { $_ -like "$wordToComplete*" } |

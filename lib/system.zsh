@@ -104,6 +104,7 @@ _vpn_help() {
 Система:
   autostart [on|off|status]            Автозапуск VPN при старте системы
   autoupdate [on [часы]|off|status]    Автообновление подписки (по умолч. раз в 2 ч.)
+  tray [on|off|status|autostart]       Иконка в Menu Bar (macOS: статус, пауза, серверы)
   upgrade                              Обновить бинарник ядра mihomo
   uninstall                            Полное удаление сервисов, конфигов и алиаса
   help                                 Показать эту справку
@@ -432,6 +433,111 @@ EOF
   fi
 }
 
+_vpn_cmd_tray() {
+  local os="$1"; shift
+  local cfg_dir="$1"; shift
+  if [ "$os" != "Darwin" ]; then
+    echo "Иконка в трее сейчас поддерживается на macOS и Windows."
+    return 1
+  fi
+  local sub="${1:-on}"
+  local src="$_VPN_BASE_DIR/macos/tray.swift"
+  local bin="$cfg_dir/mihomo-tray"
+  local script_path="${_VPN_SCRIPT_PATH:-$_VPN_BASE_DIR/vpn.zsh}"
+  local agent="$HOME/Library/LaunchAgents/com.mihomo-lite.tray.plist"
+
+  _vpn_tray_build() {
+    if [ ! -f "$src" ]; then
+      echo "Ошибка: не найден исходник $src"
+      return 1
+    fi
+    if [ ! -x "$bin" ] || [ "$src" -nt "$bin" ]; then
+      if ! command -v swiftc >/dev/null 2>&1; then
+        echo "Ошибка: для сборки иконки требуется swiftc (установите: xcode-select --install)"
+        return 1
+      fi
+      mkdir -p "$cfg_dir"
+      echo "Собираю нативную иконку Menu Bar (один раз)..."
+      swiftc -O -framework Cocoa "$src" -o "$bin" || return 1
+    fi
+  }
+
+  case "$sub" in
+    on)
+      _vpn_tray_build || return 1
+      if pgrep -x mihomo-tray >/dev/null 2>&1; then
+        echo "Иконка в Menu Bar уже запущена"
+        return 0
+      fi
+      (nohup "$bin" --cfg-dir "$cfg_dir" --script "$script_path" >/dev/null 2>&1 &)
+      echo "Иконка mihomo-lite запущена в Menu Bar"
+      ;;
+    off)
+      if pkill -x mihomo-tray 2>/dev/null; then
+        echo "Иконка в Menu Bar закрыта"
+      else
+        echo "Иконка в Menu Bar не запущена"
+      fi
+      ;;
+    status)
+      if pgrep -x mihomo-tray >/dev/null 2>&1; then
+        echo "Иконка в Menu Bar: запущена (PID $(pgrep -x mihomo-tray | tr '\n' ' '))"
+      else
+        echo "Иконка в Menu Bar: не запущена (запустить: vpn tray on)"
+      fi
+      if [ -f "$agent" ]; then
+        echo "Автозапуск иконки: включён"
+      else
+        echo "Автозапуск иконки: выключен (включить: vpn tray autostart on)"
+      fi
+      ;;
+    autostart)
+      local as_sub="${2:-on}"
+      case "$as_sub" in
+        on)
+          _vpn_tray_build || return 1
+          mkdir -p "$HOME/Library/LaunchAgents"
+          cat > "$agent" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.mihomo-lite.tray</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$bin</string>
+    <string>--cfg-dir</string>
+    <string>$cfg_dir</string>
+    <string>--script</string>
+    <string>$script_path</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><false/>
+</dict>
+</plist>
+EOF
+          launchctl unload "$agent" 2>/dev/null || true
+          launchctl load "$agent"
+          echo "Автозапуск иконки Menu Bar включён"
+          ;;
+        off)
+          launchctl unload "$agent" 2>/dev/null || true
+          rm -f "$agent"
+          echo "Автозапуск иконки Menu Bar выключен"
+          ;;
+        *)
+          echo "Использование: vpn tray autostart <on|off>"
+          return 1
+          ;;
+      esac
+      ;;
+    *)
+      echo "Использование: vpn tray <on|off|status|autostart [on|off]>"
+      return 1
+      ;;
+  esac
+}
+
 _vpn_cmd_upgrade() {
   local os="$1"; shift
   if [ "$os" = "Darwin" ]; then
@@ -484,6 +590,9 @@ _vpn_cmd_uninstall() {
     sudo brew services stop mihomo 2>/dev/null || true
     launchctl unload "$HOME/Library/LaunchAgents/com.mihomo-lite.autoupdate.plist" 2>/dev/null || true
     rm -f "$HOME/Library/LaunchAgents/com.mihomo-lite.autoupdate.plist"
+    pkill -x mihomo-tray 2>/dev/null || true
+    launchctl unload "$HOME/Library/LaunchAgents/com.mihomo-lite.tray.plist" 2>/dev/null || true
+    rm -f "$HOME/Library/LaunchAgents/com.mihomo-lite.tray.plist"
     rm -rf "$cfg_dir"
   else
     sudo systemctl disable --now mihomo 2>/dev/null || true
