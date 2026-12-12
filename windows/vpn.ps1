@@ -28,7 +28,11 @@ function vpn {
             Write-Host "VPN ON (mihomo TUN)"
         }
         "off" {
-            Get-Process -Name mihomo -ErrorAction SilentlyContinue | Stop-Process -Force
+            try {
+                Get-Process -Name mihomo -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction Stop
+            } catch {
+                Start-Process -FilePath "taskkill" -ArgumentList "/F /IM mihomo.exe" -Verb RunAs -WindowStyle Hidden -Wait
+            }
             Write-Host "VPN OFF"
         }
         "add" {
@@ -36,7 +40,9 @@ function vpn {
                 Write-Host "Использование: vpn add <ссылка_на_подписку>"
                 return
             }
-            python $UpdatePy add $Arg
+            $py = (Get-Command python, python3, py -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+            if (-not $py) { Write-Host "Python не найден в PATH" -ForegroundColor Red; return }
+            & $py $UpdatePy add $Arg
             if ($LASTEXITCODE -eq 0 -and (Get-Process -Name mihomo -ErrorAction SilentlyContinue)) {
                 $body = (@{ path = $CfgPath } | ConvertTo-Json -Compress)
                 Invoke-RestMethod -Method Put -Uri "http://127.0.0.1:9090/configs?force=true" -Body $body -ContentType "application/json" | Out-Null
@@ -44,7 +50,9 @@ function vpn {
             }
         }
         "update" {
-            python $UpdatePy
+            $py = (Get-Command python, python3, py -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+            if (-not $py) { Write-Host "Python не найден в PATH" -ForegroundColor Red; return }
+            & $py $UpdatePy
             if ($LASTEXITCODE -eq 0 -and (Get-Process -Name mihomo -ErrorAction SilentlyContinue)) {
                 $body = (@{ path = $CfgPath } | ConvertTo-Json -Compress)
                 Invoke-RestMethod -Method Put -Uri "http://127.0.0.1:9090/configs?force=true" -Body $body -ContentType "application/json" | Out-Null

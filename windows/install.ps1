@@ -1,4 +1,5 @@
 ﻿$ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $RepoDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $MihomoDir = Join-Path $env:LOCALAPPDATA "mihomo"

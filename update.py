@@ -47,6 +47,7 @@ def patch_config(text: str) -> str:
         '    - "*"\n'
         "  allow-private-network: true\n"
         "external-ui: ui\n"
+        'external-ui-url: "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip"\n'
         "find-process-mode: off\n"
         "geodata-loader: memconservative"
     )
