@@ -77,4 +77,10 @@ cd "$HOME\Developments\mihomo-lite"
 * `vpn rule add "<сырое правило>"` — добавить правило в полном формате Clash (например `"DOMAIN-SUFFIX,example.com,DIRECT"`)
 * `vpn rule list` / `vpn rule rm <номер|текст>` — список и удаление правил
 * `vpn rule edit` / `vpn rule apply` — редактирование `custom-rules.txt` (с автоприменением и проверкой `mihomo -t`)
+
+### Система и автодополнение
+* `vpn autostart [on|off|status]` — автозапуск VPN при старте системы (`launchd` / `systemd` / Task Scheduler)
+* `vpn autoupdate [on|off|status]` — ежедневное автообновление подписки
+* `vpn uninstall` — полное удаление сервисов, конфигов и строки из профиля оболочки
+* Поддерживается автодополнение команд по `Tab` (zsh, bash, PowerShell)
 * `vpn help` — полная справка по командам

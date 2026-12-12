@@ -1,9 +1,19 @@
 # Lightweight mihomo VPN (TUN mode) for macOS & Linux (zsh/bash, zero external dependencies)
+if [ -n "${ZSH_VERSION:-}" ]; then
+  eval '_VPN_SCRIPT_PATH="${(%):-%x}"'
+elif [ -n "${BASH_VERSION:-}" ]; then
+  _VPN_SCRIPT_PATH="${BASH_SOURCE[0]}"
+fi
 
 _vpn_reload() {
   local cfg_dir="$1"
   if ! pgrep -x mihomo >/dev/null 2>&1; then
     return 1
+  fi
+  # POST /restart reloads config.yaml and frees Go heap memory without sudo
+  if curl -fsS --max-time 5 -X POST "http://127.0.0.1:9090/restart" >/dev/null 2>&1; then
+    echo "mihomo перезагружен (память очищена)"
+    return 0
   fi
   if curl -fsS --max-time 5 -X PUT "http://127.0.0.1:9090/configs?force=true" \
     -H "Content-Type: application/json" \
@@ -37,25 +47,21 @@ proxy-groups:
     proxies:
       - DIRECT
       - Зарубежные сайты
-    include-all: true
   - name: 📺 YouTube
     type: select
     proxies:
       - Зарубежные сайты
       - DIRECT
-    include-all: true
   - name: Discord
     type: select
     proxies:
       - Зарубежные сайты
       - DIRECT
-    include-all: true
   - name: Telegram
     type: select
     proxies:
       - Зарубежные сайты
       - DIRECT
-    include-all: true
   - name: AI
     type: select
     proxies:
@@ -67,7 +73,6 @@ proxy-groups:
     proxies:
       - DIRECT
       - Зарубежные сайты
-    include-all: true
   - name: 🧲 Торрент
     type: select
     proxies:
@@ -79,133 +84,133 @@ rule-providers:
     behavior: domain
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/hydraponique/roscomvpn-geosite/release/mihomo/private.mrs
+    url: https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite@release/mihomo/private.mrs
     path: ./rule-sets/geosite-private.mrs
   private-ips:
     type: http
     behavior: ipcidr
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/hydraponique/roscomvpn-geoip/release/mihomo/private.mrs
+    url: https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geoip@release/mihomo/private.mrs
     path: ./rule-sets/geoip-private.mrs
   torrent-trackers:
     type: http
     behavior: domain
     format: mrs
     interval: 86400
-    url: https://github.com/legiz-ru/mihomo-rule-sets/raw/main/other/torrent-trackers.mrs
+    url: https://cdn.jsdelivr.net/gh/legiz-ru/mihomo-rule-sets@main/other/torrent-trackers.mrs
     path: ./rule-sets/torrent-trackers.mrs
   torrent-clients:
     type: http
     behavior: classical
     format: yaml
     interval: 86400
-    url: https://github.com/legiz-ru/mihomo-rule-sets/raw/main/other/torrent-clients.yaml
+    url: https://cdn.jsdelivr.net/gh/legiz-ru/mihomo-rule-sets@main/other/torrent-clients.yaml
     path: ./rule-sets/torrent-clients.yaml
   games-direct:
     type: http
     behavior: classical
     format: yaml
     interval: 86400
-    url: https://github.com/legiz-ru/mihomo-rule-sets/raw/main/other/games-direct.yaml
+    url: https://cdn.jsdelivr.net/gh/legiz-ru/mihomo-rule-sets@main/other/games-direct.yaml
     path: ./rule-sets/games-direct.yaml
   games-proxy:
     type: http
     behavior: domain
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-games@cn.mrs
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-games@cn.mrs
     path: ./rule-sets/games-proxy.mrs
   games-intl:
     type: http
     behavior: domain
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-games.mrs
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-games.mrs
     path: ./rule-sets/games-intl.mrs
   youtube:
     type: http
     behavior: domain
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/youtube.mrs
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/youtube.mrs
     path: ./rule-sets/youtube.mrs
   discord_domains:
     type: http
     behavior: domain
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/discord.mrs
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/discord.mrs
     path: ./rule-sets/discord_domains.mrs
   discord_voiceips:
     type: http
     behavior: ipcidr
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/legiz-ru/mihomo-rule-sets/main/other/discord-voice-ip-list.mrs
+    url: https://cdn.jsdelivr.net/gh/legiz-ru/mihomo-rule-sets@main/other/discord-voice-ip-list.mrs
     path: ./rule-sets/discord_voiceips.mrs
   telegram-ips:
     type: http
     behavior: ipcidr
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/telegram.mrs
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/telegram.mrs
     path: ./rule-sets/telegram-ips.mrs
   telegram-domains:
     type: http
     behavior: domain
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/telegram.mrs
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/telegram.mrs
     path: ./rule-sets/telegram-domains.mrs
   ai:
     type: http
     behavior: domain
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ai-!cn.mrs
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ai-!cn.mrs
     path: ./rule-sets/ai.mrs
   refilter_domains:
     type: http
     behavior: domain
     format: mrs
     interval: 86400
-    url: https://github.com/legiz-ru/mihomo-rule-sets/raw/main/re-filter/domain-rule.mrs
+    url: https://cdn.jsdelivr.net/gh/legiz-ru/mihomo-rule-sets@main/re-filter/domain-rule.mrs
     path: ./rule-sets/domain-rule.mrs
   refilter_ipsum:
     type: http
     behavior: ipcidr
     format: mrs
     interval: 86400
-    url: https://github.com/legiz-ru/mihomo-rule-sets/raw/main/re-filter/ip-rule.mrs
+    url: https://cdn.jsdelivr.net/gh/legiz-ru/mihomo-rule-sets@main/re-filter/ip-rule.mrs
     path: ./rule-sets/ip-rule.mrs
   category-ru:
     type: http
     behavior: domain
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ru.mrs
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ru.mrs
     path: ./rule-sets/category-ru.mrs
   ru-apps:
     type: http
     behavior: classical
     format: yaml
     interval: 86400
-    url: https://raw.githubusercontent.com/legiz-ru/mihomo-rule-sets/main/other/ru-app-list.yaml
+    url: https://cdn.jsdelivr.net/gh/legiz-ru/mihomo-rule-sets@main/other/ru-app-list.yaml
     path: ./rule-sets/ru-apps.yaml
   apple:
     type: http
     behavior: domain
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/hydraponique/roscomvpn-geosite/release/mihomo/apple.mrs
+    url: https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite@release/mihomo/apple.mrs
     path: ./rule-sets/apple.mrs
   direct-ips:
     type: http
     behavior: ipcidr
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/hydraponique/roscomvpn-geoip/release/mihomo/direct.mrs
+    url: https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geoip@release/mihomo/direct.mrs
     path: ./rule-sets/direct.mrs
 rules:
   - RULE-SET,private-domains,DIRECT
@@ -305,8 +310,10 @@ _vpn_save_preset() {
 
 _vpn_resolve_rule() {
   local cfg_dir="$1"
-  local arg1="$2"
-  local arg2="${3:-}"
+  local arg1
+  arg1="$(printf '%s' "$2" | tr -d '\r\n')"
+  local arg2
+  arg2="$(printf '%s' "${3:-}" | tr -d '\r\n')"
   local cfg="$cfg_dir/config.yaml"
 
   # Raw Clash rule (contains comma, single argument)
@@ -954,6 +961,11 @@ _vpn_help() {
   rule rm <номер|текст>              Удалить маршрут по номеру или подстроке
   rule edit                          Редактировать custom-rules.txt (с автоприменением)
   rule apply                         Применить изменения из custom-rules.txt
+
+Система:
+  autostart [on|off|status]          Автозапуск VPN при старте системы
+  autoupdate [on|off|status]         Ежедневное автообновление подписки
+  uninstall                          Полное удаление сервисов, конфигов и алиаса
   help                               Показать эту справку
 EOF
 }
@@ -1021,19 +1033,23 @@ vpn() {
         echo "Использование: vpn add <ссылка_на_подписку>"
         return 1
       fi
-      if [ ! -f "$cfg_dir/preset.txt" ] && [ -t 0 ]; then
-        echo "Выберите пресет правил:"
-        echo "  1) smart-ru  — готовый пресет (РФ напрямую, YouTube/Discord/Telegram/AI/Игры/Торрент) [по умолчанию]"
-        echo "  2) custom    — пустая база под свои правила (локалка напрямую, остальное через VPN)"
-        echo "  3) provider  — оставить правила из самой Clash-подписки"
-        printf "Выбор [1-3, Enter = 1]: "
-        local choice=""
-        read -r choice
-        case "$choice" in
-          2|custom)   _vpn_save_preset "$cfg_dir" "custom" ;;
-          3|provider) _vpn_save_preset "$cfg_dir" "provider" ;;
-          *)          _vpn_save_preset "$cfg_dir" "smart-ru" ;;
-        esac
+      if [ ! -f "$cfg_dir/preset.txt" ]; then
+        if [ -t 0 ]; then
+          echo "Выберите пресет правил:"
+          echo "  1) smart-ru  — готовый пресет (РФ напрямую, YouTube/Discord/Telegram/AI/Игры/Торрент) [по умолчанию]"
+          echo "  2) custom    — пустая база под свои правила (локалка напрямую, остальное через VPN)"
+          echo "  3) provider  — оставить правила из самой Clash-подписки"
+          printf "Выбор [1-3, Enter = 1]: "
+          local choice=""
+          read -r choice
+          case "$choice" in
+            2|custom)   _vpn_save_preset "$cfg_dir" "custom" ;;
+            3|provider) _vpn_save_preset "$cfg_dir" "provider" ;;
+            *)          _vpn_save_preset "$cfg_dir" "smart-ru" ;;
+          esac
+        else
+          _vpn_save_preset "$cfg_dir" "smart-ru"
+        fi
       fi
       _vpn_update_cfg "$cfg_dir" "$2" || return 1
       if pgrep -x mihomo >/dev/null 2>&1; then
@@ -1309,6 +1325,153 @@ PY
         echo "Режим: ${mode:-unknown} | Пресет: $cur_preset | Правил: ${rules_cnt:-0}"
       fi
       ;;
+    autostart)
+      local sub="${2:-status}"
+      if [ "$os" = "Darwin" ]; then
+        local plist="/Library/LaunchDaemons/homebrew.mxcl.mihomo.plist"
+        case "$sub" in
+          on)
+            sudo brew services start mihomo
+            [ -f "$plist" ] && sudo plutil -replace RunAtLoad -bool true "$plist" 2>/dev/null || true
+            echo "Автозапуск VPN включён (launchd)"
+            ;;
+          off)
+            if [ -f "$plist" ]; then
+              sudo plutil -replace RunAtLoad -bool false "$plist"
+              echo "Автозапуск VPN выключен (текущая сессия продолжает работать)"
+            else
+              echo "Сервис mihomo не зарегистрирован в launchd"
+            fi
+            ;;
+          status)
+            if [ -f "$plist" ] && /usr/libexec/PlistBuddy -c "Print :RunAtLoad" "$plist" 2>/dev/null | grep -qi true; then
+              echo "Автозапуск VPN: включён"
+            else
+              echo "Автозапуск VPN: выключен"
+            fi
+            ;;
+          *) echo "Использование: vpn autostart <on|off|status>"; return 1 ;;
+        esac
+      else
+        case "$sub" in
+          on)     sudo systemctl enable mihomo && echo "Автозапуск VPN включён (systemd)" ;;
+          off)    sudo systemctl disable mihomo && echo "Автозапуск VPN выключен" ;;
+          status) systemctl is-enabled mihomo 2>/dev/null || echo "disabled" ;;
+          *)      echo "Использование: vpn autostart <on|off|status>"; return 1 ;;
+        esac
+      fi
+      ;;
+    autoupdate)
+      local sub="${2:-status}"
+      local script_path="${_VPN_SCRIPT_PATH:-$HOME/Developments/mihomo-lite/vpn.zsh}"
+      if [ "$os" = "Darwin" ]; then
+        local agent="$HOME/Library/LaunchAgents/com.mihomo-lite.autoupdate.plist"
+        case "$sub" in
+          on)
+            mkdir -p "$HOME/Library/LaunchAgents"
+            cat > "$agent" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.mihomo-lite.autoupdate</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>-c</string>
+    <string>source "$script_path" &amp;&amp; vpn update</string>
+  </array>
+  <key>StartInterval</key><integer>86400</integer>
+  <key>RunAtLoad</key><false/>
+</dict>
+</plist>
+EOF
+            launchctl unload "$agent" 2>/dev/null || true
+            launchctl load "$agent"
+            echo "Ежедневное автообновление подписки включено ($agent)"
+            ;;
+          off)
+            launchctl unload "$agent" 2>/dev/null || true
+            rm -f "$agent"
+            echo "Автообновление подписки выключено"
+            ;;
+          status)
+            if [ -f "$agent" ]; then echo "Автообновление: включено (каждые 24ч)"; else echo "Автообновление: выключено"; fi
+            ;;
+          *) echo "Использование: vpn autoupdate <on|off|status>"; return 1 ;;
+        esac
+      else
+        case "$sub" in
+          on)
+            sudo tee /etc/systemd/system/mihomo-update.service >/dev/null <<EOF
+[Unit]
+Description=mihomo-lite subscription auto-update
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env bash -c 'source "$script_path" && vpn update'
+EOF
+            sudo tee /etc/systemd/system/mihomo-update.timer >/dev/null <<'EOF'
+[Unit]
+Description=Daily mihomo-lite subscription update
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+            sudo systemctl daemon-reload
+            sudo systemctl enable --now mihomo-update.timer
+            echo "Ежедневное автообновление подписки включено (systemd timer)"
+            ;;
+          off)
+            sudo systemctl disable --now mihomo-update.timer 2>/dev/null || true
+            sudo rm -f /etc/systemd/system/mihomo-update.timer /etc/systemd/system/mihomo-update.service
+            sudo systemctl daemon-reload
+            echo "Автообновление подписки выключено"
+            ;;
+          status)
+            systemctl is-enabled mihomo-update.timer 2>/dev/null || echo "disabled"
+            ;;
+          *) echo "Использование: vpn autoupdate <on|off|status>"; return 1 ;;
+        esac
+      fi
+      ;;
+    uninstall)
+      printf "Удалить mihomo-lite (сервис, конфиги в %s и строку из rc-файла)? [y/N]: " "$cfg_dir"
+      local ans=""
+      read -r ans
+      case "$ans" in
+        y|Y|yes|YES) ;;
+        *) echo "Отменено."; return 0 ;;
+      esac
+      if [ "$os" = "Darwin" ]; then
+        sudo brew services stop mihomo 2>/dev/null || true
+        launchctl unload "$HOME/Library/LaunchAgents/com.mihomo-lite.autoupdate.plist" 2>/dev/null || true
+        rm -f "$HOME/Library/LaunchAgents/com.mihomo-lite.autoupdate.plist"
+        rm -rf "$cfg_dir"
+      else
+        sudo systemctl disable --now mihomo 2>/dev/null || true
+        sudo systemctl disable --now mihomo-update.timer 2>/dev/null || true
+        sudo rm -f /etc/systemd/system/mihomo.service /etc/systemd/system/mihomo-update.service /etc/systemd/system/mihomo-update.timer
+        sudo systemctl daemon-reload
+        sudo rm -rf "$cfg_dir"
+      fi
+      local rc
+      for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do
+        if [ -f "$rc" ] && grep -q "mihomo-lite/vpn.zsh" "$rc"; then
+          local tmp_rc
+          tmp_rc="$(mktemp /tmp/mihomo_rc.XXXXXX)"
+          grep -v "mihomo-lite/vpn.zsh" "$rc" > "$tmp_rc"
+          mv "$tmp_rc" "$rc"
+          echo "Удалена строка подключения из $rc"
+        fi
+      done
+      echo "mihomo-lite удалён. Бинарник mihomo (если больше не нужен) можно удалить вручную."
+      ;;
     *)
       echo "Неизвестная команда: $1"
       _vpn_help
@@ -1316,3 +1479,44 @@ PY
       ;;
   esac
 }
+
+if [ -n "${ZSH_VERSION:-}" ]; then
+  _vpn_zsh_complete() {
+    local -a cmds presets modes rules toggles
+    cmds=(on off restart status add update ui ping use mode trace doctor preset rule autostart autoupdate uninstall help)
+    presets=(smart-ru custom provider)
+    modes=(rule global direct)
+    rules=(list add rm edit apply)
+    toggles=(on off status)
+    if (( CURRENT == 2 )); then
+      compadd -a cmds
+    elif (( CURRENT == 3 )); then
+      case "${words[2]}" in
+        preset) compadd -a presets ;;
+        mode) compadd -a modes ;;
+        rule|rules) compadd -a rules ;;
+        autostart|autoupdate) compadd -a toggles ;;
+      esac
+    elif [ "$CURRENT" -eq 4 ] && { [ "${words[2]}" = "rule" ] || [ "${words[2]}" = "rules" ]; } && [ "${words[3]}" = "add" ]; then
+      compadd direct vpn block ai yt tg ds games torrent
+    fi
+  }
+  command -v compdef >/dev/null 2>&1 && compdef _vpn_zsh_complete vpn
+elif [ -n "${BASH_VERSION:-}" ]; then
+  _vpn_bash_complete() {
+    local cur="${COMP_WORDS[COMP_CWORD]}"
+    if [ "$COMP_CWORD" -eq 1 ]; then
+      COMPREPLY=($(compgen -W "on off restart status add update ui ping use mode trace doctor preset rule autostart autoupdate uninstall help" -- "$cur"))
+    elif [ "$COMP_CWORD" -eq 2 ]; then
+      case "${COMP_WORDS[1]}" in
+        preset) COMPREPLY=($(compgen -W "smart-ru custom provider" -- "$cur")) ;;
+        mode) COMPREPLY=($(compgen -W "rule global direct" -- "$cur")) ;;
+        rule|rules) COMPREPLY=($(compgen -W "list add rm edit apply" -- "$cur")) ;;
+        autostart|autoupdate) COMPREPLY=($(compgen -W "on off status" -- "$cur")) ;;
+      esac
+    elif [ "$COMP_CWORD" -eq 3 ] && [ "${COMP_WORDS[2]}" = "add" ]; then
+      COMPREPLY=($(compgen -W "direct vpn block ai yt tg ds games torrent" -- "$cur"))
+    fi
+  }
+  complete -F _vpn_bash_complete vpn
+fi

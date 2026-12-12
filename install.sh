@@ -39,7 +39,10 @@ elif [ "$OS" = "Linux" ]; then
 
     TMP_GZ="$(mktemp /tmp/mihomo.XXXXXX.gz)"
     curl -fsSL "$DL_URL" -o "$TMP_GZ"
+    gzip -t "$TMP_GZ" || { echo "Ошибка: скачанный архив повреждён ($DL_URL)"; rm -f "$TMP_GZ"; exit 1; }
     gzip -d "$TMP_GZ"
+    chmod +x "${TMP_GZ%.gz}"
+    "${TMP_GZ%.gz}" -v >/dev/null 2>&1 || { echo "Ошибка: бинарник mihomo не запускается"; rm -f "${TMP_GZ%.gz}"; exit 1; }
     sudo install -m 755 "${TMP_GZ%.gz}" /usr/local/bin/mihomo
     rm -f "${TMP_GZ%.gz}"
     echo "Установлен: /usr/local/bin/mihomo ($TAG)"

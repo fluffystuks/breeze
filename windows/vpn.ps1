@@ -1,10 +1,17 @@
 ﻿# Lightweight mihomo VPN (TUN mode) for Windows PowerShell (zero external dependencies)
+$script:VpnScriptPath = $PSCommandPath
 
 function Invoke-MihomoReload {
     param([string]$CfgPath)
     if (-not (Get-Process -Name mihomo -ErrorAction SilentlyContinue)) {
         return $false
     }
+    try {
+        # POST /restart reloads config.yaml and frees Go heap memory without UAC
+        Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:9090/restart" -TimeoutSec 5 | Out-Null
+        Write-Host "mihomo перезагружен (память очищена)" -ForegroundColor Green
+        return $true
+    } catch {}
     try {
         $body = (@{ path = $CfgPath } | ConvertTo-Json -Compress)
         Invoke-RestMethod -Method Put -Uri "http://127.0.0.1:9090/configs?force=true" -Body $body -ContentType "application/json" -TimeoutSec 5 | Out-Null
@@ -37,25 +44,21 @@ proxy-groups:
     proxies:
       - DIRECT
       - Зарубежные сайты
-    include-all: true
   - name: 📺 YouTube
     type: select
     proxies:
       - Зарубежные сайты
       - DIRECT
-    include-all: true
   - name: Discord
     type: select
     proxies:
       - Зарубежные сайты
       - DIRECT
-    include-all: true
   - name: Telegram
     type: select
     proxies:
       - Зарубежные сайты
       - DIRECT
-    include-all: true
   - name: AI
     type: select
     proxies:
@@ -67,7 +70,6 @@ proxy-groups:
     proxies:
       - DIRECT
       - Зарубежные сайты
-    include-all: true
   - name: 🧲 Торрент
     type: select
     proxies:
@@ -79,133 +81,133 @@ rule-providers:
     behavior: domain
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/hydraponique/roscomvpn-geosite/release/mihomo/private.mrs
+    url: https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite@release/mihomo/private.mrs
     path: ./rule-sets/geosite-private.mrs
   private-ips:
     type: http
     behavior: ipcidr
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/hydraponique/roscomvpn-geoip/release/mihomo/private.mrs
+    url: https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geoip@release/mihomo/private.mrs
     path: ./rule-sets/geoip-private.mrs
   torrent-trackers:
     type: http
     behavior: domain
     format: mrs
     interval: 86400
-    url: https://github.com/legiz-ru/mihomo-rule-sets/raw/main/other/torrent-trackers.mrs
+    url: https://cdn.jsdelivr.net/gh/legiz-ru/mihomo-rule-sets@main/other/torrent-trackers.mrs
     path: ./rule-sets/torrent-trackers.mrs
   torrent-clients:
     type: http
     behavior: classical
     format: yaml
     interval: 86400
-    url: https://github.com/legiz-ru/mihomo-rule-sets/raw/main/other/torrent-clients.yaml
+    url: https://cdn.jsdelivr.net/gh/legiz-ru/mihomo-rule-sets@main/other/torrent-clients.yaml
     path: ./rule-sets/torrent-clients.yaml
   games-direct:
     type: http
     behavior: classical
     format: yaml
     interval: 86400
-    url: https://github.com/legiz-ru/mihomo-rule-sets/raw/main/other/games-direct.yaml
+    url: https://cdn.jsdelivr.net/gh/legiz-ru/mihomo-rule-sets@main/other/games-direct.yaml
     path: ./rule-sets/games-direct.yaml
   games-proxy:
     type: http
     behavior: domain
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-games@cn.mrs
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-games@cn.mrs
     path: ./rule-sets/games-proxy.mrs
   games-intl:
     type: http
     behavior: domain
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-games.mrs
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-games.mrs
     path: ./rule-sets/games-intl.mrs
   youtube:
     type: http
     behavior: domain
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/youtube.mrs
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/youtube.mrs
     path: ./rule-sets/youtube.mrs
   discord_domains:
     type: http
     behavior: domain
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/discord.mrs
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/discord.mrs
     path: ./rule-sets/discord_domains.mrs
   discord_voiceips:
     type: http
     behavior: ipcidr
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/legiz-ru/mihomo-rule-sets/main/other/discord-voice-ip-list.mrs
+    url: https://cdn.jsdelivr.net/gh/legiz-ru/mihomo-rule-sets@main/other/discord-voice-ip-list.mrs
     path: ./rule-sets/discord_voiceips.mrs
   telegram-ips:
     type: http
     behavior: ipcidr
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/telegram.mrs
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/telegram.mrs
     path: ./rule-sets/telegram-ips.mrs
   telegram-domains:
     type: http
     behavior: domain
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/telegram.mrs
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/telegram.mrs
     path: ./rule-sets/telegram-domains.mrs
   ai:
     type: http
     behavior: domain
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ai-!cn.mrs
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ai-!cn.mrs
     path: ./rule-sets/ai.mrs
   refilter_domains:
     type: http
     behavior: domain
     format: mrs
     interval: 86400
-    url: https://github.com/legiz-ru/mihomo-rule-sets/raw/main/re-filter/domain-rule.mrs
+    url: https://cdn.jsdelivr.net/gh/legiz-ru/mihomo-rule-sets@main/re-filter/domain-rule.mrs
     path: ./rule-sets/domain-rule.mrs
   refilter_ipsum:
     type: http
     behavior: ipcidr
     format: mrs
     interval: 86400
-    url: https://github.com/legiz-ru/mihomo-rule-sets/raw/main/re-filter/ip-rule.mrs
+    url: https://cdn.jsdelivr.net/gh/legiz-ru/mihomo-rule-sets@main/re-filter/ip-rule.mrs
     path: ./rule-sets/ip-rule.mrs
   category-ru:
     type: http
     behavior: domain
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ru.mrs
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ru.mrs
     path: ./rule-sets/category-ru.mrs
   ru-apps:
     type: http
     behavior: classical
     format: yaml
     interval: 86400
-    url: https://raw.githubusercontent.com/legiz-ru/mihomo-rule-sets/main/other/ru-app-list.yaml
+    url: https://cdn.jsdelivr.net/gh/legiz-ru/mihomo-rule-sets@main/other/ru-app-list.yaml
     path: ./rule-sets/ru-apps.yaml
   apple:
     type: http
     behavior: domain
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/hydraponique/roscomvpn-geosite/release/mihomo/apple.mrs
+    url: https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite@release/mihomo/apple.mrs
     path: ./rule-sets/apple.mrs
   direct-ips:
     type: http
     behavior: ipcidr
     format: mrs
     interval: 86400
-    url: https://raw.githubusercontent.com/hydraponique/roscomvpn-geoip/release/mihomo/direct.mrs
+    url: https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geoip@release/mihomo/direct.mrs
     path: ./rule-sets/direct.mrs
 rules:
   - RULE-SET,private-domains,DIRECT
@@ -302,6 +304,8 @@ function Resolve-VpnRule {
         [string]$Arg1,
         [string]$Arg2 = ""
     )
+    $Arg1 = ($Arg1 -replace "[\r\n]", "").Trim()
+    $Arg2 = ($Arg2 -replace "[\r\n]", "").Trim()
     if (-not $Arg2) {
         if ($Arg1 -like "*,*") { return $Arg1 }
         return $null
@@ -394,6 +398,11 @@ function Show-VpnHelp {
   rule rm <номер|текст>              Удалить маршрут по номеру или подстроке
   rule edit                          Редактировать custom-rules.txt (с автоприменением)
   rule apply                         Применить изменения из custom-rules.txt
+
+Система:
+  autostart [on|off|status]          Автозапуск VPN при входе в Windows
+  autoupdate [on|off|status]         Ежедневное автообновление подписки
+  uninstall                          Полное удаление задач, конфигов и профиля
   help                               Показать эту справку
 "@ | Write-Host
 }
@@ -1091,9 +1100,94 @@ function vpn {
                 Write-Host "API недоступен (http://127.0.0.1:9090)"
             }
         }
+        "autostart" {
+            $sub = if ($Arg) { $Arg.ToLower() } else { "status" }
+            $taskName = "mihomo-lite-autostart"
+            switch ($sub) {
+                "on" {
+                    $cmd = "schtasks /Create /TN `"$taskName`" /TR `"`"$MihomoBin`" -d `"$MihomoDir`"`" /SC ONLOGON /RL HIGHEST /F"
+                    Start-Process -FilePath "cmd.exe" -ArgumentList "/c $cmd" -Verb RunAs -WindowStyle Hidden -Wait
+                    Write-Host "Автозапуск VPN включён (Task Scheduler: $taskName)" -ForegroundColor Green
+                }
+                "off" {
+                    Start-Process -FilePath "schtasks.exe" -ArgumentList "/Delete /TN `"$taskName`" /F" -Verb RunAs -WindowStyle Hidden -Wait
+                    Write-Host "Автозапуск VPN выключен"
+                }
+                "status" {
+                    & schtasks.exe /Query /TN $taskName *> $null
+                    if ($LASTEXITCODE -eq 0) { Write-Host "Автозапуск VPN: включён" -ForegroundColor Green } else { Write-Host "Автозапуск VPN: выключен" }
+                }
+                default { Write-Host "Использование: vpn autostart <on|off|status>" -ForegroundColor Red }
+            }
+        }
+        "autoupdate" {
+            $sub = if ($Arg) { $Arg.ToLower() } else { "status" }
+            $taskName = "mihomo-lite-autoupdate"
+            $sp = if ($script:VpnScriptPath) { $script:VpnScriptPath } else { Join-Path $HOME "Developments\mihomo-lite\windows\vpn.ps1" }
+            switch ($sub) {
+                "on" {
+                    $psCmd = "powershell.exe -NoProfile -WindowStyle Hidden -Command `". '$sp'; vpn update`""
+                    & schtasks.exe /Create /TN $taskName /TR $psCmd /SC DAILY /ST 12:00 /F *> $null
+                    if ($LASTEXITCODE -eq 0) {
+                        Write-Host "Ежедневное автообновление подписки включено ($taskName)" -ForegroundColor Green
+                    } else {
+                        Write-Host "Не удалось создать задачу автообновления" -ForegroundColor Red
+                    }
+                }
+                "off" {
+                    & schtasks.exe /Delete /TN $taskName /F *> $null
+                    Write-Host "Автообновление подписки выключено"
+                }
+                "status" {
+                    & schtasks.exe /Query /TN $taskName *> $null
+                    if ($LASTEXITCODE -eq 0) { Write-Host "Автообновление: включено (раз в день)" -ForegroundColor Green } else { Write-Host "Автообновление: выключено" }
+                }
+                default { Write-Host "Использование: vpn autoupdate <on|off|status>" -ForegroundColor Red }
+            }
+        }
+        "uninstall" {
+            $ans = Read-Host "Удалить mihomo-lite (задачи, конфиги в $MihomoDir и строку из `$PROFILE)? [y/N]"
+            if ($ans -notin @("y", "Y", "yes", "YES")) {
+                Write-Host "Отменено."
+                return
+            }
+            vpn off
+            Start-Process -FilePath "schtasks.exe" -ArgumentList "/Delete /TN `"mihomo-lite-autostart`" /F" -Verb RunAs -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+            & schtasks.exe /Delete /TN "mihomo-lite-autoupdate" /F *> $null
+            if (Test-Path $MihomoDir) {
+                Remove-Item -Path $MihomoDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path $PROFILE) {
+                $pLines = @(Get-Content -Path $PROFILE | Where-Object { $_ -notlike "*mihomo-lite*vpn.ps1*" })
+                [System.IO.File]::WriteAllLines($PROFILE, [string[]]$pLines, [System.Text.UTF8Encoding]::new($true))
+                Write-Host "Удалена строка подключения из $PROFILE"
+            }
+            Write-Host "mihomo-lite удалён." -ForegroundColor Green
+        }
         default {
             Write-Host "Неизвестная команда: $Action" -ForegroundColor Red
             Show-VpnHelp
         }
     }
+}
+
+Register-ArgumentCompleter -CommandName vpn -ParameterName Action -ScriptBlock {
+    param($cmd, $param, $wordToComplete)
+    @("on","off","restart","status","add","update","ui","ping","use","mode","trace","doctor","preset","rule","autostart","autoupdate","uninstall","help") |
+        Where-Object { $_ -like "$wordToComplete*" } |
+        ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
+}
+Register-ArgumentCompleter -CommandName vpn -ParameterName Arg -ScriptBlock {
+    param($cmd, $param, $wordToComplete, $ast, $fakeBound)
+    $list = switch ($fakeBound["Action"]) {
+        "preset"     { @("smart-ru","custom","provider") }
+        "mode"       { @("rule","global","direct") }
+        "rule"       { @("list","add","rm","edit","apply") }
+        "rules"      { @("list","add","rm","edit","apply") }
+        "autostart"  { @("on","off","status") }
+        "autoupdate" { @("on","off","status") }
+        default      { @() }
+    }
+    $list | Where-Object { $_ -like "$wordToComplete*" } |
+        ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
 }
