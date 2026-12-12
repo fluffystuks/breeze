@@ -1,39 +1,56 @@
 # mihomo-lite: subscription download, format detection, and config generation
 
-_vpn_update_cfg() {
+_vpn_update_cfg() (
+  umask 077
   local cfg_dir="$1"
   local new_url="${2:-}"
   local os
   os="$(uname -s)"
+  _vpn_config_fs() {
+    if [ "$os" = "Linux" ] && [ "$(id -u)" -ne 0 ]; then
+      sudo "$@"
+    else
+      "$@"
+    fi
+  }
   local url_file="$cfg_dir/subscription.url"
   local cfg="$cfg_dir/config.yaml"
-  local bak_cfg="$cfg_dir/config.yaml.bak"
   local mihomo_bin
   mihomo_bin="$(command -v mihomo 2>/dev/null || echo "/opt/homebrew/bin/mihomo")"
-  local preset saved_mode api_secret
-  preset="$(_vpn_get_preset "$cfg_dir")"
-  saved_mode="$(_vpn_get_mode "$cfg_dir")"
+  local preset saved_mode api_secret new_preset="${3:-}"
 
+  _vpn_config_fs mkdir -p -m 755 "$cfg_dir" || return 1
+  local lock_dir="$cfg_dir/.update.lock"
+  if ! _vpn_config_fs mkdir -m 700 "$lock_dir"; then
+    echo "Не удалось получить блокировку обновления: $lock_dir" >&2
+    return 1
+  fi
+  local work_dir="" keep_lock=0
+  trap 'if [ -n "$work_dir" ]; then rm -rf "$work_dir"; fi; if [ "$keep_lock" -eq 0 ]; then _vpn_config_fs rm -rf "$lock_dir"; fi' EXIT
+  trap 'exit 1' HUP INT TERM
+  work_dir="$(mktemp -d /tmp/mihomo_update.XXXXXX)" || return 1
+  preset="${new_preset:-$(_vpn_get_preset "$cfg_dir")}"
+  saved_mode="$(_vpn_get_mode "$cfg_dir")"
   local url=""
   if [ -n "$new_url" ]; then
-    case "$new_url" in
-      http://*|https://*) url="$new_url" ;;
-      *) echo "Ошибка: укажите корректную ссылку http:// или https://"; return 1 ;;
-    esac
+    url="$new_url"
   else
-    if [ "$os" = "Linux" ]; then
-      url="$(sudo cat "$url_file" 2>/dev/null || true)"
-    else
-      url="$(cat "$url_file" 2>/dev/null || true)"
-    fi
+    url="$(_vpn_config_fs cat "$url_file" 2>/dev/null || true)"
     if [ -z "$url" ]; then
       echo "Не найден файл со ссылкой: $url_file"
       echo "Добавьте подписку командой: vpn add <URL>"
       return 1
     fi
   fi
+  case "$url" in
+    *$'\n'*|*$'\r'*) echo "Ошибка: ссылка должна занимать одну строку"; return 1 ;;
+    http://*|https://*) ;;
+    *) echo "Ошибка: укажите корректную ссылку http:// или https://"; return 1 ;;
+  esac
+  local curl_url
+  curl_url="$(printf '%s' "$url" | sed 's/[\\"]/\\&/g')"
 
-  api_secret="$(_vpn_ensure_secret "$cfg_dir")"
+  api_secret="$(_vpn_ensure_secret "$cfg_dir")" || return 1
 
   local hwid="" dev_os="Linux" ver_os="" model="Linux"
   if [ "$os" = "Darwin" ]; then
@@ -48,9 +65,9 @@ _vpn_update_cfg() {
 
   echo "Скачиваю свежую подписку (пресет: $preset)..."
   local tmp_raw
-  tmp_raw="$(mktemp /tmp/mihomo_raw.XXXXXX)"
+  tmp_raw="$work_dir/sub.txt"
   local ok="0"
-  if printf 'url = "%s"\n' "$url" | curl -fsSL -K - \
+  if printf 'url = "%s"\n' "$curl_url" | curl -q -fsSL -K - --proto '=http,https' --proto-redir '=http,https' \
     -A "FlClashX/v0.5.0-pre.8 core/v1.19.34 Platform/macos" \
     -H "x-hwid: $hwid" \
     -H "x-device-os: $dev_os" \
@@ -61,7 +78,7 @@ _vpn_update_cfg() {
     ok="1"
   else
     for ua in "clash-verge/v2.0.0" "mihomo/1.19.35" "Happ/2.0" "v2rayN/6.60" "HiddifyNext/2.0.5"; do
-      if printf 'url = "%s"\n' "$url" | curl -fsSL -K - -A "$ua" --max-time 20 -o "$tmp_raw"; then
+      if printf 'url = "%s"\n' "$curl_url" | curl -q -fsSL -K - --proto '=http,https' --proto-redir '=http,https' -A "$ua" --max-time 20 -o "$tmp_raw"; then
         if grep -qE '^(proxies|proxy-providers):' "$tmp_raw"; then
           ok="1"
           break
@@ -74,7 +91,7 @@ _vpn_update_cfg() {
   fi
 
   local tmp_new
-  tmp_new="$(mktemp /tmp/mihomo_new.XXXXXX)"
+  tmp_new="$work_dir/config.yaml"
 
   if [ "$ok" != "1" ]; then
     local is_uri="0"
@@ -86,20 +103,10 @@ _vpn_update_cfg() {
 
     if [ "$is_uri" != "1" ]; then
       echo "Ошибка: сервер не вернул ни Clash YAML, ни V2Ray/base64 подписку."
-      head -c 160 "$tmp_raw" 2>/dev/null; echo ""
-      rm -f "$tmp_raw" "$tmp_new"
       return 1
     fi
 
     echo "Обнаружена V2Ray/base64 подписка — собираю конфиг (пресет: $preset)..."
-    if [ "$os" = "Linux" ]; then
-      sudo install -m 600 "$tmp_raw" "$cfg_dir/sub.txt"
-    else
-      mkdir -p "$cfg_dir"
-      cp "$tmp_raw" "$cfg_dir/sub.txt"
-      chmod 600 "$cfg_dir/sub.txt"
-    fi
-    rm -f "$tmp_raw"
     cat > "$tmp_new" <<EOF
 mixed-port: 7890
 allow-lan: false
@@ -183,10 +190,28 @@ EOF
       _vpn_preset_smart_ru_yaml >> "$tmp_new"
     fi
   else
-    local has_ec="0" has_sniffer="0" has_ru="0" has_mode="0" ru_target="DIRECT" strip_sections="0"
+    local normalized_yaml="$work_dir/provider.yaml"
+    if ! awk '
+      { sub(/\r$/, "") }
+      /^---([ \t]+#.*|[ \t]*)$/ {
+        if (started || ended) exit 1
+        started = 1; next
+      }
+      /^\.\.\.([ \t]+#.*|[ \t]*)$/ { ended = 1; next }
+      /^[ \t]*(#|$)/ { print; next }
+      /^(---|\.\.\.)([ \t]|$)|^%/ { exit 1 }
+      ended { exit 1 }
+      { started = 1; print }
+    ' "$tmp_raw" > "$normalized_yaml"; then
+      echo "Ошибка: ожидается один YAML-документ с конфигурацией Mihomo." >&2
+      return 1
+    fi
+    tmp_raw="$normalized_yaml"
+    local has_ec="0" has_sniffer="0" has_ru="0" has_mode="0" has_tun="0" ru_target="DIRECT" strip_sections="0"
     grep -q '^external-controller:' "$tmp_raw" && has_ec="1"
     grep -q '^sniffer:' "$tmp_raw" && has_sniffer="1"
     grep -q '^mode:' "$tmp_raw" && has_mode="1"
+    grep -qE "^(\"tun\"|'tun'|tun)[[:blank:]]*:" "$tmp_raw" && has_tun="1"
     grep -q 'DOMAIN-SUFFIX,ru,' "$tmp_raw" && has_ru="1"
     grep -q 'name: Российские сайты' "$tmp_raw" && ru_target="Российские сайты"
     if [ "$preset" = "smart-ru" ] || [ "$preset" = "custom" ]; then
@@ -195,9 +220,12 @@ EOF
 
     awk -v has_ec="$has_ec" -v has_sniffer="$has_sniffer" -v has_mode="$has_mode" \
         -v has_ru="$has_ru" -v ru_target="$ru_target" -v strip_sections="$strip_sections" \
-        -v api_secret="$api_secret" -v saved_mode="$saved_mode" '
+        -v api_secret="$api_secret" -v saved_mode="$saved_mode" -v has_tun="$has_tun" '
       function print_extra() {
         print "secret: \"" api_secret "\""
+        print "external-controller-unix: \"\""
+        print "external-controller-pipe: \"\""
+        print "external-controller-tls: \"\""
         print "external-controller-cors:"
         print "  allow-origins:"
         print "    - \"http://127.0.0.1:9090\""
@@ -228,16 +256,16 @@ EOF
           print "external-controller: 127.0.0.1:9090"
           print_extra()
         }
-        in_tun = 0; in_sniffer = 0; in_skip = 0; in_cors = 0
-        tun_done = 0; sniffer_done = 0; ec_done = 0; ru_done = 0
+        in_sniffer = 0; in_skip = 0; in_cors = 0
+        sniffer_done = 0; ec_done = 0; ru_done = 0
       }
       strip_sections == "1" && /^(proxy-groups|rule-providers|rules):/ {
-        in_skip = 1; in_cors = 0; in_tun = 0; in_sniffer = 0; next
+        in_skip = 1; in_cors = 0; in_sniffer = 0; next
       }
-      /^external-controller-cors:/ {
-        in_cors = 1; in_skip = 0; in_tun = 0; in_sniffer = 0; next
+      /^(external-controller-cors|external-controller-unix|external-controller-pipe|external-controller-tls):/ {
+        in_cors = 1; in_skip = 0; in_sniffer = 0; next
       }
-      /^[^ \t#]/ { in_skip = 0; in_cors = 0; in_tun = 0; in_sniffer = 0 }
+      /^[^ \t#]/ && !/^-([ \t]|$)/ { in_skip = 0; in_cors = 0; in_sniffer = 0 }
       in_skip || in_cors { next }
       /^(external-ui|external-ui-url|find-process-mode|geodata-loader|secret):/ { next }
       /^mode:/ { print "mode: " saved_mode; next }
@@ -250,13 +278,12 @@ EOF
         ec_done = 1
         next
       }
-      /^tun:/ { in_tun = 1; print; next }
-      /^sniffer:/ { in_sniffer = 1; print; next }
-      in_tun && !tun_done && /^[ \t]+enable:/ {
-        sub(/enable:[ \t]*[^ \t]+/, "enable: true")
-        tun_done = 1
-        print; next
+      # Preserve the provider settings while overriding the flags below.
+      /^("tun"|\047tun\047|tun)[[:blank:]]*:/ {
+        print "x-mihomo-lite-subscription-tun: &mihomo_lite_subscription_tun" substr($0, index($0, ":") + 1)
+        next
       }
+      /^sniffer:/ { in_sniffer = 1; print; next }
       in_sniffer && !sniffer_done && /^[ \t]+enable:/ {
         sub(/enable:[ \t]*[^ \t]+/, "enable: true")
         sniffer_done = 1
@@ -270,7 +297,14 @@ EOF
         print; next
       }
       { print }
-    ' "$tmp_raw" > "$tmp_new"
+      END {
+        print "tun:"
+        if (has_tun == "1") print "  <<: *mihomo_lite_subscription_tun"
+        print "  enable: true"
+        print "  auto-route: true"
+        if (has_tun == "0") print "  auto-detect-interface: true"
+      }
+    ' "$tmp_raw" > "$tmp_new" || return 1
     rm -f "$tmp_raw"
 
     if [ "$preset" = "smart-ru" ]; then
@@ -283,7 +317,7 @@ EOF
   local custom_rules="$cfg_dir/custom-rules.txt"
   if [ -s "$custom_rules" ]; then
     local tmp_with_rules
-    tmp_with_rules="$(mktemp /tmp/mihomo_rules.XXXXXX)"
+    tmp_with_rules="$work_dir/rules.yaml"
     awk -v rf="$custom_rules" '
       /^rules:/ && !injected {
         print
@@ -298,37 +332,74 @@ EOF
         next
       }
       { print }
-    ' "$tmp_new" > "$tmp_with_rules"
-    mv "$tmp_with_rules" "$tmp_new"
+    ' "$tmp_new" > "$tmp_with_rules" || return 1
+    mv "$tmp_with_rules" "$tmp_new" || return 1
   fi
 
   echo "Проверяю конфиг через mihomo -t..."
-  if ! "$mihomo_bin" -t -f "$tmp_new" -d "$cfg_dir"; then
+  local test_cfg="$tmp_new" safe_paths="${SAFE_PATHS:-}"
+  if [ "$ok" != "1" ]; then
+    test_cfg="$work_dir/validate.yaml"
+    sed "s|^    path: \./sub\.txt$|    path: $tmp_raw|" "$tmp_new" > "$test_cfg" || return 1
+    safe_paths="${safe_paths:+$safe_paths:}$work_dir"
+  fi
+  if ! SAFE_PATHS="$safe_paths" "$mihomo_bin" -t -f "$test_cfg" -d "$cfg_dir"; then
     echo "Проверка не прошла! Старый конфиг и ссылка сохранены."
-    rm -f "$tmp_new"
     return 1
   fi
 
-  if [ -n "$new_url" ]; then
-    if [ "$os" = "Linux" ]; then
-      printf '%s\n' "$new_url" | sudo tee "$url_file" >/dev/null
-      sudo chmod 600 "$url_file"
-    else
-      mkdir -p "$cfg_dir"
-      printf '%s\n' "$new_url" > "$url_file"
-      chmod 600 "$url_file"
+  local name mode
+  local -a changed=() pending=()
+  [ "$ok" = "1" ] || pending+=(sub.txt)
+  printf '%s\n' "$url" > "$work_dir/subscription.url" || return 1
+  pending+=(subscription.url)
+  if [ -n "$new_preset" ]; then
+    printf '%s\n' "$new_preset" > "$work_dir/preset.txt" || return 1
+    pending+=(preset.txt)
+  fi
+  for name in "${pending[@]}" config.yaml; do
+    mode=600
+    [ "$name" != "preset.txt" ] || mode=644
+    _vpn_config_fs install -m "$mode" "$work_dir/$name" "$lock_dir/new.$name" || return 1
+    if [ -f "$cfg_dir/$name" ]; then
+      _vpn_config_fs install -m "$mode" "$cfg_dir/$name" "$lock_dir/old.$name" || return 1
     fi
-    echo "Ссылка подписки сохранена в $url_file"
+  done
+  if [ -f "$cfg" ]; then
+    _vpn_config_fs install -m 600 "$cfg" "$lock_dir/config.yaml.bak" &&
+      _vpn_config_fs mv -f "$lock_dir/config.yaml.bak" "$cfg.bak" || return 1
   fi
 
-  if [ "$os" = "Linux" ]; then
-    [ -f "$cfg" ] && sudo cp "$cfg" "$bak_cfg" && sudo chmod 600 "$bak_cfg"
-    sudo install -m 600 "$tmp_new" "$cfg"
-    rm -f "$tmp_new"
-  else
-    [ -f "$cfg" ] && cp "$cfg" "$bak_cfg" && chmod 600 "$bak_cfg"
-    mv "$tmp_new" "$cfg"
-    chmod 600 "$cfg"
-  fi
+  _vpn_restore_update() {
+    local file
+    for file in "${changed[@]}"; do
+      if _vpn_config_fs test -f "$lock_dir/old.$file"; then
+        _vpn_config_fs mv -f "$lock_dir/old.$file" "$cfg_dir/$file" || keep_lock=1
+      else
+        _vpn_config_fs rm -f "$cfg_dir/$file" || keep_lock=1
+      fi
+    done
+    if [ "$keep_lock" -eq 1 ]; then
+      echo "Ошибка восстановления. Резервные копии сохранены в $lock_dir" >&2
+    fi
+  }
+  trap '_vpn_restore_update; exit 1' HUP INT TERM
+  for name in "${pending[@]}" config.yaml; do
+    changed+=("$name")
+    if ! _vpn_config_fs mv -f "$lock_dir/new.$name" "$cfg_dir/$name"; then
+      _vpn_restore_update
+      return 1
+    fi
+  done
+  trap 'exit 1' HUP INT TERM
+  [ -z "$new_url" ] || echo "Ссылка подписки сохранена в $url_file"
   echo "Конфиг обновлён успешно!"
+)
+
+_vpn_update_and_reload() {
+  local cfg_dir="$1"
+  _vpn_update_cfg "$@" || return 1
+  if pgrep -x mihomo >/dev/null 2>&1; then
+    _vpn_reload "$cfg_dir"
+  fi
 }

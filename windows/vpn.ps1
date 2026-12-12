@@ -42,11 +42,9 @@ function vpn {
                 Write-Host "Использование: vpn add <URL-подписки>" -ForegroundColor Yellow
                 return
             }
-            New-Item -ItemType Directory -Force -Path $MihomoDir | Out-Null
-            Set-Content -Path (Join-Path $MihomoDir "subscription.url") -Value $Arg -NoNewline
-            Write-Host "Ссылка подписки сохранена в $(Join-Path $MihomoDir 'subscription.url')"
-            $presetFile = Join-Path $MihomoDir "preset"
-            if (-not (Test-Path $presetFile)) {
+            $selectedPreset = ""
+            $presetFile = Join-Path $MihomoDir "preset.txt"
+            if (-not (Test-Path $presetFile) -and -not (Test-Path (Join-Path $MihomoDir "subscription.url"))) {
                 Write-Host ""
                 Write-Host "Выберите набор правил маршрутизации:"
                 Write-Host "  1) smart-ru — готовый пресет (.ru напрямую, YouTube/Discord/TG/AI через VPN, реклама/торренты) [по умолчанию]"
@@ -54,19 +52,19 @@ function vpn {
                 Write-Host "  3) provider — правила из самой подписки как есть"
                 $pChoice = (Read-Host "Выбор [1/2/3]").Trim()
                 switch ($pChoice) {
-                    { $_ -in @("2", "custom") }   { Set-VpnPreset -MihomoDir $MihomoDir -Preset "custom" }
-                    { $_ -in @("3", "provider") } { Set-VpnPreset -MihomoDir $MihomoDir -Preset "provider" }
-                    default                       { Set-VpnPreset -MihomoDir $MihomoDir -Preset "smart-ru" }
+                    { $_ -in @("2", "custom") }   { $selectedPreset = "custom" }
+                    { $_ -in @("3", "provider") } { $selectedPreset = "provider" }
+                    default                       { $selectedPreset = "smart-ru" }
                 }
             }
-            Update-MihomoConfig -MihomoDir $MihomoDir -MihomoBin $MihomoBin | Out-Null
+            Update-MihomoConfigAndReload -MihomoDir $MihomoDir -MihomoBin $MihomoBin -NewUrl $Arg -NewPreset $selectedPreset | Out-Null
         }
         "update" {
             if (-not (Test-Path (Join-Path $MihomoDir "subscription.url"))) {
                 Write-Host "Ошибка: подписка не настроена. Сначала выполните: vpn add <URL>" -ForegroundColor Red
                 return
             }
-            Update-MihomoConfig -MihomoDir $MihomoDir -MihomoBin $MihomoBin | Out-Null
+            Update-MihomoConfigAndReload -MihomoDir $MihomoDir -MihomoBin $MihomoBin | Out-Null
         }
         "preset" {
             if (-not $Arg) {
@@ -81,11 +79,12 @@ function vpn {
                 Write-Host "Неизвестный пресет: $Arg (доступно: smart-ru, custom, provider)" -ForegroundColor Red
                 return
             }
-            Set-VpnPreset -MihomoDir $MihomoDir -Preset $p
-            Write-Host "Пресет переключён на: $p" -ForegroundColor Green
             if (Test-Path (Join-Path $MihomoDir "subscription.url")) {
-                Update-MihomoConfig -MihomoDir $MihomoDir -MihomoBin $MihomoBin | Out-Null
+                if (-not (Update-MihomoConfigAndReload -MihomoDir $MihomoDir -MihomoBin $MihomoBin -NewPreset $p)) { return }
+            } else {
+                Set-VpnPreset -MihomoDir $MihomoDir -Preset $p
             }
+            Write-Host "Пресет переключён на: $p" -ForegroundColor Green
         }
         "mode" {
             if (-not $Arg) {

@@ -50,24 +50,27 @@ function Invoke-VpnOn {
         Write-Host "Сначала добавьте подписку: vpn add <URL>"
         return
     }
-    if (Get-Process -Name mihomo -ErrorAction SilentlyContinue) {
-        Write-Host "mihomo уже запущен"
-        return
+    if (-not (Get-Process -Name mihomo -ErrorAction SilentlyContinue)) {
+        Start-Process -FilePath $MihomoBin -ArgumentList "-d `"$MihomoDir`"" -Verb RunAs -WindowStyle Hidden
     }
-    Start-Process -FilePath $MihomoBin -ArgumentList "-d `"$MihomoDir`"" -Verb RunAs -WindowStyle Hidden
     $started = $false
+    $apiReady = $false
     for ($i = 0; $i -lt 6; $i++) {
         try {
-            Invoke-VpnApi -MihomoDir $MihomoDir -Path "/version" -TimeoutSec 1 | Out-Null
-            $started = $true
-            break
-        } catch {
-            Start-Sleep -Milliseconds 500
-        }
+            $cfg = Invoke-VpnApi -MihomoDir $MihomoDir -Path "/configs" -TimeoutSec 1
+            $apiReady = $true
+            if ($cfg.tun.enable -eq $true -and $cfg.tun.'auto-route' -eq $true) {
+                $started = $true
+                break
+            }
+        } catch {}
+        Start-Sleep -Milliseconds 500
     }
     if ($started) {
         & ipconfig.exe /flushdns *> $null
         Write-Host "VPN ON (mihomo TUN)" -ForegroundColor Green
+    } elseif ($apiReady) {
+        Write-Host "Ошибка: TUN или автоматическая маршрутизация выключены. Выполните vpn update и vpn restart." -ForegroundColor Red
     } else {
         Write-Host "Ошибка: mihomo не ответил на http://127.0.0.1:9090. Проверьте конфиг: & `"$MihomoBin`" -t -d `"$MihomoDir`"" -ForegroundColor Red
     }
@@ -261,15 +264,13 @@ function Invoke-VpnAutoupdate {
             $escDir = $MihomoDir.Replace("'", "''")
             $escBin = $MihomoBin.Replace("'", "''")
             $escLog = $logFile.Replace("'", "''")
-            $escCfg = $CfgPath.Replace("'", "''")
             $runnerCode = @"
 . '$escSp'
 if (-not (Import-VpnModules)) { exit 1 }
-`$ok = Update-MihomoConfig -MihomoDir '$escDir' -MihomoBin '$escBin'
+`$ok = Update-MihomoConfigAndReload -MihomoDir '$escDir' -MihomoBin '$escBin'
 `$ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
 if (`$ok) {
     Add-Content -Path '$escLog' -Value "[OK] `$ts"
-    Invoke-MihomoReload -MihomoDir '$escDir' -CfgPath '$escCfg' | Out-Null
 } else {
     Add-Content -Path '$escLog' -Value "[ERROR] `$ts update failed"
 }

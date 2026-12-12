@@ -23,9 +23,13 @@ function Ensure-VpnSecret {
         $v = (Get-Content -Path $sf -Raw).Trim()
         if ($v) { return $v }
     }
-    $bytes = New-Object byte[] 16
-    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
-    $tok = ($bytes | ForEach-Object { $_.ToString("x2") }) -join ""
+    $tok = Get-VpnSecret -MihomoDir $MihomoDir
+    if (-not $tok) {
+        $bytes = New-Object byte[] 16
+        $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+        $tok = ($bytes | ForEach-Object { $_.ToString("x2") }) -join ""
+    }
     [System.IO.File]::WriteAllText($sf, $tok + "`n", [System.Text.UTF8Encoding]::new($false))
     return $tok
 }

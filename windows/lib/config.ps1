@@ -4,30 +4,55 @@ function Update-MihomoConfig {
     param(
         [string]$MihomoDir,
         [string]$MihomoBin,
-        [string]$NewUrl = ""
+        [string]$NewUrl = "",
+        [string]$NewPreset = ""
     )
 
+    $lock = $null
+    $workDir = Join-Path $MihomoDir (".update-" + [guid]::NewGuid().ToString("N"))
+    try {
+        New-Item -ItemType Directory -Force -Path $MihomoDir -ErrorAction Stop | Out-Null
+        $lockPath = Join-Path $MihomoDir ".update.lock"
+        $lock = [System.IO.File]::Open($lockPath, "OpenOrCreate", "ReadWrite", "None")
+        New-Item -ItemType Directory -Path $workDir -ErrorAction Stop | Out-Null
+        return Write-MihomoConfig -MihomoDir $MihomoDir -MihomoBin $MihomoBin -WorkDir $workDir -NewUrl $NewUrl -NewPreset $NewPreset
+    } catch {
+        Write-Host "Ошибка обновления: $_" -ForegroundColor Red
+        return $false
+    } finally {
+        if ($lock) {
+            if (-not (Test-Path -LiteralPath (Join-Path $workDir "restore-needed"))) {
+                Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            $lock.Dispose()
+        }
+    }
+}
+
+function Write-MihomoConfig {
+    param([string]$MihomoDir, [string]$MihomoBin, [string]$WorkDir, [string]$NewUrl, [string]$NewPreset)
     $UrlFile   = Join-Path $MihomoDir "subscription.url"
     $CfgPath   = Join-Path $MihomoDir "config.yaml"
-    $NewCfg    = Join-Path $MihomoDir "config.yaml.new"
+    $NewCfg    = Join-Path $WorkDir "config.yaml"
     $BakCfg    = Join-Path $MihomoDir "config.yaml.bak"
-    $Preset    = Get-VpnPreset -MihomoDir $MihomoDir
+    $Preset    = if ($NewPreset) { $NewPreset } else { Get-VpnPreset -MihomoDir $MihomoDir }
     $SavedMode = Get-VpnMode -MihomoDir $MihomoDir
+    $utf8      = [System.Text.UTF8Encoding]::new($false)
 
     $Url = ""
     if ($NewUrl) {
-        if (-not ($NewUrl -match "^https?://")) {
-            Write-Host "Ошибка: укажите корректную ссылку http:// или https://" -ForegroundColor Red
-            return $false
-        }
-        $Url = $NewUrl.Trim()
+        $Url = $NewUrl
     } else {
         if (-not (Test-Path $UrlFile)) {
             Write-Host "Не найден файл со ссылкой: $UrlFile" -ForegroundColor Red
             Write-Host "Добавьте подписку командой: vpn add <URL>"
             return $false
         }
-        $Url = (Get-Content -Path $UrlFile -Raw).Trim()
+        $Url = [System.IO.File]::ReadAllText($UrlFile).TrimEnd([char[]]"`r`n")
+    }
+    if ($Url -notmatch '^https?://' -or $Url -match '[\r\n]') {
+        Write-Host "Ошибка: укажите корректную однострочную ссылку http:// или https://" -ForegroundColor Red
+        return $false
     }
 
     $ApiSecret = Ensure-VpnSecret -MihomoDir $MihomoDir
@@ -38,7 +63,7 @@ function Update-MihomoConfig {
     } catch {}
 
     Write-Host "Скачиваю свежую подписку (пресет: $Preset)..."
-    $RawFile = Join-Path $MihomoDir "raw.tmp"
+    $RawFile = Join-Path $WorkDir "raw.tmp"
     $text = ""
     $curlOut = ""
     $uaList = @(
@@ -49,10 +74,11 @@ function Update-MihomoConfig {
         @{ ua = "v2rayN/6.60"; hwid = $false },
         @{ ua = "HiddifyNext/2.0.5"; hwid = $false }
     )
-    $curlCfgLine = "url = `"$Url`""
+    $escapedUrl = $Url.Replace('\', '\\').Replace('"', '\"')
+    $curlCfgLine = "url = `"$escapedUrl`""
     foreach ($entry in $uaList) {
         if (Test-Path $RawFile) { Remove-Item $RawFile -Force }
-        $curlArgs = @("-fsSL", "-K", "-", "-A", $entry.ua, "--max-time", "20", "-o", $RawFile)
+        $curlArgs = @("-q", "-fsSL", "-K", "-", "--proto", "=http,https", "--proto-redir", "=http,https", "-A", $entry.ua, "--max-time", "20", "-o", $RawFile)
         if ($entry.hwid) {
             $curlArgs += @("-H", "x-hwid: $Hwid", "-H", "x-device-os: Windows", "-H", "x-ver-os: $([System.Environment]::OSVersion.Version.ToString())", "-H", "x-device-model: PC")
         }
@@ -84,6 +110,7 @@ function Update-MihomoConfig {
         return $false
     }
 
+    $pending = @()
     if ($text -notmatch "proxies:" -and $text -notmatch "proxy-providers:") {
         $isUriList = ($text -match "(?m)^(vless|vmess|trojan|ss|ssr|hy2|hysteria2|tuic)://")
         if (-not $isUriList) {
@@ -99,15 +126,14 @@ function Update-MihomoConfig {
         }
 
         if (-not $isUriList) {
-            $preview = $text.Substring(0, [Math]::Min(160, $text.Length)).Replace("`r", "").Replace("`n", " ")
-            Write-Host "Ошибка: сервер вернул неизвестный формат (не Clash YAML и не V2Ray/base64):" -ForegroundColor Red
-            Write-Host "  $preview" -ForegroundColor DarkGray
+            Write-Host "Ошибка: сервер вернул неизвестный формат (не Clash YAML и не V2Ray/base64)." -ForegroundColor Red
             return $false
         }
 
         Write-Host "Обнаружена V2Ray/base64 подписка — собираю конфиг (пресет: $Preset)..." -ForegroundColor Cyan
-        $SubFile = Join-Path $MihomoDir "sub.txt"
-        [System.IO.File]::WriteAllText($SubFile, $text.Trim() + "`n", [System.Text.UTF8Encoding]::new($false))
+        $SubFile = Join-Path $WorkDir "sub.txt"
+        [System.IO.File]::WriteAllText($SubFile, $text.Trim() + "`n", $utf8)
+        $pending += "sub.txt"
         $presetBlock = if ($Preset -eq "custom") { Get-VpnPresetCustomYaml } else { Get-VpnPresetSmartRuYaml }
         $text = @"
 mixed-port: 7890
@@ -191,9 +217,26 @@ $presetBlock
         $rawLines = $text -split "`r?`n"
         $kept = New-Object System.Collections.Generic.List[string]
         $skip = $false
+        $documentStarted = $false
+        $documentEnded = $false
         $stripRules = ($Preset -in @("smart-ru", "custom"))
         foreach ($ln in $rawLines) {
-            if ($ln -match "^external-controller-cors:") {
+            if ($ln -match '^---([ \t]+#.*|[ \t]*)$' -and -not $documentStarted -and -not $documentEnded) {
+                $documentStarted = $true
+                continue
+            }
+            if ($ln -match '^\.\.\.([ \t]+#.*|[ \t]*)$') {
+                $documentEnded = $true
+                continue
+            }
+            if ($ln -notmatch '^[ \t]*(#|$)') {
+                if ($documentEnded -or $ln -match '^(---|\.\.\.)([ \t]|$)|^%') {
+                    Write-Host "Ошибка: ожидается один YAML-документ с конфигурацией Mihomo." -ForegroundColor Red
+                    return $false
+                }
+                $documentStarted = $true
+            }
+            if ($ln -match "^(external-controller-cors|external-controller-unix|external-controller-pipe|external-controller-tls):") {
                 $skip = $true
                 continue
             }
@@ -201,7 +244,7 @@ $presetBlock
                 $skip = $true
                 continue
             }
-            if ($ln -match "^[^ \t#]") {
+            if ($ln -match "^[^ \t#]" -and $ln -notmatch "^-(?:[ \t]|$)") {
                 $skip = $false
             }
             if (-not $skip) { $kept.Add($ln) }
@@ -218,6 +261,9 @@ $presetBlock
 
         $extraLines = @(
             "secret: `"$ApiSecret`"",
+            'external-controller-unix: ""',
+            'external-controller-pipe: ""',
+            'external-controller-tls: ""',
             "external-controller-cors:",
             "  allow-origins:",
             '    - "http://127.0.0.1:9090"',
@@ -246,12 +292,19 @@ $presetBlock
         $extra = $extraLines -join "`n"
 
         if ($text -match "(?m)^external-controller:") {
-            $text = [regex]::Replace($text, "(?m)^external-controller:\s*.*$", "external-controller: 127.0.0.1:9090`n$extra", 1)
+            $text = [regex]::Replace($text, "(?m)^external-controller:[^\r\n]*", "external-controller: 127.0.0.1:9090`n$extra")
         } else {
             $text = "external-controller: 127.0.0.1:9090`n$extra`n$text"
         }
 
-        $text = [regex]::Replace($text, "(?m)(^tun:\r?\n\s+enable:\s*)\S+", "`${1}true", 1)
+        # Preserve provider settings while overriding the flags below.
+        $tunKey = '(?m)^(?:"tun"|''tun''|tun)[ \t]*:'
+        if ($text -match $tunKey) {
+            $text = [regex]::Replace($text, $tunKey, "x-mihomo-lite-subscription-tun: &mihomo_lite_subscription_tun")
+            $text += "`ntun:`n  <<: *mihomo_lite_subscription_tun`n  enable: true`n  auto-route: true`n"
+        } else {
+            $text += "`ntun:`n  enable: true`n  auto-route: true`n  auto-detect-interface: true`n"
+        }
         $text = [regex]::Replace($text, "(?m)(^sniffer:\r?\n\s+enable:\s*)\S+", "`${1}true", 1)
 
         if ($Preset -eq "smart-ru") {
@@ -278,24 +331,74 @@ $presetBlock
         }
     }
 
-    [System.IO.File]::WriteAllText($NewCfg, $text, [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText($NewCfg, $text, $utf8)
+    $testCfg = $NewCfg
+    if ($pending -contains "sub.txt") {
+        $testCfg = Join-Path $WorkDir "validate.yaml"
+        $testText = $text.Replace("    path: ./sub.txt", "    path: ./$([System.IO.Path]::GetFileName($WorkDir))/sub.txt")
+        [System.IO.File]::WriteAllText($testCfg, $testText, $utf8)
+    }
 
     Write-Host "Проверяю конфиг через mihomo -t..."
-    $testOut = & $MihomoBin -t -f $NewCfg -d $MihomoDir 2>&1
+    $testOut = & $MihomoBin -t -f $testCfg -d $MihomoDir 2>&1
     if ($LASTEXITCODE -ne 0) {
         Write-Host "Проверка не прошла! Старый конфиг и ссылка сохранены." -ForegroundColor Red
         $testOut | ForEach-Object { Write-Host $_ }
-        Remove-Item $NewCfg -Force
         return $false
     }
 
     if ($NewUrl) {
-        [System.IO.File]::WriteAllText($UrlFile, $Url + "`n", [System.Text.UTF8Encoding]::new($false))
-        Write-Host "Ссылка подписки сохранена в $UrlFile"
+        [System.IO.File]::WriteAllText((Join-Path $WorkDir "subscription.url"), $Url + "`n", $utf8)
+        $pending += "subscription.url"
+    }
+    if ($NewPreset) {
+        [System.IO.File]::WriteAllText((Join-Path $WorkDir "preset.txt"), $NewPreset + "`n", $utf8)
+        $pending += "preset.txt"
+    }
+    $pending += "config.yaml"
+    foreach ($name in $pending) {
+        $file = Join-Path $MihomoDir $name
+        if (Test-Path -LiteralPath $file) {
+            Copy-Item -LiteralPath $file -Destination (Join-Path $WorkDir "old.$name") -ErrorAction Stop
+        }
+    }
+    if (Test-Path -LiteralPath $CfgPath) {
+        Copy-Item -LiteralPath $CfgPath -Destination $BakCfg -Force -ErrorAction Stop
     }
 
-    if (Test-Path $CfgPath) { Move-Item -Path $CfgPath -Destination $BakCfg -Force }
-    Move-Item -Path $NewCfg -Destination $CfgPath -Force
+    $changed = @()
+    try {
+        foreach ($name in $pending) {
+            $changed += $name
+            Move-Item -LiteralPath (Join-Path $WorkDir $name) -Destination (Join-Path $MihomoDir $name) -Force -ErrorAction Stop
+        }
+    } catch {
+        foreach ($name in $changed) {
+            $file = Join-Path $MihomoDir $name
+            $backup = Join-Path $WorkDir "old.$name"
+            try {
+                if (Test-Path -LiteralPath $backup) {
+                    Move-Item -LiteralPath $backup -Destination $file -Force -ErrorAction Stop
+                } elseif (Test-Path -LiteralPath $file) {
+                    Remove-Item -LiteralPath $file -Force -ErrorAction Stop
+                }
+            } catch {
+                [System.IO.File]::WriteAllText((Join-Path $WorkDir "restore-needed"), "")
+                Write-Host "Ошибка восстановления. Резервные копии сохранены в $WorkDir" -ForegroundColor Red
+            }
+        }
+        throw
+    }
+    if ($NewUrl) { Write-Host "Ссылка подписки сохранена в $UrlFile" }
     Write-Host "Конфиг обновлён успешно!" -ForegroundColor Green
+    return $true
+}
+
+function Update-MihomoConfigAndReload {
+    param([string]$MihomoDir, [string]$MihomoBin, [string]$NewUrl = "", [string]$NewPreset = "")
+    if (-not (Update-MihomoConfig @PSBoundParameters)) { return $false }
+    if (Get-Process -Name mihomo -ErrorAction SilentlyContinue) {
+        return Invoke-MihomoReload -MihomoDir $MihomoDir -CfgPath (Join-Path $MihomoDir "config.yaml")
+    }
     return $true
 }

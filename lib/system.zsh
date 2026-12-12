@@ -121,28 +121,33 @@ _vpn_cmd_on() {
   fi
   if [ "$os" = "Darwin" ]; then
     if [ -f "$cfg_dir/autostart.off" ]; then
-      sudo brew services run mihomo
+      sudo brew services run mihomo || return 1
     else
-      sudo brew services start mihomo
+      sudo brew services start mihomo || return 1
     fi
   else
-    sudo systemctl start mihomo
+    sudo systemctl start mihomo || return 1
   fi
-  local i=0 started=0
+  local i=0 cfg_json="" api_ready=0 tun_json
   while [ $i -lt 6 ]; do
-    if _vpn_curl_api "$cfg_dir" --max-time 1 "http://127.0.0.1:9090/version" >/dev/null 2>&1; then
-      started=1
-      break
+    if cfg_json="$(_vpn_curl_api "$cfg_dir" --max-time 1 "http://127.0.0.1:9090/configs" 2>/dev/null)"; then
+      api_ready=1
+      tun_json="$(printf '%s' "$cfg_json" | grep -oE '"tun"[[:space:]]*:[[:space:]]*\{[^}]*\}' || true)"
+      if printf '%s' "$tun_json" | grep -qE '"enable"[[:space:]]*:[[:space:]]*true' &&
+         printf '%s' "$tun_json" | grep -qE '"auto-route"[[:space:]]*:[[:space:]]*true'; then
+        echo "VPN ON (mihomo TUN)"
+        return 0
+      fi
     fi
     sleep 0.5
     i=$((i + 1))
   done
-  if [ "$started" = "1" ]; then
-    echo "VPN ON (mihomo TUN)"
+  if [ "$api_ready" -eq 1 ]; then
+    echo "Ошибка: TUN или автоматическая маршрутизация выключены. Выполните vpn update и vpn restart." >&2
   else
-    echo "Ошибка: mihomo не ответил на http://127.0.0.1:9090. Проверьте конфиг: mihomo -t -d $cfg_dir"
-    return 1
+    echo "Ошибка: mihomo не ответил на http://127.0.0.1:9090. Проверьте конфиг: mihomo -t -d $cfg_dir" >&2
   fi
+  return 1
 }
 
 _vpn_cmd_off() {
@@ -389,19 +394,28 @@ EOF
   else
     case "$sub" in
       on)
-        sudo mkdir -p "$cfg_dir"
-        printf '%s\n' "$hours" | sudo tee "$hours_file" >/dev/null
-        sudo chmod 644 "$hours_file"
-        sudo tee /etc/systemd/system/mihomo-update.service >/dev/null <<EOF
+        local service_dir="/etc/mihomo-lite"
+        sudo systemctl stop mihomo-update.timer mihomo-update.service 2>/dev/null || true
+        sudo install -d -o root -g root -m 755 "$service_dir" "$service_dir/lib" || return 1
+        sudo install -o root -g root -m 644 "$_VPN_BASE_DIR/vpn.zsh" "$service_dir/vpn.zsh" || return 1
+        local module
+        for module in api presets config rules system; do
+          sudo install -o root -g root -m 644 "$_VPN_BASE_DIR/lib/$module.zsh" "$service_dir/lib/$module.zsh" || return 1
+        done
+        sudo mkdir -p "$cfg_dir" || return 1
+        printf '%s\n' "$hours" | sudo tee "$hours_file" >/dev/null || return 1
+        sudo chmod 644 "$hours_file" || return 1
+        sudo tee /etc/systemd/system/mihomo-update.service >/dev/null <<'EOF' || return 1
 [Unit]
 Description=mihomo-lite subscription auto-update
 After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/env bash -c 'source "$script_path" && if vpn update >> "$log_file" 2>&1; then echo "[OK] \$(date "+%%Y-%%m-%%d %%H:%%M:%%S")" >> "$log_file"; else echo "[ERROR] \$(date "+%%Y-%%m-%%d %%H:%%M:%%S") update failed" >> "$log_file"; fi'
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/bin/bash -c 'source /etc/mihomo-lite/vpn.zsh && vpn update'
 EOF
-        sudo tee /etc/systemd/system/mihomo-update.timer >/dev/null <<EOF
+        sudo tee /etc/systemd/system/mihomo-update.timer >/dev/null <<EOF || return 1
 [Unit]
 Description=Periodic mihomo-lite subscription update (every ${hours}h)
 
@@ -413,12 +427,13 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
-        sudo systemctl daemon-reload
-        sudo systemctl enable --now mihomo-update.timer
-        echo "Автообновление подписки включено: каждые $hours ч. (лог: $log_file)"
+        sudo systemctl daemon-reload || return 1
+        sudo systemctl enable --now mihomo-update.timer || return 1
+        echo "Автообновление подписки включено: каждые $hours ч. (лог: journalctl -u mihomo-update.service)"
         ;;
       off)
         sudo systemctl disable --now mihomo-update.timer 2>/dev/null || true
+        sudo systemctl stop mihomo-update.service 2>/dev/null || true
         sudo rm -f /etc/systemd/system/mihomo-update.timer /etc/systemd/system/mihomo-update.service "$hours_file"
         sudo systemctl daemon-reload
         echo "Автообновление подписки выключено"
@@ -608,8 +623,10 @@ _vpn_cmd_uninstall() {
   else
     sudo systemctl disable --now mihomo 2>/dev/null || true
     sudo systemctl disable --now mihomo-update.timer 2>/dev/null || true
+    sudo systemctl stop mihomo-update.service 2>/dev/null || true
     sudo rm -f /etc/systemd/system/mihomo.service /etc/systemd/system/mihomo-update.service /etc/systemd/system/mihomo-update.timer
     sudo systemctl daemon-reload
+    sudo rm -rf /etc/mihomo-lite
     sudo rm -rf "$cfg_dir"
   fi
   local rc

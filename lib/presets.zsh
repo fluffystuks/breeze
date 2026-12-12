@@ -301,10 +301,10 @@ _vpn_save_mode() {
   local os
   os="$(uname -s)"
   if [ "$os" = "Linux" ]; then
-    printf '%s\n' "$mode" | sudo tee "$cfg_dir/mode.txt" >/dev/null
+    printf '%s\n' "$mode" | sudo tee "$cfg_dir/mode.txt" >/dev/null || return 1
     sudo chmod 644 "$cfg_dir/mode.txt"
   else
-    mkdir -p "$cfg_dir"
+    mkdir -p "$cfg_dir" || return 1
     printf '%s\n' "$mode" > "$cfg_dir/mode.txt"
   fi
 }

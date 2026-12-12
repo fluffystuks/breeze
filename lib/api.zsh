@@ -13,7 +13,8 @@ _vpn_get_secret() {
   fi
 }
 
-_vpn_ensure_secret() {
+_vpn_ensure_secret() (
+  umask 077
   local cfg_dir="$1"
   local sf="$cfg_dir/api.secret"
   local os
@@ -26,8 +27,9 @@ _vpn_ensure_secret() {
       return 0
     fi
   fi
-  local tok=""
-  if command -v openssl >/dev/null 2>&1; then
+  local tok
+  tok="$(_vpn_get_secret "$cfg_dir")"
+  if [ -z "$tok" ] && command -v openssl >/dev/null 2>&1; then
     tok="$(openssl rand -hex 16 2>/dev/null || true)"
   fi
   if [ -z "$tok" ] && [ -r /dev/urandom ]; then
@@ -36,17 +38,21 @@ _vpn_ensure_secret() {
   [ -z "$tok" ] && tok="mh$(date +%s)$$"
 
   if [ "$os" = "Linux" ]; then
-    sudo mkdir -p "$cfg_dir"
-    printf '%s\n' "$tok" | sudo tee "$sf" >/dev/null
-    sudo chown "$(id -un):$(id -gn)" "$sf" 2>/dev/null || true
-    sudo chmod 600 "$sf"
+    local token_file
+    token_file="$(mktemp /tmp/mihomo_secret.XXXXXX)" || return 1
+    trap 'rm -f "$token_file"' EXIT
+    printf '%s\n' "$tok" > "$token_file" || return 1
+    if [ "$(id -u)" -eq 0 ]; then
+      install -m 600 "$token_file" "$sf" || return 1
+    else
+      sudo install -m 600 -o "$(id -u)" -g "$(id -g)" "$token_file" "$sf" || return 1
+    fi
   else
-    mkdir -p "$cfg_dir"
-    printf '%s\n' "$tok" > "$sf"
-    chmod 600 "$sf"
+    mkdir -p "$cfg_dir" || return 1
+    printf '%s\n' "$tok" > "$sf" && chmod 600 "$sf" || return 1
   fi
   printf '%s' "$tok"
-}
+)
 
 _vpn_curl_api() {
   local cfg_dir="$1"

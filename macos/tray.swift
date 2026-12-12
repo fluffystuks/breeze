@@ -444,9 +444,22 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let autostartOff = FileManager.default.fileExists(atPath: (config.cfgDir as NSString).appendingPathComponent("autostart.off"))
         let sub = autostartOff ? "run" : "start"
         runAdminShell("\(brew) services \(sub) mihomo") { [weak self] ok in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                self?.refreshAsync()
-                if ok { self?.notify("VPN включён") }
+            guard ok, let self else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                var ready = false
+                for _ in 0..<6 {
+                    let config = self.client.requestJSON(path: "/configs", timeout: 1)
+                    if let tun = config?["tun"] as? [String: Any],
+                       tun["enable"] as? Bool == true, tun["auto-route"] as? Bool == true {
+                        ready = true
+                        break
+                    }
+                    Thread.sleep(forTimeInterval: 0.5)
+                }
+                self.refreshAsync()
+                DispatchQueue.main.async {
+                    self.notify(ready ? "VPN включён" : "Не удалось подтвердить запуск TUN")
+                }
             }
         }
     }

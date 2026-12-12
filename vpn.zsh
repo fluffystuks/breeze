@@ -48,14 +48,8 @@ vpn() {
         echo "Использование: vpn add <URL-подписки>"
         return 1
       fi
-      mkdir -p "$cfg_dir" 2>/dev/null || sudo mkdir -p "$cfg_dir"
-      if [ -w "$cfg_dir" ]; then
-        printf '%s\n' "$2" > "$cfg_dir/subscription.url"
-      else
-        printf '%s\n' "$2" | sudo tee "$cfg_dir/subscription.url" >/dev/null
-      fi
-      echo "Ссылка подписки сохранена в $cfg_dir/subscription.url"
-      if [ ! -f "$cfg_dir/preset" ] && [ -t 0 ]; then
+      local selected_preset=""
+      if [ ! -f "$cfg_dir/preset.txt" ] && [ ! -f "$cfg_dir/subscription.url" ] && [ -t 0 ]; then
         echo ""
         echo "Выберите набор правил маршрутизации:"
         echo "  1) smart-ru — готовый пресет (.ru напрямую, YouTube/Discord/TG/AI через VPN, реклама/торренты) [по умолчанию]"
@@ -65,19 +59,19 @@ vpn() {
         local p_choice=""
         read -r p_choice
         case "$p_choice" in
-          2|custom)   _vpn_save_preset "$cfg_dir" "custom" ;;
-          3|provider) _vpn_save_preset "$cfg_dir" "provider" ;;
-          *)          _vpn_save_preset "$cfg_dir" "smart-ru" ;;
+          2|custom)   selected_preset="custom" ;;
+          3|provider) selected_preset="provider" ;;
+          *)          selected_preset="smart-ru" ;;
         esac
       fi
-      _vpn_update_cfg "$cfg_dir"
+      _vpn_update_and_reload "$cfg_dir" "$2" "$selected_preset"
       ;;
     update)
       if [ ! -f "$cfg_dir/subscription.url" ]; then
         echo "Ошибка: подписка не настроена. Сначала выполните: vpn add <URL>"
         return 1
       fi
-      _vpn_update_cfg "$cfg_dir"
+      _vpn_update_and_reload "$cfg_dir"
       ;;
     preset)
       local sub="${2:-}"
@@ -91,11 +85,12 @@ vpn() {
       fi
       case "$sub" in
         smart-ru|custom|provider)
-          _vpn_save_preset "$cfg_dir" "$sub" || return 1
-          echo "Пресет переключён на: $sub"
           if [ -f "$cfg_dir/subscription.url" ]; then
-            _vpn_update_cfg "$cfg_dir"
+            _vpn_update_and_reload "$cfg_dir" "" "$sub" || return 1
+          else
+            _vpn_save_preset "$cfg_dir" "$sub" || return 1
           fi
+          echo "Пресет переключён на: $sub"
           ;;
         *)
           echo "Неизвестный пресет: $sub (доступно: smart-ru, custom, provider)"
@@ -119,9 +114,15 @@ vpn() {
             echo "Ошибка: не найден API-секрет в $cfg_dir. Выполните vpn update."
             return 1
           fi
-          _vpn_save_mode "$cfg_dir" "$m"
-          _vpn_curl_api "$cfg_dir" -X PATCH "http://127.0.0.1:9090/configs" -H "Content-Type: application/json" -d "{\"mode\":\"$m\"}" >/dev/null
-          _vpn_curl_api "$cfg_dir" -X DELETE "http://127.0.0.1:9090/connections" >/dev/null 2>&1 || true
+          if ! _vpn_curl_api "$cfg_dir" --max-time 4 -X PATCH "http://127.0.0.1:9090/configs" -H "Content-Type: application/json" -d "{\"mode\":\"$m\"}" >/dev/null; then
+            echo "Не удалось переключить режим через API" >&2
+            return 1
+          fi
+          _vpn_curl_api "$cfg_dir" --max-time 4 -X DELETE "http://127.0.0.1:9090/connections" >/dev/null 2>&1 || true
+          if ! _vpn_save_mode "$cfg_dir" "$m"; then
+            echo "Режим переключён, но сохранить его не удалось" >&2
+            return 1
+          fi
           echo "Режим переключён на: $m"
           ;;
         *)
