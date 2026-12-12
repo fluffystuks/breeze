@@ -65,10 +65,15 @@ _vpn_update_cfg() {
     "$url" -o "$tmp_raw" && grep -qE '^(proxies|proxy-providers):' "$tmp_raw"; then
     ok="1"
   else
-    for ua in "clash-verge/v2.0.0" "mihomo/1.19.35"; do
-      if curl -fsSL -A "$ua" --max-time 20 "$url" -o "$tmp_raw" && grep -qE '^(proxies|proxy-providers):' "$tmp_raw"; then
-        ok="1"
-        break
+    for ua in "clash-verge/v2.0.0" "mihomo/1.19.35" "Happ/2.0" "v2rayN/6.60" "HiddifyNext/2.0.5"; do
+      if curl -fsSL -A "$ua" --max-time 20 "$url" -o "$tmp_raw"; then
+        if grep -qE '^(proxies|proxy-providers):' "$tmp_raw"; then
+          ok="1"
+          break
+        fi
+        if grep -qE '^(vless|vmess|trojan|ss|ssr|hy2|hysteria2|tuic)://' "$tmp_raw" 2>/dev/null || base64 -d < "$tmp_raw" 2>/dev/null | grep -qE '^(vless|vmess|trojan|ss|ssr|hy2|hysteria2|tuic)://' || base64 -D < "$tmp_raw" 2>/dev/null | grep -qE '^(vless|vmess|trojan|ss|ssr|hy2|hysteria2|tuic)://'; then
+          break
+        fi
       fi
     done
   fi

@@ -39,7 +39,10 @@ function Update-MihomoConfig {
     $uaList = @(
         @{ ua = "FlClashX/v0.5.0-pre.8 core/v1.19.34 Platform/macos"; hwid = $true },
         @{ ua = "clash-verge/v2.0.0"; hwid = $false },
-        @{ ua = "mihomo/1.19.35"; hwid = $false }
+        @{ ua = "mihomo/1.19.35"; hwid = $false },
+        @{ ua = "Happ/2.0"; hwid = $false },
+        @{ ua = "v2rayN/6.60"; hwid = $false },
+        @{ ua = "HiddifyNext/2.0.5"; hwid = $false }
     )
     foreach ($entry in $uaList) {
         if (Test-Path $RawFile) { Remove-Item $RawFile -Force }
@@ -50,11 +53,22 @@ function Update-MihomoConfig {
         $curlOut = & curl.exe @args $Url 2>&1
         if ($LASTEXITCODE -eq 0 -and (Test-Path $RawFile)) {
             $candidate = [System.IO.File]::ReadAllText($RawFile, [System.Text.UTF8Encoding]::new($false))
+            $text = $candidate
             if ($candidate -match "proxies:" -or $candidate -match "proxy-providers:") {
-                $text = $candidate
                 break
             }
-            $text = $candidate
+            if ($candidate -match "(?m)^(vless|vmess|trojan|ss|ssr|hy2|hysteria2|tuic)://") {
+                break
+            }
+            try {
+                $b64 = $candidate.Trim() -replace "\s", ""
+                $pad = $b64.Length % 4
+                if ($pad -gt 0) { $b64 += "=" * (4 - $pad) }
+                $decoded = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($b64))
+                if ($decoded -match "(?m)^(vless|vmess|trojan|ss|ssr|hy2|hysteria2|tuic)://") {
+                    break
+                }
+            } catch {}
         }
     }
     if (Test-Path $RawFile) { Remove-Item $RawFile -Force }
