@@ -1,0 +1,506 @@
+# mihomo-lite: service lifecycle, status, doctor, autostart, autoupdate, upgrade, uninstall, help
+
+_vpn_macos_plist() {
+  if [ -f "/Library/LaunchDaemons/sh.brew.mihomo.plist" ]; then
+    echo "/Library/LaunchDaemons/sh.brew.mihomo.plist"
+  elif [ -f "/Library/LaunchDaemons/homebrew.mxcl.mihomo.plist" ]; then
+    echo "/Library/LaunchDaemons/homebrew.mxcl.mihomo.plist"
+  fi
+}
+
+_vpn_doctor() {
+  local cfg_dir="$1"
+  local mihomo_bin
+  mihomo_bin="$(command -v mihomo 2>/dev/null || echo "/opt/homebrew/bin/mihomo")"
+  local preset sec
+  preset="$(_vpn_get_preset "$cfg_dir")"
+  sec="$(_vpn_get_secret "$cfg_dir")"
+
+  echo "=== mihomo-lite doctor ==="
+  local proc
+  proc="$(ps -Ao pid,%cpu,rss,comm | awk '/[m]ihomo/ {printf "PID %s | CPU %s%% | RAM %.1f MB", $1, $2, $3/1024}')"
+  if [ -n "$proc" ]; then
+    echo "[OK] Процесс: $proc"
+  else
+    echo "[FAIL] Процесс mihomo не запущен (выполните: vpn on)"
+  fi
+
+  if [ -f "$cfg_dir/config.yaml" ]; then
+    if "$mihomo_bin" -t -d "$cfg_dir" >/dev/null 2>&1; then
+      echo "[OK] Конфиг валиден ($cfg_dir/config.yaml | пресет: $preset)"
+    else
+      echo "[FAIL] Ошибка в конфиге: $cfg_dir/config.yaml"
+    fi
+  else
+    echo "[FAIL] Конфиг не найден: $cfg_dir/config.yaml (выполните: vpn add <URL>)"
+  fi
+
+  local ver_json=""
+  ver_json="$(_vpn_curl_api "$cfg_dir" --max-time 2 "http://127.0.0.1:9090/version" 2>/dev/null || true)"
+  if [ -n "$ver_json" ]; then
+    local ver auth_state="защищён токеном"
+    ver="$(printf '%s' "$ver_json" | grep -oE '"version":"[^"]+"' | cut -d'"' -f4)"
+    [ -z "$sec" ] && auth_state="без токена — выполните vpn update"
+    echo "[OK] API 127.0.0.1:9090 отвечает (mihomo ${ver:-ok}, $auth_state)"
+    if command -v python3 >/dev/null 2>&1; then
+      VPN_API_SECRET="$sec" python3 - <<'PY'
+import os, json, urllib.request
+sec = os.environ.get("VPN_API_SECRET", "")
+headers = {"Authorization": f"Bearer {sec}"} if sec else {}
+req = urllib.request.Request("http://127.0.0.1:9090/configs", headers=headers)
+with urllib.request.urlopen(req, timeout=3) as r:
+    c = json.loads(r.read().decode())
+tun_on = bool((c.get("tun") or {}).get("enable"))
+sniff_on = bool(c.get("sniffing"))
+print(f"[{'OK' if tun_on else 'FAIL'}] TUN: {'включён' if tun_on else 'выключен'} | Sniffer: {'включён' if sniff_on else 'выключен'} | Режим: {c.get('mode')}")
+PY
+    fi
+  else
+    echo "[FAIL] API 127.0.0.1:9090 недоступен (или неверный api.secret)"
+  fi
+
+  if curl -fsSI --max-time 4 "https://ya.ru" >/dev/null 2>&1; then
+    echo "[OK] Доступ к РФ-сайтам (ya.ru) работает"
+  else
+    echo "[WARN] ya.ru не ответил за 4с"
+  fi
+
+  if curl -fsSI --max-time 4 "https://www.gstatic.com/generate_204" >/dev/null 2>&1; then
+    echo "[OK] Доступ к зарубежным сайтам работает"
+  else
+    echo "[WARN] gstatic.com не ответил за 4с"
+  fi
+}
+
+_vpn_help() {
+  cat <<'EOF'
+Использование: vpn <команда>
+
+Основные команды:
+  on                          Запустить VPN (mihomo TUN)
+  off                         Остановить VPN
+  restart                     Перезапустить VPN (сброс памяти)
+  status                      Статус, сервер, пинг, RAM/CPU (по умолчанию)
+  add <URL>                   Добавить или заменить ссылку подписки
+  update                      Обновить подписку и перезагрузить конфиг
+  ui                          Открыть веб-панель (с автоподстановкой токена)
+
+Управление в терминале:
+  ping [группа]               Пинг всех серверов (от быстрого к медленному)
+  use [номер|имя] [группа]    Переключить сервер прямо в консоли
+  mode [rule|global|direct]   Показать или переключить режим (сохраняется)
+  trace [N]                   Последние N соединений (домен -> правило -> маршрут)
+  doctor                      Диагностика сервиса, API, TUN, sniffer и маршрутов
+
+Пресеты и правила:
+  preset [smart-ru|custom|provider]  Выбрать пресет правил
+  rule list                          Показать свои маршруты (с номерами)
+  rule add <куда> <домен|IP>         Добавить маршрут (direct|vpn|block|ai|yt|tg|ds|games)
+  rule add "<сырое правило>"         Добавить сырое правило Clash
+  rule rm <номер|текст>              Удалить маршрут по номеру или подстроке
+  rule edit                          Редактировать custom-rules.txt (с автоприменением)
+  rule apply                         Применить изменения из custom-rules.txt
+
+Система:
+  autostart [on|off|status]            Автозапуск VPN при старте системы
+  autoupdate [on [часы]|off|status]    Автообновление подписки (по умолч. раз в 2 ч.)
+  upgrade                              Обновить бинарник ядра mihomo
+  uninstall                            Полное удаление сервисов, конфигов и алиаса
+  help                                 Показать эту справку
+EOF
+}
+
+_vpn_cmd_on() {
+  local os="$1"; shift
+  local cfg_dir="$1"; shift
+  if [ ! -f "$cfg_dir/config.yaml" ]; then
+    echo "Ошибка: конфиг не найден ($cfg_dir/config.yaml)"
+    echo "Сначала добавьте подписку: vpn add <URL>"
+    return 1
+  fi
+  if [ "$os" = "Darwin" ]; then
+    if [ -f "$cfg_dir/autostart.off" ]; then
+      sudo brew services run mihomo
+    else
+      sudo brew services start mihomo
+    fi
+  else
+    sudo systemctl start mihomo
+  fi
+  local i=0 started=0
+  while [ $i -lt 6 ]; do
+    if _vpn_curl_api "$cfg_dir" --max-time 1 "http://127.0.0.1:9090/version" >/dev/null 2>&1; then
+      started=1
+      break
+    fi
+    sleep 0.5
+    i=$((i + 1))
+  done
+  if [ "$started" = "1" ]; then
+    echo "VPN ON (mihomo TUN)"
+  else
+    echo "Ошибка: mihomo не ответил на http://127.0.0.1:9090. Проверьте конфиг: mihomo -t -d $cfg_dir"
+    return 1
+  fi
+}
+
+_vpn_cmd_off() {
+  local os="$1"; shift
+  if [ "$os" = "Darwin" ]; then
+    sudo brew services stop mihomo
+  else
+    sudo systemctl stop mihomo
+  fi
+  echo "VPN OFF"
+}
+
+_vpn_cmd_restart() {
+  local os="$1"; shift
+  if [ ! -f "$cfg_dir/config.yaml" ]; then
+    echo "Ошибка: конфиг не найден ($cfg_dir/config.yaml)"
+    return 1
+  fi
+  if [ "$os" = "Darwin" ]; then
+    if [ -f "$cfg_dir/autostart.off" ]; then
+      sudo brew services stop mihomo >/dev/null 2>&1 || true
+      sudo brew services run mihomo
+    else
+      sudo brew services restart mihomo
+    fi
+  else
+    sudo systemctl restart mihomo
+  fi
+  echo "VPN перезапущен"
+}
+
+_vpn_cmd_status() {
+  local cfg_dir="$1"; shift
+  local proc
+  proc=$(ps -Ao pid,%cpu,rss,comm | awk '/[m]ihomo/ {printf "PID %s | CPU %s%% | RAM %.1f MB\n", $1, $2, $3/1024}')
+  if [ -z "$proc" ]; then
+    echo "mihomo: stopped"
+    return 1
+  fi
+  echo "$proc"
+  local cur_preset sec
+  cur_preset="$(_vpn_get_preset "$cfg_dir")"
+  sec="$(_vpn_get_secret "$cfg_dir")"
+  if command -v python3 >/dev/null 2>&1; then
+    VPN_API_SECRET="$sec" python3 - "$cur_preset" "$cfg_dir" <<'PY'
+import os, sys, time, json, urllib.request, urllib.parse
+
+preset = sys.argv[1] if len(sys.argv) > 1 else "provider"
+cfg_dir = sys.argv[2] if len(sys.argv) > 2 else ""
+sec = os.environ.get("VPN_API_SECRET", "")
+base = "http://127.0.0.1:9090"
+
+def get(path):
+    headers = {"Authorization": f"Bearer {sec}"} if sec else {}
+    req = urllib.request.Request(base + path, headers=headers)
+    with urllib.request.urlopen(req, timeout=4) as r:
+        return json.loads(r.read().decode())
+
+age_str = ""
+cfg_file = os.path.join(cfg_dir, "config.yaml") if cfg_dir else ""
+if cfg_file and os.path.exists(cfg_file):
+    mins = int((time.time() - os.path.getmtime(cfg_file)) // 60)
+    if mins < 60:
+        age_str = f" | Обновлён: {mins} мин. назад"
+    elif mins < 1440:
+        age_str = f" | Обновлён: {mins // 60} ч. назад"
+    else:
+        age_str = f" | Обновлён: {mins // 1440} дн. назад"
+
+try:
+    cfg = get("/configs")
+    rules = get("/rules").get("rules", [])
+    proxies = get("/proxies").get("proxies", {})
+except Exception as e:
+    print(f"API недоступен ({base}): {e}")
+    raise SystemExit(0)
+
+print(f"Режим: {cfg.get('mode')} | Пресет: {preset} | Правил: {len(rules)}{age_str}")
+
+log_file = os.path.join(cfg_dir, "autoupdate.log") if cfg_dir else ""
+if log_file and os.path.exists(log_file):
+    try:
+        last_line = [ln.strip() for ln in open(log_file, errors="ignore") if ln.strip()][-1]
+        if "[ERROR]" in last_line:
+            print(f"[!] Последнее автообновление завершилось с ошибкой: {last_line}")
+    except Exception:
+        pass
+
+main_group = "Зарубежные сайты" if "Зарубежные сайты" in proxies else ("PROXY" if "PROXY" in proxies else "GLOBAL")
+if main_group == "GLOBAL":
+    for name, info in proxies.items():
+        if info.get("type") == "Selector" and name != "GLOBAL" and "now" in info:
+            main_group = name
+            break
+
+cur = main_group
+chain = []
+visited = set()
+while cur in proxies and "now" in proxies[cur] and cur not in visited:
+    visited.add(cur)
+    nxt = proxies[cur]["now"]
+    chain.append(nxt)
+    cur = nxt
+
+server = chain[-1] if chain else main_group
+ping_str = "—"
+try:
+    q = urllib.parse.quote(server, safe="")
+    d = get(f"/proxies/{q}/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=3000")
+    ping_str = f"{d.get('delay')} ms"
+except Exception:
+    hist = proxies.get(server, {}).get("history") or []
+    if hist:
+        ping_str = f"{hist[-1].get('delay')} ms (cached)"
+
+print(f"Сервер ({main_group}): {' -> '.join(chain) if chain else server}")
+print(f"Пинг: {ping_str}")
+PY
+  else
+    local mode rules_cnt
+    mode="$(_vpn_curl_api "$cfg_dir" --max-time 3 http://127.0.0.1:9090/configs 2>/dev/null | grep -oE '"mode":"[^"]+"' | head -n1 | cut -d'"' -f4)"
+    rules_cnt="$(_vpn_curl_api "$cfg_dir" --max-time 3 http://127.0.0.1:9090/rules 2>/dev/null | grep -o '"type":' | wc -l | tr -d ' ')"
+    echo "Режим: ${mode:-unknown} | Пресет: $cur_preset | Правил: ${rules_cnt:-0}"
+  fi
+}
+
+_vpn_cmd_autostart() {
+  local os="$1"; shift
+  local cfg_dir="$1"; shift
+  local sub="${1:-status}"
+  if [ "$os" = "Darwin" ]; then
+    local plist
+    plist="$(_vpn_macos_plist)"
+    case "$sub" in
+      on)
+        rm -f "$cfg_dir/autostart.off"
+        sudo brew services start mihomo
+        plist="$(_vpn_macos_plist)"
+        if [ -n "$plist" ]; then
+          sudo plutil -replace RunAtLoad -bool true "$plist" 2>/dev/null || true
+          sudo plutil -replace KeepAlive -bool true "$plist" 2>/dev/null || true
+        fi
+        echo "Автозапуск VPN включён (launchd)"
+        ;;
+      off)
+        mkdir -p "$cfg_dir"
+        : > "$cfg_dir/autostart.off"
+        if [ -n "$plist" ]; then
+          sudo plutil -replace RunAtLoad -bool false "$plist" 2>/dev/null || true
+          sudo plutil -replace KeepAlive -bool false "$plist" 2>/dev/null || true
+        fi
+        echo "Автозапуск VPN выключен (vpn on теперь будет запускать сессию без регистрации в автозагрузке)"
+        ;;
+      status)
+        if [ ! -f "$cfg_dir/autostart.off" ] && [ -n "$plist" ] && plutil -extract RunAtLoad raw "$plist" 2>/dev/null | grep -qi true; then
+          echo "Автозапуск VPN: включён ($plist)"
+        else
+          echo "Автозапуск VPN: выключен"
+        fi
+        ;;
+      *) echo "Использование: vpn autostart <on|off|status>"; return 1 ;;
+    esac
+  else
+    case "$sub" in
+      on)     sudo systemctl enable mihomo && echo "Автозапуск VPN включён (systemd)" ;;
+      off)    sudo systemctl disable mihomo && echo "Автозапуск VPN выключен" ;;
+      status) systemctl is-enabled mihomo 2>/dev/null || echo "disabled" ;;
+      *)      echo "Использование: vpn autostart <on|off|status>"; return 1 ;;
+    esac
+  fi
+}
+
+_vpn_cmd_autoupdate() {
+  local os="$1"; shift
+  local cfg_dir="$1"; shift
+  local sub="${1:-status}"
+  local hours_arg="${2:-}"
+  local hours=2
+  case "$sub" in
+    [0-9]*)
+      hours_arg="$sub"
+      sub="on"
+      ;;
+  esac
+  if [ "$sub" = "on" ] && [ -n "$hours_arg" ]; then
+    if ! printf '%s' "$hours_arg" | grep -qE '^[0-9]+$' || [ "$hours_arg" -lt 1 ] || [ "$hours_arg" -gt 720 ]; then
+      echo "Ошибка: укажите интервал в часах от 1 до 720 (например: vpn autoupdate on 4)"
+      return 1
+    fi
+    hours="$hours_arg"
+  fi
+  local script_path="${_VPN_SCRIPT_PATH:-$HOME/Developments/mihomo-lite/vpn.zsh}"
+  local log_file="$cfg_dir/autoupdate.log"
+  local hours_file="$cfg_dir/autoupdate.hours"
+  local cur_h="2"
+  [ -s "$hours_file" ] && cur_h="$(tr -d ' \t\r\n' < "$hours_file")"
+  if [ "$os" = "Darwin" ]; then
+    local agent="$HOME/Library/LaunchAgents/com.mihomo-lite.autoupdate.plist"
+    case "$sub" in
+      on)
+        local sec_interval=$((hours * 3600))
+        mkdir -p "$HOME/Library/LaunchAgents" "$cfg_dir"
+        printf '%s\n' "$hours" > "$hours_file"
+        cat > "$agent" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.mihomo-lite.autoupdate</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>-c</string>
+    <string>source "$script_path" &amp;&amp; if vpn update >> "$log_file" 2>&amp;1; then echo "[OK] \$(date '+%Y-%m-%d %H:%M:%S')" >> "$log_file"; else echo "[ERROR] \$(date '+%Y-%m-%d %H:%M:%S') update failed" >> "$log_file"; fi</string>
+  </array>
+  <key>StartInterval</key><integer>$sec_interval</integer>
+  <key>RunAtLoad</key><false/>
+</dict>
+</plist>
+EOF
+        launchctl unload "$agent" 2>/dev/null || true
+        launchctl load "$agent"
+        echo "Автообновление подписки включено: каждые $hours ч. (лог: $log_file)"
+        ;;
+      off)
+        launchctl unload "$agent" 2>/dev/null || true
+        rm -f "$agent" "$hours_file"
+        echo "Автообновление подписки выключено"
+        ;;
+      status)
+        if [ -f "$agent" ]; then
+          echo "Автообновление: включено (каждые $cur_h ч.)"
+          [ -f "$log_file" ] && tail -n 1 "$log_file"
+        else
+          echo "Автообновление: выключено (включить: vpn autoupdate on [часы], по умолч. 2 ч.)"
+        fi
+        ;;
+      *) echo "Использование: vpn autoupdate <on [часы]|off|status>"; return 1 ;;
+    esac
+  else
+    case "$sub" in
+      on)
+        sudo mkdir -p "$cfg_dir"
+        printf '%s\n' "$hours" | sudo tee "$hours_file" >/dev/null
+        sudo chmod 644 "$hours_file"
+        sudo tee /etc/systemd/system/mihomo-update.service >/dev/null <<EOF
+[Unit]
+Description=mihomo-lite subscription auto-update
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env bash -c 'source "$script_path" && if vpn update >> "$log_file" 2>&1; then echo "[OK] \$(date "+%%Y-%%m-%%d %%H:%%M:%%S")" >> "$log_file"; else echo "[ERROR] \$(date "+%%Y-%%m-%%d %%H:%%M:%%S") update failed" >> "$log_file"; fi'
+EOF
+        sudo tee /etc/systemd/system/mihomo-update.timer >/dev/null <<EOF
+[Unit]
+Description=Periodic mihomo-lite subscription update (every ${hours}h)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=${hours}h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+        sudo systemctl daemon-reload
+        sudo systemctl enable --now mihomo-update.timer
+        echo "Автообновление подписки включено: каждые $hours ч. (лог: $log_file)"
+        ;;
+      off)
+        sudo systemctl disable --now mihomo-update.timer 2>/dev/null || true
+        sudo rm -f /etc/systemd/system/mihomo-update.timer /etc/systemd/system/mihomo-update.service "$hours_file"
+        sudo systemctl daemon-reload
+        echo "Автообновление подписки выключено"
+        ;;
+      status)
+        if systemctl is-enabled mihomo-update.timer >/dev/null 2>&1; then
+          echo "Автообновление: включено (каждые $cur_h ч.)"
+        else
+          echo "Автообновление: выключено (включить: vpn autoupdate on [часы], по умолч. 2 ч.)"
+        fi
+        [ -f "$log_file" ] && tail -n 1 "$log_file"
+        ;;
+      *) echo "Использование: vpn autoupdate <on [часы]|off|status>"; return 1 ;;
+    esac
+  fi
+}
+
+_vpn_cmd_upgrade() {
+  local os="$1"; shift
+  if [ "$os" = "Darwin" ]; then
+    echo "Обновляю mihomo через Homebrew..."
+    brew upgrade mihomo
+    pgrep -x mihomo >/dev/null 2>&1 && vpn restart
+  else
+    local arch asset_arch tag dl_url tmp_gz
+    arch="$(uname -m)"
+    case "$arch" in
+      x86_64|amd64) asset_arch="linux-amd64-compatible" ;;
+      aarch64|arm64) asset_arch="linux-arm64" ;;
+      *) echo "Неподдерживаемая архитектура: $arch"; return 1 ;;
+    esac
+    tag="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/MetaCubeX/mihomo/releases/latest | awk -F/ '{print $NF}')"
+    if [ -z "$tag" ]; then
+      echo "Не удалось проверить последнюю версию на GitHub"
+      return 1
+    fi
+    if command -v mihomo >/dev/null 2>&1 && mihomo -v 2>/dev/null | grep -qF "$tag"; then
+      echo "У вас уже установлена последняя версия mihomo ($tag)"
+      return 0
+    fi
+    dl_url="https://github.com/MetaCubeX/mihomo/releases/download/${tag}/mihomo-${asset_arch}-${tag}.gz"
+    tmp_gz="$(mktemp /tmp/mihomo.XXXXXX.gz)"
+    echo "Скачиваю mihomo $tag..."
+    curl -fsSL "$dl_url" -o "$tmp_gz" || { rm -f "$tmp_gz"; return 1; }
+    gzip -t "$tmp_gz" || { echo "Ошибка: архив повреждён"; rm -f "$tmp_gz"; return 1; }
+    gzip -d "$tmp_gz"
+    chmod +x "${tmp_gz%.gz}"
+    "${tmp_gz%.gz}" -v >/dev/null 2>&1 || { echo "Ошибка: бинарник не запускается"; rm -f "${tmp_gz%.gz}"; return 1; }
+    sudo install -m 755 "${tmp_gz%.gz}" /usr/local/bin/mihomo
+    rm -f "${tmp_gz%.gz}"
+    echo "mihomo обновлён до $tag"
+    pgrep -x mihomo >/dev/null 2>&1 && sudo systemctl restart mihomo
+  fi
+}
+
+_vpn_cmd_uninstall() {
+  local os="$1"; shift
+  local cfg_dir="$1"; shift
+  printf "Удалить mihomo-lite (сервис, конфиги в %s и строку из rc-файла)? [y/N]: " "$cfg_dir"
+  local ans=""
+  read -r ans
+  case "$ans" in
+    y|Y|yes|YES) ;;
+    *) echo "Отменено."; return 0 ;;
+  esac
+  if [ "$os" = "Darwin" ]; then
+    sudo brew services stop mihomo 2>/dev/null || true
+    launchctl unload "$HOME/Library/LaunchAgents/com.mihomo-lite.autoupdate.plist" 2>/dev/null || true
+    rm -f "$HOME/Library/LaunchAgents/com.mihomo-lite.autoupdate.plist"
+    rm -rf "$cfg_dir"
+  else
+    sudo systemctl disable --now mihomo 2>/dev/null || true
+    sudo systemctl disable --now mihomo-update.timer 2>/dev/null || true
+    sudo rm -f /etc/systemd/system/mihomo.service /etc/systemd/system/mihomo-update.service /etc/systemd/system/mihomo-update.timer
+    sudo systemctl daemon-reload
+    sudo rm -rf "$cfg_dir"
+  fi
+  local rc
+  for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do
+    if [ -f "$rc" ] && grep -q "mihomo-lite/vpn.zsh" "$rc"; then
+      local tmp_rc
+      tmp_rc="$(mktemp /tmp/mihomo_rc.XXXXXX)"
+      grep -v "mihomo-lite/vpn.zsh" "$rc" > "$tmp_rc"
+      mv "$tmp_rc" "$rc"
+      echo "Удалена строка подключения из $rc"
+    fi
+  done
+  echo "mihomo-lite удалён. Бинарник mihomo (если больше не нужен) можно удалить вручную."
+}
+

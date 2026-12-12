@@ -1,0 +1,373 @@
+﻿# mihomo-lite: service lifecycle, status, doctor, autostart, autoupdate, upgrade, uninstall, help
+
+function Show-VpnHelp {
+    @"
+Использование: vpn <команда>
+
+Основные команды:
+  on                          Запустить VPN (mihomo TUN)
+  off                         Остановить VPN
+  restart                     Перезапустить VPN (сброс памяти)
+  status                      Статус, сервер, пинг, RAM/CPU (по умолчанию)
+  add <URL>                   Добавить или заменить ссылку подписки
+  update                      Обновить подписку и перезагрузить конфиг
+  ui                          Открыть веб-панель (с автоподстановкой токена)
+
+Управление в терминале:
+  ping [группа]               Пинг всех серверов (от быстрого к медленному)
+  use [номер|имя] [группа]    Переключить сервер прямо в консоли
+  mode [rule|global|direct]   Показать или переключить режим (сохраняется)
+  trace [N]                   Последние N соединений (домен -> правило -> маршрут)
+  doctor                      Диагностика сервиса, API, TUN, sniffer и маршрутов
+
+Пресеты и правила:
+  preset [smart-ru|custom|provider]  Выбрать пресет правил
+  rule list                          Показать свои маршруты (с номерами)
+  rule add <куда> <домен|IP>         Добавить маршрут (direct|vpn|block|ai|yt|tg|ds|games)
+  rule add "<сырое правило>"         Добавить сырое правило Clash
+  rule rm <номер|текст>              Удалить маршрут по номеру или подстроке
+  rule edit                          Редактировать custom-rules.txt (с автоприменением)
+  rule apply                         Применить изменения из custom-rules.txt
+
+Система:
+  autostart [on|off|status]            Автозапуск VPN при входе в Windows
+  autoupdate [on [часы]|off|status]    Автообновление подписки (по умолч. раз в 2 ч.)
+  upgrade                              Обновить бинарник ядра mihomo.exe
+  uninstall                            Полное удаление задач, конфигов и профиля
+  help                                 Показать эту справку
+"@ | Write-Host
+}
+
+function Invoke-VpnOn {
+    param([string]$MihomoDir, [string]$MihomoBin, [string]$CfgPath)
+    if (-not (Test-Path $MihomoBin)) {
+        Write-Host "mihomo.exe не найден в $MihomoBin" -ForegroundColor Red
+        return
+    }
+    if (-not (Test-Path $CfgPath)) {
+        Write-Host "Ошибка: конфиг не найден ($CfgPath)" -ForegroundColor Red
+        Write-Host "Сначала добавьте подписку: vpn add <URL>"
+        return
+    }
+    if (Get-Process -Name mihomo -ErrorAction SilentlyContinue) {
+        Write-Host "mihomo уже запущен"
+        return
+    }
+    Start-Process -FilePath $MihomoBin -ArgumentList "-d `"$MihomoDir`"" -Verb RunAs -WindowStyle Hidden
+    $started = $false
+    for ($i = 0; $i -lt 6; $i++) {
+        try {
+            Invoke-VpnApi -MihomoDir $MihomoDir -Path "/version" -TimeoutSec 1 | Out-Null
+            $started = $true
+            break
+        } catch {
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    if ($started) {
+        Write-Host "VPN ON (mihomo TUN)" -ForegroundColor Green
+    } else {
+        Write-Host "Ошибка: mihomo не ответил на http://127.0.0.1:9090. Проверьте конфиг: & `"$MihomoBin`" -t -d `"$MihomoDir`"" -ForegroundColor Red
+    }
+}
+
+function Invoke-VpnOff {
+    param()
+    try {
+        Get-Process -Name mihomo -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction Stop
+    } catch {
+        Start-Process -FilePath "taskkill" -ArgumentList "/F /IM mihomo.exe" -Verb RunAs -WindowStyle Hidden -Wait
+    }
+    Write-Host "VPN OFF"
+}
+
+function Invoke-VpnRestart {
+    param([string]$MihomoDir, [string]$MihomoBin, [string]$CfgPath)
+    vpn off
+    Start-Sleep -Milliseconds 500
+    vpn on
+}
+
+function Invoke-VpnDoctor {
+    param([string]$MihomoDir, [string]$MihomoBin, [string]$CfgPath)
+    $curP = Get-VpnPreset -MihomoDir $MihomoDir
+    $sec  = Get-VpnSecret -MihomoDir $MihomoDir
+    Write-Host "=== mihomo-lite doctor ==="
+    $proc = Get-Process -Name mihomo -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($proc) {
+        $ramMb = [math]::Round($proc.WorkingSet64 / 1MB, 1)
+        Write-Host ("[OK] Процесс: PID {0} | RAM {1} MB" -f $proc.Id, $ramMb) -ForegroundColor Green
+    } else {
+        Write-Host "[FAIL] Процесс mihomo не запущен (выполните: vpn on)" -ForegroundColor Red
+    }
+    if (Test-Path $CfgPath) {
+        & $MihomoBin -t -d $MihomoDir *> $null
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "[OK] Конфиг валиден ($CfgPath | пресет: $curP)" -ForegroundColor Green
+        } else {
+            Write-Host "[FAIL] Ошибка в конфиге: $CfgPath" -ForegroundColor Red
+        }
+    } else {
+        Write-Host "[FAIL] Конфиг не найден: $CfgPath (выполните: vpn add <URL>)" -ForegroundColor Red
+    }
+    try {
+        $ver = (Invoke-VpnApi -MihomoDir $MihomoDir -Path "/version" -TimeoutSec 2).version
+        $cfg = Invoke-VpnApi -MihomoDir $MihomoDir -Path "/configs" -TimeoutSec 2
+        $authStr = if ($sec) { "защищён токеном" } else { "без токена — выполните vpn update" }
+        Write-Host "[OK] API 127.0.0.1:9090 отвечает (mihomo $ver, $authStr)" -ForegroundColor Green
+        $tunState = if ($cfg.tun.enable) { "включён" } else { "выключен" }
+        $sniffState = if ($cfg.sniffing) { "включён" } else { "выключен" }
+        Write-Host "[OK] TUN: $tunState | Sniffer: $sniffState | Режим: $($cfg.mode)" -ForegroundColor Green
+    } catch {
+        Write-Host "[FAIL] API 127.0.0.1:9090 недоступен (или неверный api.secret)" -ForegroundColor Red
+    }
+    & curl.exe -fsSI --max-time 4 "https://ya.ru" *> $null
+    if ($LASTEXITCODE -eq 0) { Write-Host "[OK] Доступ к РФ-сайтам (ya.ru) работает" -ForegroundColor Green } else { Write-Host "[WARN] ya.ru не ответил за 4с" -ForegroundColor Yellow }
+    & curl.exe -fsSI --max-time 4 "https://www.gstatic.com/generate_204" *> $null
+    if ($LASTEXITCODE -eq 0) { Write-Host "[OK] Доступ к зарубежным сайтам работает" -ForegroundColor Green } else { Write-Host "[WARN] gstatic.com не ответил за 4с" -ForegroundColor Yellow }
+}
+
+function Invoke-VpnStatus {
+    param([string]$MihomoDir)
+    $proc = Get-Process -Name mihomo -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $proc) {
+        Write-Host "mihomo: stopped"
+        return
+    }
+    $ramMb = [math]::Round($proc.WorkingSet64 / 1MB, 1)
+    $cpuSec = if ($null -ne $proc.CPU) { [math]::Round($proc.CPU, 1) } else { 0 }
+    $curP = Get-VpnPreset -MihomoDir $MihomoDir
+    Write-Host ("PID {0} | CPU {1}s | RAM {2} MB" -f $proc.Id, $cpuSec, $ramMb)
+    $ageStr = ""
+    if (Test-Path $CfgPath) {
+        $mins = [int](((Get-Date) - (Get-Item $CfgPath).LastWriteTime).TotalMinutes)
+        $ageStr = if ($mins -lt 60) { " | Обновлён: $mins мин. назад" } elseif ($mins -lt 1440) { " | Обновлён: $([int][math]::Floor($mins / 60)) ч. назад" } else { " | Обновлён: $([int][math]::Floor($mins / 1440)) дн. назад" }
+    }
+    try {
+        $cfg = Invoke-VpnApi -MihomoDir $MihomoDir -Path "/configs"
+        $rules = (Invoke-VpnApi -MihomoDir $MihomoDir -Path "/rules").rules
+        $proxies = (Invoke-VpnApi -MihomoDir $MihomoDir -Path "/proxies").proxies
+        Write-Host ("Режим: {0} | Пресет: {1} | Правил: {2}{3}" -f $cfg.mode, $curP, $rules.Count, $ageStr)
+
+        $logFile = Join-Path $MihomoDir "autoupdate.log"
+        if (Test-Path $logFile) {
+            $lastLn = Get-Content $logFile | Where-Object { $_.Trim() } | Select-Object -Last 1
+            if ($lastLn -and $lastLn -like "*[ERROR]*") {
+                Write-Host "[!] Последнее автообновление завершилось с ошибкой: $lastLn" -ForegroundColor Yellow
+            }
+        }
+
+        $mainGroup = Resolve-VpnGroupName -Proxies $proxies
+        $cur = $mainGroup
+        $chain = @()
+        $visited = @{}
+        while ($proxies.PSObject.Properties[$cur] -and $proxies.$cur.now -and -not $visited.ContainsKey($cur)) {
+            $visited[$cur] = $true
+            $nxt = $proxies.$cur.now
+            $chain += $nxt
+            $cur = $nxt
+        }
+        $server = if ($chain.Count -gt 0) { $chain[-1] } else { $mainGroup }
+        $ping = "—"
+        try {
+            $enc = [uri]::EscapeDataString($server)
+            $d = Invoke-VpnApi -MihomoDir $MihomoDir -Path "/proxies/$enc/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=3000"
+            $ping = "$($d.delay) ms"
+        } catch {}
+        Write-Host ("Сервер ({0}): {1}" -f $mainGroup, ($chain -join " -> "))
+        Write-Host ("Пинг: {0}" -f $ping)
+    } catch {
+        Write-Host "API недоступен (http://127.0.0.1:9090)"
+    }
+}
+
+function Invoke-VpnAutostart {
+    param([string]$Arg = "")
+    $sub = if ($Arg) { $Arg.ToLower() } else { "status" }
+    $taskName = "mihomo-lite-autostart"
+    switch ($sub) {
+        "on" {
+            $cmd = "schtasks /Create /TN `"$taskName`" /TR `"`"$MihomoBin`" -d `"$MihomoDir`"`" /SC ONLOGON /RL HIGHEST /F"
+            Start-Process -FilePath "cmd.exe" -ArgumentList "/c $cmd" -Verb RunAs -WindowStyle Hidden -Wait
+            Write-Host "Автозапуск VPN включён (Task Scheduler: $taskName)" -ForegroundColor Green
+        }
+        "off" {
+            Start-Process -FilePath "schtasks.exe" -ArgumentList "/Delete /TN `"$taskName`" /F" -Verb RunAs -WindowStyle Hidden -Wait
+            Write-Host "Автозапуск VPN выключен"
+        }
+        "status" {
+            & schtasks.exe /Query /TN $taskName *> $null
+            if ($LASTEXITCODE -eq 0) { Write-Host "Автозапуск VPN: включён" -ForegroundColor Green } else { Write-Host "Автозапуск VPN: выключен" }
+        }
+        default { Write-Host "Использование: vpn autostart <on|off|status>" -ForegroundColor Red }
+    }
+}
+
+function Invoke-VpnAutoupdate {
+    param([string]$MihomoDir, [string]$Arg = "", [string[]]$Rest = @())
+    $sub = if ($Arg) { $Arg.ToLower() } else { "status" }
+    $hoursArg = if ($Rest.Count -gt 0) { $Rest[0] } else { "" }
+    $hours = 2
+    if ($sub -match "^\d+$") {
+        $hoursArg = $sub
+        $sub = "on"
+    }
+    if ($sub -eq "on" -and $hoursArg) {
+        if ($hoursArg -notmatch "^\d+$" -or [int]$hoursArg -lt 1 -or [int]$hoursArg -gt 720) {
+            Write-Host "Ошибка: укажите интервал в часах от 1 до 720 (например: vpn autoupdate on 4)" -ForegroundColor Red
+            return
+        }
+        $hours = [int]$hoursArg
+    }
+
+    $taskName  = "mihomo-lite-autoupdate"
+    $logFile   = Join-Path $MihomoDir "autoupdate.log"
+    $hoursFile = Join-Path $MihomoDir "autoupdate.hours"
+    $runScript = Join-Path $MihomoDir "autoupdate-run.ps1"
+    $curH = if (Test-Path $hoursFile) { (Get-Content $hoursFile -Raw).Trim() } else { "2" }
+    $sp = if ($script:VpnScriptPath) { $script:VpnScriptPath } else { Join-Path $HOME "Developments\mihomo-lite\windows\vpn.ps1" }
+
+    switch ($sub) {
+        "on" {
+            New-Item -ItemType Directory -Force -Path $MihomoDir | Out-Null
+            $escSp  = $sp.Replace("'", "''")
+            $escDir = $MihomoDir.Replace("'", "''")
+            $escBin = $MihomoBin.Replace("'", "''")
+            $escLog = $logFile.Replace("'", "''")
+            $escCfg = $CfgPath.Replace("'", "''")
+            $runnerCode = @"
+. '$escSp'
+`$ok = Update-MihomoConfig -MihomoDir '$escDir' -MihomoBin '$escBin'
+`$ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+if (`$ok) {
+    Add-Content -Path '$escLog' -Value "[OK] `$ts"
+    Invoke-MihomoReload -MihomoDir '$escDir' -CfgPath '$escCfg' | Out-Null
+} else {
+    Add-Content -Path '$escLog' -Value "[ERROR] `$ts update failed"
+}
+"@
+            [System.IO.File]::WriteAllText($runScript, $runnerCode, [System.Text.UTF8Encoding]::new($true))
+            [System.IO.File]::WriteAllText($hoursFile, "$hours`n", [System.Text.UTF8Encoding]::new($false))
+
+            $created = $false
+            $errDetail = ""
+            try {
+                $action   = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$runScript`""
+                $trigger  = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Hours $hours) -RepetitionDuration (New-TimeSpan -Days 3650)
+                $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+                Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Force -ErrorAction Stop | Out-Null
+                $created = $true
+            } catch {
+                $errDetail = $_.Exception.Message
+            }
+
+            if (-not $created) {
+                $escRun = $runScript.Replace("'", "''")
+                $trCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command `"& '$escRun'`""
+                $scArgs = if ($hours -le 23) {
+                    @("/Create", "/TN", $taskName, "/TR", $trCmd, "/SC", "HOURLY", "/MO", "$hours", "/F")
+                } else {
+                    $days = [Math]::Max(1, [int][Math]::Round($hours / 24.0))
+                    @("/Create", "/TN", $taskName, "/TR", $trCmd, "/SC", "DAILY", "/MO", "$days", "/F")
+                }
+                $schOut = & schtasks.exe @scArgs 2>&1
+                if ($LASTEXITCODE -eq 0) {
+                    $created = $true
+                } else {
+                    $errDetail = ($schOut -join " ")
+                    $argLine = ($scArgs | ForEach-Object { if ($_ -match "\s") { "`"$($_ -replace '"','\"')`"" } else { $_ } }) -join " "
+                    Start-Process -FilePath "schtasks.exe" -ArgumentList $argLine -Verb RunAs -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+                    & schtasks.exe /Query /TN $taskName *> $null
+                    if ($LASTEXITCODE -eq 0) { $created = $true }
+                }
+            }
+
+            if ($created) {
+                Write-Host "Автообновление подписки включено: каждые $hours ч. (лог: $logFile)" -ForegroundColor Green
+            } else {
+                Write-Host "Не удалось создать задачу автообновления: $errDetail" -ForegroundColor Red
+            }
+        }
+        "off" {
+            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+            & schtasks.exe /Delete /TN $taskName /F *> $null
+            Remove-Item $runScript, $hoursFile -Force -ErrorAction SilentlyContinue
+            Write-Host "Автообновление подписки выключено"
+        }
+        "status" {
+            & schtasks.exe /Query /TN $taskName *> $null
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host "Автообновление: включено (каждые $curH ч.)" -ForegroundColor Green
+                if (Test-Path $logFile) { Get-Content $logFile | Select-Object -Last 1 | Write-Host }
+            } else {
+                Write-Host "Автообновление: выключено (включить: vpn autoupdate on [часы], по умолч. 2 ч.)"
+            }
+        }
+        default { Write-Host "Использование: vpn autoupdate <on [часы]|off|status>" -ForegroundColor Red }
+    }
+}
+
+function Invoke-VpnUpgrade {
+    param([string]$MihomoDir, [string]$MihomoBin, [string]$CfgPath)
+    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "amd64-compatible" }
+    $effUrl = & curl.exe -fsSLI -o NUL -w "%{url_effective}" "https://github.com/MetaCubeX/mihomo/releases/latest" 2>$null
+    $tag = ($effUrl -split "/")[-1].Trim()
+    if (-not $tag -or $tag -notmatch "^v[0-9.]+") {
+        Write-Host "Не удалось получить последнюю версию с GitHub" -ForegroundColor Red
+        return
+    }
+    if (Test-Path $MihomoBin) {
+        $curVer = (& $MihomoBin -v 2>$null) -join " "
+        if ($curVer -like "*$tag*") {
+            Write-Host "У вас уже установлена последняя версия mihomo ($tag)" -ForegroundColor Green
+            return
+        }
+    }
+    $zipName = "mihomo-windows-$arch-$tag.zip"
+    $dlUrl = "https://github.com/MetaCubeX/mihomo/releases/download/$tag/$zipName"
+    $tmpZip = Join-Path $env:TEMP $zipName
+    $tmpDir = Join-Path $env:TEMP "mihomo_upgrade"
+    Write-Host "Скачиваю mihomo $tag..."
+    & curl.exe -fsSL $dlUrl -o $tmpZip
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $tmpZip)) {
+        Write-Host "Ошибка скачивания $dlUrl" -ForegroundColor Red
+        return
+    }
+    if (Test-Path $tmpDir) { Remove-Item $tmpDir -Recurse -Force }
+    Expand-Archive -Path $tmpZip -DestinationPath $tmpDir -Force
+    $exeFile = Get-ChildItem -Path $tmpDir -Filter "*.exe" | Select-Object -First 1
+    & $exeFile.FullName -v *> $null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Ошибка: скачанный mihomo.exe не прошёл проверку" -ForegroundColor Red
+        Remove-Item $tmpZip, $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        return
+    }
+    $wasRunning = [bool](Get-Process -Name mihomo -ErrorAction SilentlyContinue)
+    if ($wasRunning) { vpn off; Start-Sleep -Milliseconds 500 }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $MihomoBin) | Out-Null
+    Move-Item -Path $exeFile.FullName -Destination $MihomoBin -Force
+    Remove-Item $tmpZip, $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "mihomo обновлён до $tag" -ForegroundColor Green
+    if ($wasRunning) { vpn on }
+}
+
+function Invoke-VpnUninstall {
+    param([string]$MihomoDir)
+    $ans = Read-Host "Удалить mihomo-lite (задачи, конфиги в $MihomoDir и строку из `$PROFILE)? [y/N]"
+    if ($ans -notin @("y", "Y", "yes", "YES")) {
+        Write-Host "Отменено."
+        return
+    }
+    vpn off
+    Start-Process -FilePath "schtasks.exe" -ArgumentList "/Delete /TN `"mihomo-lite-autostart`" /F" -Verb RunAs -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+    & schtasks.exe /Delete /TN "mihomo-lite-autoupdate" /F *> $null
+    if (Test-Path $MihomoDir) {
+        Remove-Item -Path $MihomoDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $PROFILE) {
+        $pLines = @(Get-Content -Path $PROFILE | Where-Object { $_ -notlike "*mihomo-lite*vpn.ps1*" })
+        [System.IO.File]::WriteAllLines($PROFILE, [string[]]$pLines, [System.Text.UTF8Encoding]::new($true))
+        Write-Host "Удалена строка подключения из $PROFILE"
+    }
+    Write-Host "mihomo-lite удалён." -ForegroundColor Green
+}
