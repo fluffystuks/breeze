@@ -1,4 +1,20 @@
 # Lightweight mihomo VPN (TUN mode) for macOS & Linux (zsh/bash, zero external dependencies)
+_vpn_reload() {
+  local cfg_dir="$1"
+  if ! pgrep -x mihomo >/dev/null 2>&1; then
+    return 1
+  fi
+  if curl -fsS --max-time 5 -X PUT "http://127.0.0.1:9090/configs?force=true" \
+    -H "Content-Type: application/json" \
+    -d "{\"path\":\"$cfg_dir/config.yaml\"}" >/dev/null 2>&1; then
+    echo "mihomo перезагружен с новым конфигом"
+    return 0
+  else
+    echo "Внимание: mihomo запущен, но не удалось перезагрузить через API (http://127.0.0.1:9090). Выполните: vpn restart"
+    return 1
+  fi
+}
+
 _vpn_update_cfg() {
   local cfg_dir="$1"
   local new_url="${2:-}"
@@ -6,38 +22,27 @@ _vpn_update_cfg() {
   os="$(uname -s)"
   local url_file="$cfg_dir/subscription.url"
   local cfg="$cfg_dir/config.yaml"
-  local raw_cfg="$cfg_dir/config.yaml.raw"
-  local new_cfg="$cfg_dir/config.yaml.new"
   local bak_cfg="$cfg_dir/config.yaml.bak"
   local mihomo_bin
   mihomo_bin="$(command -v mihomo 2>/dev/null || echo "/opt/homebrew/bin/mihomo")"
 
+  local url=""
   if [ -n "$new_url" ]; then
     case "$new_url" in
-      http://*|https://*) ;;
+      http://*|https://*) url="$new_url" ;;
       *) echo "Ошибка: укажите корректную ссылку http:// или https://"; return 1 ;;
     esac
-    if [ "$os" = "Linux" ]; then
-      printf '%s\n' "$new_url" | sudo tee "$url_file" >/dev/null
-      sudo chmod 600 "$url_file"
-    else
-      mkdir -p "$cfg_dir"
-      printf '%s\n' "$new_url" > "$url_file"
-      chmod 600 "$url_file"
-    fi
-    echo "Ссылка подписки сохранена в $url_file"
-  fi
-
-  local url
-  if [ "$os" = "Linux" ]; then
-    url="$(sudo cat "$url_file" 2>/dev/null || true)"
   else
-    url="$(cat "$url_file" 2>/dev/null || true)"
-  fi
-  if [ -z "$url" ]; then
-    echo "Не найден файл со ссылкой: $url_file"
-    echo "Добавьте подписку командой: vpn add <URL>"
-    return 1
+    if [ "$os" = "Linux" ]; then
+      url="$(sudo cat "$url_file" 2>/dev/null || true)"
+    else
+      url="$(cat "$url_file" 2>/dev/null || true)"
+    fi
+    if [ -z "$url" ]; then
+      echo "Не найден файл со ссылкой: $url_file"
+      echo "Добавьте подписку командой: vpn add <URL>"
+      return 1
+    fi
   fi
 
   local hwid="" dev_os="Linux" ver_os="" model="Linux"
@@ -55,18 +60,18 @@ _vpn_update_cfg() {
   local tmp_raw
   tmp_raw="$(mktemp /tmp/mihomo_raw.XXXXXX)"
   local ok="0"
-  if curl -fsSL \
+  if printf 'url = "%s"\n' "$url" | curl -fsSL -K - \
     -A "FlClashX/v0.5.0-pre.8 core/v1.19.34 Platform/macos" \
     -H "x-hwid: $hwid" \
     -H "x-device-os: $dev_os" \
     -H "x-ver-os: $ver_os" \
     -H "x-device-model: $model" \
     --max-time 20 \
-    "$url" -o "$tmp_raw" && grep -qE '^(proxies|proxy-providers):' "$tmp_raw"; then
+    -o "$tmp_raw" && grep -qE '^(proxies|proxy-providers):' "$tmp_raw"; then
     ok="1"
   else
     for ua in "clash-verge/v2.0.0" "mihomo/1.19.35" "Happ/2.0" "v2rayN/6.60" "HiddifyNext/2.0.5"; do
-      if curl -fsSL -A "$ua" --max-time 20 "$url" -o "$tmp_raw"; then
+      if printf 'url = "%s"\n' "$url" | curl -fsSL -K - -A "$ua" --max-time 20 -o "$tmp_raw"; then
         if grep -qE '^(proxies|proxy-providers):' "$tmp_raw"; then
           ok="1"
           break
@@ -100,12 +105,12 @@ _vpn_update_cfg() {
     if [ "$os" = "Linux" ]; then
       sudo install -m 600 "$tmp_raw" "$cfg_dir/sub.txt"
     else
+      mkdir -p "$cfg_dir"
       cp "$tmp_raw" "$cfg_dir/sub.txt"
       chmod 600 "$cfg_dir/sub.txt"
     fi
     rm -f "$tmp_raw"
-
-    cat <<'EOF' > "$tmp_new"
+    cat > "$tmp_new" <<'EOF'
 mixed-port: 7890
 allow-lan: false
 mode: rule
@@ -173,12 +178,14 @@ rules:
   - MATCH,PROXY
 EOF
   else
-  local has_cors="0"
+  local has_cors="0" has_ec="0" has_sniffer="0" has_ru="0" ru_target="DIRECT"
   grep -q '^external-controller-cors:' "$tmp_raw" && has_cors="1"
-  local has_ec="0"
   grep -q '^external-controller:' "$tmp_raw" && has_ec="1"
+  grep -q '^sniffer:' "$tmp_raw" && has_sniffer="1"
+  grep -q 'DOMAIN-SUFFIX,ru,' "$tmp_raw" && has_ru="1"
+  grep -q 'name: Российские сайты' "$tmp_raw" && ru_target="Российские сайты"
 
-  awk -v has_cors="$has_cors" -v has_ec="$has_ec" '
+  awk -v has_cors="$has_cors" -v has_ec="$has_ec" -v has_sniffer="$has_sniffer" -v has_ru="$has_ru" -v ru_target="$ru_target" '
     function print_extra() {
       if (has_cors == "0") {
         print "external-controller-cors:"
@@ -190,13 +197,25 @@ EOF
       print "external-ui-url: \"https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip\""
       print "find-process-mode: off"
       print "geodata-loader: memconservative"
+      if (has_sniffer == "0") {
+        print "sniffer:"
+        print "  enable: true"
+        print "  override-destination: true"
+        print "  sniff:"
+        print "    TLS:"
+        print "      ports: [443, 8443]"
+        print "    HTTP:"
+        print "      ports: [80, 8080-8880]"
+        print "    QUIC:"
+        print "      ports: [443, 8443]"
+      }
     }
     BEGIN {
       if (has_ec == "0") {
         print "external-controller: 127.0.0.1:9090"
         print_extra()
       }
-      in_tun = 0; in_sniffer = 0; tun_done = 0; sniffer_done = 0; ec_done = 0
+      in_tun = 0; in_sniffer = 0; tun_done = 0; sniffer_done = 0; ec_done = 0; ru_done = 0
     }
     /^(external-ui|external-ui-url|find-process-mode|geodata-loader):/ { next }
     /^unified-delay:/ { print "unified-delay: false"; next }
@@ -219,6 +238,13 @@ EOF
     in_sniffer && !sniffer_done && /^[ \t]+enable:/ {
       sub(/enable:[ \t]*[^ \t]+/, "enable: true")
       sniffer_done = 1
+      print; next
+    }
+    has_ru == "0" && !ru_done && /^[ \t]+-[ \t]+MATCH,/ {
+      print "  - DOMAIN-SUFFIX,ru," ru_target
+      print "  - DOMAIN-SUFFIX,su," ru_target
+      print "  - DOMAIN-SUFFIX,xn--p1ai," ru_target
+      ru_done = 1
       print; next
     }
     { print }
@@ -250,9 +276,21 @@ EOF
 
   echo "Проверяю конфиг через mihomo -t..."
   if ! "$mihomo_bin" -t -f "$tmp_new" -d "$cfg_dir"; then
-    echo "Проверка не прошла! Старый конфиг сохранён."
+    echo "Проверка не прошла! Старый конфиг и ссылка сохранены."
     rm -f "$tmp_new"
     return 1
+  fi
+
+  if [ -n "$new_url" ]; then
+    if [ "$os" = "Linux" ]; then
+      printf '%s\n' "$new_url" | sudo tee "$url_file" >/dev/null
+      sudo chmod 600 "$url_file"
+    else
+      mkdir -p "$cfg_dir"
+      printf '%s\n' "$new_url" > "$url_file"
+      chmod 600 "$url_file"
+    fi
+    echo "Ссылка подписки сохранена в $url_file"
   fi
 
   if [ "$os" = "Linux" ]; then
@@ -266,6 +304,27 @@ EOF
   echo "Конфиг обновлён успешно!"
 }
 
+_vpn_help() {
+  cat <<'EOF'
+Использование: vpn <команда>
+
+Команды:
+  on                    Запустить VPN (mihomo TUN)
+  off                   Остановить VPN
+  restart               Перезапустить VPN (сброс памяти)
+  status                Статус, сервер, пинг, RAM/CPU (по умолчанию)
+  add <URL>             Добавить или заменить ссылку подписки
+  update                Обновить подписку и перезагрузить конфиг
+  ui                    Открыть веб-панель (http://127.0.0.1:9090/ui)
+  rule list             Показать свои маршруты (с номерами)
+  rule add "<правило>"  Добавить маршрут (откат при ошибке)
+  rule rm <номер|текст> Удалить маршрут по номеру или подстроке
+  rule edit             Открыть custom-rules.txt в редакторе
+  rule apply            Применить изменения из custom-rules.txt
+  help                  Показать эту справку
+EOF
+}
+
 vpn() {
   local os
   os="$(uname -s)"
@@ -276,14 +335,33 @@ vpn() {
     cfg_dir="/etc/mihomo"
   fi
 
-  case "$1" in
+  case "${1:-status}" in
     on)
+      if [ ! -f "$cfg_dir/config.yaml" ]; then
+        echo "Ошибка: конфиг не найден ($cfg_dir/config.yaml)"
+        echo "Сначала добавьте подписку: vpn add <URL>"
+        return 1
+      fi
       if [ "$os" = "Darwin" ]; then
         sudo brew services start mihomo
       else
         sudo systemctl start mihomo
       fi
-      echo "VPN ON (mihomo TUN)"
+      local i=0 started=0
+      while [ $i -lt 6 ]; do
+        if curl -fsS --max-time 1 "http://127.0.0.1:9090/version" >/dev/null 2>&1; then
+          started=1
+          break
+        fi
+        sleep 0.5
+        i=$((i + 1))
+      done
+      if [ "$started" = "1" ]; then
+        echo "VPN ON (mihomo TUN)"
+      else
+        echo "Ошибка: mihomo не ответил на http://127.0.0.1:9090. Проверьте конфиг: mihomo -t -d $cfg_dir"
+        return 1
+      fi
       ;;
     off)
       if [ "$os" = "Darwin" ]; then
@@ -293,6 +371,18 @@ vpn() {
       fi
       echo "VPN OFF"
       ;;
+    restart)
+      if [ ! -f "$cfg_dir/config.yaml" ]; then
+        echo "Ошибка: конфиг не найден ($cfg_dir/config.yaml)"
+        return 1
+      fi
+      if [ "$os" = "Darwin" ]; then
+        sudo brew services restart mihomo
+      else
+        sudo systemctl restart mihomo
+      fi
+      echo "VPN перезапущен"
+      ;;
     add)
       if [ -z "$2" ]; then
         echo "Использование: vpn add <ссылка_на_подписку>"
@@ -300,7 +390,7 @@ vpn() {
       fi
       _vpn_update_cfg "$cfg_dir" "$2" || return 1
       if pgrep -x mihomo >/dev/null 2>&1; then
-        curl -s -X PUT "http://127.0.0.1:9090/configs?force=true" -d "{\"path\":\"$cfg_dir/config.yaml\"}" >/dev/null && echo "mihomo перезагружен с новым конфигом"
+        _vpn_reload "$cfg_dir"
       else
         echo "Подписка добавлена. Запустите VPN: vpn on"
       fi
@@ -308,7 +398,7 @@ vpn() {
     update)
       _vpn_update_cfg "$cfg_dir" || return 1
       if pgrep -x mihomo >/dev/null 2>&1; then
-        curl -s -X PUT "http://127.0.0.1:9090/configs?force=true" -d "{\"path\":\"$cfg_dir/config.yaml\"}" >/dev/null && echo "mihomo перезагружен с новым конфигом"
+        _vpn_reload "$cfg_dir"
       else
         echo "Запустите VPN: vpn on"
       fi
@@ -322,11 +412,17 @@ vpn() {
       ;;
     rule|rules)
       local rf="$cfg_dir/custom-rules.txt"
-      case "$2" in
+      case "${2:-list}" in
         add)
           if [ -z "$3" ]; then
             echo "Использование: vpn rule add \"DOMAIN-SUFFIX,example.com,DIRECT\""
             return 1
+          fi
+          local rf_bak="" had_rf="0"
+          if [ -f "$rf" ]; then
+            had_rf="1"
+            rf_bak="$(mktemp /tmp/mihomo_rfbak.XXXXXX)"
+            cp "$rf" "$rf_bak"
           fi
           if [ "$os" = "Linux" ]; then
             printf '%s\n' "$3" | sudo tee -a "$rf" >/dev/null
@@ -334,11 +430,54 @@ vpn() {
             mkdir -p "$cfg_dir"
             printf '%s\n' "$3" >> "$rf"
           fi
-          echo "Правило добавлено: $3"
-          _vpn_update_cfg "$cfg_dir" || return 1
-          if pgrep -x mihomo >/dev/null 2>&1; then
-            curl -s -X PUT "http://127.0.0.1:9090/configs?force=true" -d "{\"path\":\"$cfg_dir/config.yaml\"}" >/dev/null && echo "mihomo перезагружен с новым правилом"
+          echo "Проверяю правило: $3"
+          if ! _vpn_update_cfg "$cfg_dir"; then
+            if [ "$had_rf" = "1" ]; then
+              if [ "$os" = "Linux" ]; then sudo cp "$rf_bak" "$rf"; else cp "$rf_bak" "$rf"; fi
+              rm -f "$rf_bak"
+            else
+              if [ "$os" = "Linux" ]; then sudo rm -f "$rf"; else rm -f "$rf"; fi
+            fi
+            echo "Правило откачено из $rf"
+            return 1
           fi
+          [ -n "$rf_bak" ] && rm -f "$rf_bak"
+          echo "Правило добавлено: $3"
+          pgrep -x mihomo >/dev/null 2>&1 && _vpn_reload "$cfg_dir"
+          ;;
+        rm|remove|del)
+          if [ -z "$3" ]; then
+            echo "Использование: vpn rule rm <номер_строки|подстрока>"
+            return 1
+          fi
+          if [ ! -s "$rf" ]; then
+            echo "Кастомных правил нет ($rf)"
+            return 1
+          fi
+          local tmp_rf
+          tmp_rf="$(mktemp /tmp/mihomo_rfrm.XXXXXX)"
+          case "$3" in
+            *[!0-9]*)
+              grep -vF "$3" "$rf" > "$tmp_rf" || true
+              ;;
+            *)
+              awk -v n="$3" 'NR != n { print }' "$rf" > "$tmp_rf"
+              ;;
+          esac
+          if cmp -s "$rf" "$tmp_rf"; then
+            echo "Совпадений не найдено: $3"
+            rm -f "$tmp_rf"
+            return 1
+          fi
+          if [ "$os" = "Linux" ]; then
+            sudo install -m 644 "$tmp_rf" "$rf"
+            rm -f "$tmp_rf"
+          else
+            mv "$tmp_rf" "$rf"
+          fi
+          echo "Правило удалено"
+          _vpn_update_cfg "$cfg_dir" || return 1
+          pgrep -x mihomo >/dev/null 2>&1 && _vpn_reload "$cfg_dir"
           ;;
         edit)
           if [ "$os" = "Linux" ]; then
@@ -350,20 +489,26 @@ vpn() {
           ;;
         apply)
           _vpn_update_cfg "$cfg_dir" || return 1
-          if pgrep -x mihomo >/dev/null 2>&1; then
-            curl -s -X PUT "http://127.0.0.1:9090/configs?force=true" -d "{\"path\":\"$cfg_dir/config.yaml\"}" >/dev/null && echo "mihomo перезагружен"
-          fi
+          pgrep -x mihomo >/dev/null 2>&1 && _vpn_reload "$cfg_dir"
           ;;
-        list|*)
+        list)
           if [ -s "$rf" ]; then
-            cat "$rf"
+            nl -ba "$rf"
           else
             echo "Кастомных правил пока нет ($rf)"
           fi
           ;;
+        *)
+          echo "Неизвестная подкоманда: vpn rule $2"
+          echo "Доступно: list, add, rm, edit, apply"
+          return 1
+          ;;
       esac
       ;;
-    status|*)
+    help|-h|--help)
+      _vpn_help
+      ;;
+    status)
       local proc
       proc=$(ps -Ao pid,%cpu,rss,comm | awk '/[m]ihomo/ {printf "PID %s | CPU %s%% | RAM %.1f MB\n", $1, $2, $3/1024}')
       if [ -z "$proc" ]; then
@@ -421,10 +566,16 @@ print(f"Сервер ({main_group}): {' -> '.join(chain) if chain else server}")
 print(f"Пинг: {ping_str}")
 PY
       else
-        local mode
+        local mode rules_cnt
         mode="$(curl -fsS --max-time 3 http://127.0.0.1:9090/configs 2>/dev/null | grep -oE '"mode":"[^"]+"' | head -n1 | cut -d'"' -f4)"
-        echo "Режим: ${mode:-unknown}"
+        rules_cnt="$(curl -fsS --max-time 3 http://127.0.0.1:9090/rules 2>/dev/null | grep -o '"type":' | wc -l | tr -d ' ')"
+        echo "Режим: ${mode:-unknown} | Правил: ${rules_cnt:-0}"
       fi
+      ;;
+    *)
+      echo "Неизвестная команда: $1"
+      _vpn_help
+      return 1
       ;;
   esac
 }
