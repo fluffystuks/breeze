@@ -156,6 +156,7 @@ _vpn_cmd_off() {
 
 _vpn_cmd_restart() {
   local os="$1"; shift
+  local cfg_dir="$1"; shift
   if [ ! -f "$cfg_dir/config.yaml" ]; then
     echo "Ошибка: конфиг не найден ($cfg_dir/config.yaml)"
     return 1

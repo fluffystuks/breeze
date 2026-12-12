@@ -138,6 +138,7 @@ function Invoke-VpnStatus {
     $cpuSec = if ($null -ne $proc.CPU) { [math]::Round($proc.CPU, 1) } else { 0 }
     $curP = Get-VpnPreset -MihomoDir $MihomoDir
     Write-Host ("PID {0} | CPU {1}s | RAM {2} MB" -f $proc.Id, $cpuSec, $ramMb)
+    $CfgPath = Join-Path $MihomoDir "config.yaml"
     $ageStr = ""
     if (Test-Path $CfgPath) {
         $mins = [int](((Get-Date) - (Get-Item $CfgPath).LastWriteTime).TotalMinutes)
@@ -237,6 +238,7 @@ function Invoke-VpnAutoupdate {
             $escCfg = $CfgPath.Replace("'", "''")
             $runnerCode = @"
 . '$escSp'
+if (-not (Import-VpnModules)) { exit 1 }
 `$ok = Update-MihomoConfig -MihomoDir '$escDir' -MihomoBin '$escBin'
 `$ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
 if (`$ok) {

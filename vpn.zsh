@@ -41,7 +41,7 @@ vpn() {
   case "${1:-status}" in
     on)         _vpn_cmd_on "$os" "$cfg_dir" ;;
     off)        _vpn_cmd_off "$os" ;;
-    restart)    _vpn_cmd_restart "$os" ;;
+    restart)    _vpn_cmd_restart "$os" "$cfg_dir" ;;
     status)     _vpn_cmd_status "$cfg_dir" ;;
     add)
       if [ -z "${2:-}" ]; then
@@ -70,14 +70,14 @@ vpn() {
           *)          _vpn_save_preset "$cfg_dir" "smart-ru" ;;
         esac
       fi
-      _vpn_update_cfg "$os" "$cfg_dir"
+      _vpn_update_cfg "$cfg_dir"
       ;;
     update)
       if [ ! -f "$cfg_dir/subscription.url" ]; then
         echo "Ошибка: подписка не настроена. Сначала выполните: vpn add <URL>"
         return 1
       fi
-      _vpn_update_cfg "$os" "$cfg_dir"
+      _vpn_update_cfg "$cfg_dir"
       ;;
     preset)
       local sub="${2:-}"
@@ -94,7 +94,7 @@ vpn() {
           _vpn_save_preset "$cfg_dir" "$sub" || return 1
           echo "Пресет переключён на: $sub"
           if [ -f "$cfg_dir/subscription.url" ]; then
-            _vpn_update_cfg "$os" "$cfg_dir"
+            _vpn_update_cfg "$cfg_dir"
           fi
           ;;
         *)
@@ -180,7 +180,9 @@ if [ -n "${ZSH_VERSION:-}" ]; then
       compadd direct vpn block ai yt tg ds games torrent
     fi
   }
-  command -v compdef >/dev/null 2>&1 && compdef _vpn_zsh_complete vpn
+  if command -v compdef >/dev/null 2>&1; then
+    compdef _vpn_zsh_complete vpn
+  fi
 elif [ -n "${BASH_VERSION:-}" ]; then
   _vpn_bash_complete() {
     local cur="${COMP_WORDS[COMP_CWORD]}"

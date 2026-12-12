@@ -106,6 +106,7 @@ function Resolve-VpnGroupName {
 
 function Invoke-VpnRuleCommand {
     param([string]$MihomoDir, [string]$MihomoBin, [string]$Arg = "", [string[]]$Rest = @())
+    $CfgPath = Join-Path $MihomoDir "config.yaml"
     $RulesFile = Join-Path $MihomoDir "custom-rules.txt"
     $SubCmd = if ($Arg) { $Arg.ToLower() } else { "list" }
     $RuleArg1 = if ($Rest.Count -gt 0) { $Rest[0] } else { "" }
@@ -208,7 +209,4 @@ function Invoke-VpnRuleCommand {
             Write-Host "Доступно: list, add, rm, edit, apply"
         }
     }
-            }
-            { $_ -in @("help", "-h", "--help") } {
-    Show-VpnHelp
 }

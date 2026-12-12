@@ -109,6 +109,8 @@ _vpn_resolve_rule() {
 _vpn_cmd_rule() {
   local cfg_dir="$1"
   shift
+  local os
+  os="$(uname -s)"
   local rf="$cfg_dir/custom-rules.txt"
   case "${1:-list}" in
     add)
@@ -121,7 +123,7 @@ _vpn_cmd_rule() {
         return 1
       fi
       local resolved_rule
-      resolved_rule="$(_vpn_resolve_rule "$cfg_dir" "$3" "${4:-}")" || {
+      resolved_rule="$(_vpn_resolve_rule "$cfg_dir" "$2" "${3:-}")" || {
         echo "Ошибка: некорректный домен, IP/CIDR или формат правила."
         echo "Примеры: vpn rule add direct sberbank.ru | vpn rule add vpn 1.2.3.4"
         return 1
@@ -164,16 +166,16 @@ _vpn_cmd_rule() {
       fi
       local tmp_rf
       tmp_rf="$(mktemp /tmp/mihomo_rfrm.XXXXXX)"
-      case "$3" in
+      case "$2" in
         *[!0-9]*)
-          grep -vF "$3" "$rf" > "$tmp_rf" || true
+          grep -vF "$2" "$rf" > "$tmp_rf" || true
           ;;
         *)
-          awk -v n="$3" 'NR != n { print }' "$rf" > "$tmp_rf"
+          awk -v n="$2" 'NR != n { print }' "$rf" > "$tmp_rf"
           ;;
       esac
       if cmp -s "$rf" "$tmp_rf"; then
-        echo "Совпадений не найдено: $3"
+        echo "Совпадений не найдено: $2"
         rm -f "$tmp_rf"
         return 1
       fi
@@ -214,7 +216,7 @@ _vpn_cmd_rule() {
       fi
       ;;
     *)
-      echo "Неизвестная подкоманда: vpn rule $2"
+      echo "Неизвестная подкоманда: vpn rule $1"
       echo "Доступно: list, add, rm, edit, apply"
       return 1
       ;;
