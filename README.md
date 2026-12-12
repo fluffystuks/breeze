@@ -50,5 +50,7 @@ cd "$HOME\Developments\mihomo-lite"
 * `vpn on` — запустить `mihomo` в режиме `TUN`
 * `vpn off` — остановить VPN
 * `vpn status` — показать PID, RAM, режим, количество правил, активный сервер и живой пинг
+* `vpn rule add "<ПРАВИЛО>"` — добавить своё правило маршрутизации (например, `DOMAIN-SUFFIX,example.com,DIRECT`)
+* `vpn rule list` / `vpn rule edit` / `vpn rule apply` — посмотреть, отредактировать или применить свои правила
 * `vpn ui` — открыть локальный веб-дашборд (`http://127.0.0.1:9090/ui`) для переключения серверов и замера пинга
 

@@ -139,7 +139,11 @@ rules:
   - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
   - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
   - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - OR,((DST-PORT,5223),(DOMAIN-SUFFIX,push.apple.com)),DIRECT
+  - OR,((DST-PORT,5228-5230),(DOMAIN-KEYWORD,mtalk),(DOMAIN-SUFFIX,fcm.googleapis.com)),DIRECT
   - DOMAIN-SUFFIX,ru,DIRECT
+  - DOMAIN-SUFFIX,su,DIRECT
+  - DOMAIN-SUFFIX,xn--p1ai,DIRECT
   - MATCH,PROXY
 "@
     } else {
@@ -177,6 +181,17 @@ rules:
         $text = [regex]::Replace($text, "(?m)(^sniffer:\r?\n\s+enable:\s*)\S+", "`${1}false", 1)
     }
 
+    $CustomRulesFile = Join-Path $MihomoDir "custom-rules.txt"
+    if (Test-Path $CustomRulesFile) {
+        $customLines = Get-Content -Path $CustomRulesFile | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith("#") }
+        if ($customLines.Count -gt 0) {
+            $formatted = ($customLines | ForEach-Object {
+                if ($_.StartsWith("- ")) { "  $_" } else { "  - $_" }
+            }) -join "`n"
+            $text = [regex]::Replace($text, "(?m)^(rules:\s*\r?\n)", "`$1$formatted`n", 1)
+        }
+    }
+
     [System.IO.File]::WriteAllText($NewCfg, $text, [System.Text.UTF8Encoding]::new($false))
 
     Write-Host "Проверяю конфиг через mihomo -t..."
@@ -197,7 +212,8 @@ rules:
 function vpn {
     param(
         [Parameter(Position = 0)][string]$Action = "status",
-        [Parameter(Position = 1)][string]$Arg = ""
+        [Parameter(Position = 1)][string]$Arg = "",
+        [Parameter(Position = 2, ValueFromRemainingArguments = $true)][string[]]$Rest = @()
     )
 
     $MihomoDir = Join-Path $env:LOCALAPPDATA "mihomo"
@@ -252,6 +268,43 @@ function vpn {
         }
         "ui" {
             Start-Process "http://127.0.0.1:9090/ui"
+        }
+        { $_ -in @("rule", "rules") } {
+            $RulesFile = Join-Path $MihomoDir "custom-rules.txt"
+            $SubCmd = if ($Arg) { $Arg.ToLower() } else { "list" }
+            $RuleVal = if ($Rest.Count -gt 0) { $Rest[0] } else { "" }
+            switch ($SubCmd) {
+                "add" {
+                    if (-not $RuleVal) {
+                        Write-Host 'Использование: vpn rule add "DOMAIN-SUFFIX,example.com,DIRECT"'
+                        return
+                    }
+                    New-Item -ItemType Directory -Force -Path $MihomoDir | Out-Null
+                    Add-Content -Path $RulesFile -Value $RuleVal
+                    Write-Host "Правило добавлено: $RuleVal" -ForegroundColor Green
+                    $ok = Update-MihomoConfig -MihomoDir $MihomoDir -MihomoBin $MihomoBin
+                    if ($ok -and (Get-Process -Name mihomo -ErrorAction SilentlyContinue)) {
+                        $body = (@{ path = $CfgPath } | ConvertTo-Json -Compress)
+                        Invoke-RestMethod -Method Put -Uri "http://127.0.0.1:9090/configs?force=true" -Body $body -ContentType "application/json" | Out-Null
+                        Write-Host "mihomo перезагружен с новым правилом"
+                    }
+                }
+                "edit" {
+                    if (-not (Test-Path $RulesFile)) { New-Item -ItemType File -Force -Path $RulesFile | Out-Null }
+                    Start-Process notepad.exe $RulesFile
+                }
+                "apply" {
+                    $ok = Update-MihomoConfig -MihomoDir $MihomoDir -MihomoBin $MihomoBin
+                    if ($ok -and (Get-Process -Name mihomo -ErrorAction SilentlyContinue)) {
+                        $body = (@{ path = $CfgPath } | ConvertTo-Json -Compress)
+                        Invoke-RestMethod -Method Put -Uri "http://127.0.0.1:9090/configs?force=true" -Body $body -ContentType "application/json" | Out-Null
+                        Write-Host "mihomo перезагружен"
+                    }
+                }
+                default {
+                    if (Test-Path $RulesFile) { Get-Content $RulesFile } else { Write-Host "Кастомных правил пока нет ($RulesFile)" }
+                }
+            }
         }
         default {
             $proc = Get-Process -Name mihomo -ErrorAction SilentlyContinue | Select-Object -First 1

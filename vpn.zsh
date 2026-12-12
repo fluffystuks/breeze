@@ -150,7 +150,11 @@ rules:
   - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
   - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
   - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - OR,((DST-PORT,5223),(DOMAIN-SUFFIX,push.apple.com)),DIRECT
+  - OR,((DST-PORT,5228-5230),(DOMAIN-KEYWORD,mtalk),(DOMAIN-SUFFIX,fcm.googleapis.com)),DIRECT
   - DOMAIN-SUFFIX,ru,DIRECT
+  - DOMAIN-SUFFIX,su,DIRECT
+  - DOMAIN-SUFFIX,xn--p1ai,DIRECT
   - MATCH,PROXY
 EOF
   else
@@ -205,6 +209,28 @@ EOF
     { print }
   ' "$tmp_raw" > "$tmp_new"
   rm -f "$tmp_raw"
+  fi
+
+  local custom_rules="$cfg_dir/custom-rules.txt"
+  if [ -s "$custom_rules" ]; then
+    local tmp_with_rules
+    tmp_with_rules="$(mktemp /tmp/mihomo_rules.XXXXXX)"
+    awk -v rf="$custom_rules" '
+      /^rules:/ && !injected {
+        print
+        while ((getline line < rf) > 0) {
+          gsub(/^[ \t]+|[ \t]+$/, "", line)
+          if (line == "" || line ~ /^#/) continue
+          if (line !~ /^- /) line = "- " line
+          print "  " line
+        }
+        close(rf)
+        injected = 1
+        next
+      }
+      { print }
+    ' "$tmp_new" > "$tmp_with_rules"
+    mv "$tmp_with_rules" "$tmp_new"
   fi
 
   echo "Проверяю конфиг через mihomo -t..."
@@ -278,6 +304,49 @@ vpn() {
       else
         xdg-open "http://127.0.0.1:9090/ui" >/dev/null 2>&1 &
       fi
+      ;;
+    rule|rules)
+      local rf="$cfg_dir/custom-rules.txt"
+      case "$2" in
+        add)
+          if [ -z "$3" ]; then
+            echo "Использование: vpn rule add \"DOMAIN-SUFFIX,example.com,DIRECT\""
+            return 1
+          fi
+          if [ "$os" = "Linux" ]; then
+            printf '%s\n' "$3" | sudo tee -a "$rf" >/dev/null
+          else
+            mkdir -p "$cfg_dir"
+            printf '%s\n' "$3" >> "$rf"
+          fi
+          echo "Правило добавлено: $3"
+          _vpn_update_cfg "$cfg_dir" || return 1
+          if pgrep -x mihomo >/dev/null 2>&1; then
+            curl -s -X PUT "http://127.0.0.1:9090/configs?force=true" -d "{\"path\":\"$cfg_dir/config.yaml\"}" >/dev/null && echo "mihomo перезагружен с новым правилом"
+          fi
+          ;;
+        edit)
+          if [ "$os" = "Linux" ]; then
+            sudo "${EDITOR:-nano}" "$rf"
+          else
+            mkdir -p "$cfg_dir"
+            "${EDITOR:-nano}" "$rf"
+          fi
+          ;;
+        apply)
+          _vpn_update_cfg "$cfg_dir" || return 1
+          if pgrep -x mihomo >/dev/null 2>&1; then
+            curl -s -X PUT "http://127.0.0.1:9090/configs?force=true" -d "{\"path\":\"$cfg_dir/config.yaml\"}" >/dev/null && echo "mihomo перезагружен"
+          fi
+          ;;
+        list|*)
+          if [ -s "$rf" ]; then
+            cat "$rf"
+          else
+            echo "Кастомных правил пока нет ($rf)"
+          fi
+          ;;
+      esac
       ;;
     status|*)
       local proc
