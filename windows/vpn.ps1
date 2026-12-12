@@ -1,20 +1,19 @@
 ﻿# Lightweight mihomo VPN (TUN mode) for Windows PowerShell (zero external dependencies)
 $script:VpnScriptPath = $PSCommandPath
 $script:VpnBaseDir = if ($PSCommandPath) { Split-Path -Parent $PSCommandPath } else { Join-Path $HOME "Developments\mihomo-lite\windows" }
-$script:VpnLoaded = $false
+$script:VpnLoaded = $true
+foreach ($__vpnMod in @("api", "presets", "config", "rules", "system")) {
+    $__vpnModPath = Join-Path (Join-Path $script:VpnBaseDir "lib") "$__vpnMod.ps1"
+    if (Test-Path $__vpnModPath) {
+        . $__vpnModPath
+    } else {
+        Write-Host "Ошибка: не найден модуль $__vpnModPath" -ForegroundColor Red
+        $script:VpnLoaded = $false
+    }
+}
 
 function Import-VpnModules {
-    if ($script:VpnLoaded) { return $true }
-    foreach ($m in @("api", "presets", "config", "rules", "system")) {
-        $mp = Join-Path (Join-Path $script:VpnBaseDir "lib") "$m.ps1"
-        if (-not (Test-Path $mp)) {
-            Write-Host "Ошибка: не найден модуль $mp" -ForegroundColor Red
-            return $false
-        }
-        . $mp
-    }
-    $script:VpnLoaded = $true
-    return $true
+    return $script:VpnLoaded
 }
 
 function vpn {
