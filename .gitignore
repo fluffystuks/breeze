@@ -1,0 +1,8 @@
+subscription.url
+config.yaml
+config.yaml.bak
+config.yaml.new
+*.log
+.DS_Store
+__pycache__/
+*.pyc
