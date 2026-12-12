@@ -74,10 +74,10 @@ else
   exit 1
 fi
 
-SHELL_RC="$HOME/.zshrc"
-if [ -n "${BASH_VERSION:-}" ] || [ ! -f "$HOME/.zshrc" ]; then
-  SHELL_RC="$HOME/.bashrc"
-fi
+case "${SHELL:-}" in
+  */zsh) SHELL_RC="$HOME/.zshrc" ;;
+  *) SHELL_RC="$HOME/.bashrc" ;;
+esac
 
 if ! grep -q "mihomo-lite/vpn.zsh" "$SHELL_RC" 2>/dev/null; then
   printf '\nsource "%s/vpn.zsh"\n' "$REPO_DIR" >> "$SHELL_RC"

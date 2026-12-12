@@ -41,16 +41,25 @@ def patch_config(text: str) -> str:
     text = re.sub(r"^log-level:\s*\S+", "log-level: error", text, flags=re.M)
     text = re.sub(r"^tcp-concurrent:\s*\S+", "tcp-concurrent: false", text, flags=re.M)
 
-    extra = (
-        "external-controller-cors:\n"
-        "  allow-origins:\n"
-        '    - "*"\n'
-        "  allow-private-network: true\n"
-        "external-ui: ui\n"
-        'external-ui-url: "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip"\n'
-        "find-process-mode: off\n"
-        "geodata-loader: memconservative"
-    )
+    # Remove single-line keys if already present to avoid duplicate YAML keys
+    for key in ("external-ui", "external-ui-url", "find-process-mode", "geodata-loader"):
+        text = re.sub(rf"^{key}:.*\n?", "", text, flags=re.M)
+
+    extra_lines = [
+        "external-ui: ui",
+        'external-ui-url: "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip"',
+        "find-process-mode: off",
+        "geodata-loader: memconservative",
+    ]
+    if "external-controller-cors:" not in text:
+        extra_lines = [
+            "external-controller-cors:",
+            "  allow-origins:",
+            '    - "*"',
+            "  allow-private-network: true",
+        ] + extra_lines
+    extra = "\n".join(extra_lines)
+
     if "external-controller:" in text:
         text = re.sub(
             r"^(external-controller:\s*.*)$",
