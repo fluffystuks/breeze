@@ -80,7 +80,19 @@ cd "$HOME\Developments\mihomo-lite"
 
 ### Система и автодополнение
 * `vpn autostart [on|off|status]` — автозапуск VPN при старте системы (`launchd` / `systemd` / Task Scheduler)
-* `vpn autoupdate [on|off|status]` — ежедневное автообновление подписки
+* `vpn autoupdate [on|off|status]` — ежедневное автообновление подписки (с логом и индикацией ошибок в `vpn status`)
+* `vpn upgrade` — обновить ядро `mihomo` до последнего релиза
 * `vpn uninstall` — полное удаление сервисов, конфигов и строки из профиля оболочки
 * Поддерживается автодополнение команд по `Tab` (zsh, bash, PowerShell)
 * `vpn help` — полная справка по командам
+
+---
+
+## Безопасность и полезные заметки
+
+* **Защита локального API:** автоматически генерируется случайный токен `api.secret` (`chmod 600`) и отключается сторонний CORS — сайты в браузере не имеют доступа к `127.0.0.1:9090`, а `vpn ui` подставляет токен автоматически.
+* **Лимит устройств у провайдера (HWID):** некоторые VPN-провайдеры привязывают подписку к `x-hwid` устройства — каждая ОС/машина занимает отдельный слот в лимите подписки.
+* **Запуск `vpn on` / `vpn off` на macOS без ввода пароля (по желанию):**
+  ```bash
+  echo "$USER ALL=(ALL) NOPASSWD: /opt/homebrew/bin/brew services * mihomo" | sudo tee /etc/sudoers.d/mihomo-lite && sudo chmod 440 /etc/sudoers.d/mihomo-lite
+  ```

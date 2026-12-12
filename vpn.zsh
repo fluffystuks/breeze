@@ -5,25 +5,109 @@ elif [ -n "${BASH_VERSION:-}" ]; then
   _VPN_SCRIPT_PATH="${BASH_SOURCE[0]}"
 fi
 
+_vpn_get_secret() {
+  local cfg_dir="$1"
+  local sf="$cfg_dir/api.secret"
+  local cfg="$cfg_dir/config.yaml"
+  if [ -r "$sf" ]; then
+    tr -d ' \t\r\n' < "$sf"
+    return 0
+  fi
+  if [ -r "$cfg" ]; then
+    awk -F'"' '/^secret:[ \t]*"/ {print $2; exit}' "$cfg" 2>/dev/null
+  fi
+}
+
+_vpn_ensure_secret() {
+  local cfg_dir="$1"
+  local sf="$cfg_dir/api.secret"
+  local os
+  os="$(uname -s)"
+  if [ -r "$sf" ]; then
+    local existing
+    existing="$(tr -d ' \t\r\n' < "$sf")"
+    if [ -n "$existing" ]; then
+      printf '%s' "$existing"
+      return 0
+    fi
+  fi
+  local tok=""
+  if command -v openssl >/dev/null 2>&1; then
+    tok="$(openssl rand -hex 16 2>/dev/null || true)"
+  fi
+  if [ -z "$tok" ] && [ -r /dev/urandom ]; then
+    tok="$(LC_ALL=C tr -dc 'a-f0-9' < /dev/urandom 2>/dev/null | head -c 32 || true)"
+  fi
+  [ -z "$tok" ] && tok="mh$(date +%s)$$"
+
+  if [ "$os" = "Linux" ]; then
+    sudo mkdir -p "$cfg_dir"
+    printf '%s\n' "$tok" | sudo tee "$sf" >/dev/null
+    sudo chown "$(id -un):$(id -gn)" "$sf" 2>/dev/null || true
+    sudo chmod 600 "$sf"
+  else
+    mkdir -p "$cfg_dir"
+    printf '%s\n' "$tok" > "$sf"
+    chmod 600 "$sf"
+  fi
+  printf '%s' "$tok"
+}
+
+_vpn_curl_api() {
+  local cfg_dir="$1"
+  shift
+  local sec
+  sec="$(_vpn_get_secret "$cfg_dir")"
+  if [ -n "$sec" ]; then
+    printf 'header = "Authorization: Bearer %s"\n' "$sec" | curl -fsS -K - "$@"
+  else
+    curl -fsS "$@"
+  fi
+}
+
 _vpn_reload() {
   local cfg_dir="$1"
   if ! pgrep -x mihomo >/dev/null 2>&1; then
     return 1
   fi
-  # POST /restart reloads config.yaml and frees Go heap memory without sudo
-  if curl -fsS --max-time 5 -X POST "http://127.0.0.1:9090/restart" >/dev/null 2>&1; then
-    echo "mihomo перезагружен (память очищена)"
+  local rss_kb=0
+  rss_kb="$(ps -Ao rss,comm | awk '/[m]ihomo/ {print $1; exit}')"
+  local sec
+  sec="$(_vpn_get_secret "$cfg_dir")"
+
+  # Only full in-process /restart when RSS > 180 MB; otherwise seamless hot-reload
+  if [ "${rss_kb:-0}" -gt 184320 ]; then
+    if _vpn_curl_api "$cfg_dir" --max-time 5 -X POST "http://127.0.0.1:9090/restart" >/dev/null 2>&1 || \
+       curl -fsS --max-time 5 -X POST "http://127.0.0.1:9090/restart" >/dev/null 2>&1; then
+      sleep 0.5
+      local i=0
+      while [ $i -lt 6 ]; do
+        _vpn_curl_api "$cfg_dir" --max-time 1 "http://127.0.0.1:9090/version" >/dev/null 2>&1 && break
+        sleep 0.4
+        i=$((i + 1))
+      done
+      echo "mihomo перезагружен (память очищена)"
+      return 0
+    fi
+  fi
+
+  if _vpn_curl_api "$cfg_dir" --max-time 5 -X PUT "http://127.0.0.1:9090/configs?force=true" \
+      -H "Content-Type: application/json" \
+      -d "{\"path\":\"$cfg_dir/config.yaml\"}" >/dev/null 2>&1 || \
+     curl -fsS --max-time 5 -X PUT "http://127.0.0.1:9090/configs?force=true" \
+      -H "Content-Type: application/json" \
+      -d "{\"path\":\"$cfg_dir/config.yaml\"}" >/dev/null 2>&1; then
+    echo "mihomo обновлён без разрыва соединений"
     return 0
   fi
-  if curl -fsS --max-time 5 -X PUT "http://127.0.0.1:9090/configs?force=true" \
-    -H "Content-Type: application/json" \
-    -d "{\"path\":\"$cfg_dir/config.yaml\"}" >/dev/null 2>&1; then
-    echo "mihomo перезагружен с новым конфигом"
+
+  if _vpn_curl_api "$cfg_dir" --max-time 5 -X POST "http://127.0.0.1:9090/restart" >/dev/null 2>&1; then
+    echo "mihomo перезагружен"
     return 0
-  else
-    echo "Внимание: mihomo запущен, но не удалось перезагрузить через API (http://127.0.0.1:9090). Выполните: vpn restart"
-    return 1
   fi
+
+  echo "Внимание: mihomo запущен, но API (http://127.0.0.1:9090) не ответил. Выполните: vpn restart"
+  return 1
 }
 
 _vpn_preset_smart_ru_yaml() {
@@ -308,29 +392,69 @@ _vpn_save_preset() {
   fi
 }
 
+_vpn_get_mode() {
+  local cfg_dir="$1"
+  local mf="$cfg_dir/mode.txt"
+  if [ -s "$mf" ]; then
+    local m
+    m="$(tr -d ' \t\r\n' < "$mf")"
+    case "$m" in
+      rule|global|direct) echo "$m"; return 0 ;;
+    esac
+  fi
+  echo "rule"
+}
+
+_vpn_save_mode() {
+  local cfg_dir="$1"
+  local mode="$2"
+  local os
+  os="$(uname -s)"
+  if [ "$os" = "Linux" ]; then
+    printf '%s\n' "$mode" | sudo tee "$cfg_dir/mode.txt" >/dev/null
+    sudo chmod 644 "$cfg_dir/mode.txt"
+  else
+    mkdir -p "$cfg_dir"
+    printf '%s\n' "$mode" > "$cfg_dir/mode.txt"
+  fi
+}
+
+_vpn_cfg_has_group() {
+  local cfg_dir="$1"
+  local gname="$2"
+  local cfg="$cfg_dir/config.yaml"
+  if [ -r "$cfg" ]; then
+    grep -q "name: $gname" "$cfg" 2>/dev/null
+  elif [ -f "$cfg" ]; then
+    sudo grep -q "name: $gname" "$cfg" 2>/dev/null
+  else
+    return 1
+  fi
+}
+
 _vpn_resolve_rule() {
   local cfg_dir="$1"
-  local arg1
-  arg1="$(printf '%s' "$2" | tr -d '\r\n')"
-  local arg2
-  arg2="$(printf '%s' "${3:-}" | tr -d '\r\n')"
-  local cfg="$cfg_dir/config.yaml"
+  # Reject any multi-line input immediately
+  case "${2:-}${3:-}" in
+    *$'\n'*|*$'\r'*) return 1 ;;
+  esac
+  local arg1="$2"
+  local arg2="${3:-}"
 
   # Raw Clash rule (contains comma, single argument)
   if [ -z "$arg2" ]; then
-    case "$arg1" in
-      *,*) printf '%s\n' "$arg1"; return 0 ;;
-      *) return 1 ;;
-    esac
+    if printf '%s' "$arg1" | grep -qE '^(DOMAIN|DOMAIN-SUFFIX|DOMAIN-KEYWORD|DOMAIN-REGEX|IP-CIDR|IP-CIDR6|SRC-IP-CIDR|GEOIP|GEOSITE|PROCESS-NAME|PROCESS-NAME-REGEX|DST-PORT|SRC-PORT|RULE-SET|MATCH|AND|OR|NOT),[^;#]+$'; then
+      printf '%s\n' "$arg1"
+      return 0
+    fi
+    return 1
   fi
 
   local main_group="PROXY"
-  if [ -f "$cfg" ]; then
-    if grep -q 'name: Зарубежные сайты' "$cfg" 2>/dev/null; then
-      main_group="Зарубежные сайты"
-    elif grep -q 'name: PROXY' "$cfg" 2>/dev/null; then
-      main_group="PROXY"
-    fi
+  if _vpn_cfg_has_group "$cfg_dir" "Зарубежные сайты"; then
+    main_group="Зарубежные сайты"
+  elif _vpn_cfg_has_group "$cfg_dir" "PROXY"; then
+    main_group="PROXY"
   fi
 
   local target_lc target
@@ -340,24 +464,29 @@ _vpn_resolve_rule() {
     vpn|proxy) target="$main_group" ;;
     block|reject|ads) target="REJECT" ;;
     youtube|yt)
-      if [ -f "$cfg" ] && grep -q 'name: 📺 YouTube' "$cfg" 2>/dev/null; then target="📺 YouTube"; else target="$main_group"; fi
+      if _vpn_cfg_has_group "$cfg_dir" "📺 YouTube"; then target="📺 YouTube"; else target="$main_group"; fi
       ;;
     discord|ds)
-      if [ -f "$cfg" ] && grep -q 'name: Discord' "$cfg" 2>/dev/null; then target="Discord"; else target="$main_group"; fi
+      if _vpn_cfg_has_group "$cfg_dir" "Discord"; then target="Discord"; else target="$main_group"; fi
       ;;
     telegram|tg)
-      if [ -f "$cfg" ] && grep -q 'name: Telegram' "$cfg" 2>/dev/null; then target="Telegram"; else target="$main_group"; fi
+      if _vpn_cfg_has_group "$cfg_dir" "Telegram"; then target="Telegram"; else target="$main_group"; fi
       ;;
     ai)
-      if [ -f "$cfg" ] && grep -q 'name: AI' "$cfg" 2>/dev/null; then target="AI"; else target="$main_group"; fi
+      if _vpn_cfg_has_group "$cfg_dir" "AI"; then target="AI"; else target="$main_group"; fi
       ;;
     games|game)
-      if [ -f "$cfg" ] && grep -q 'name: 🎮 Игры' "$cfg" 2>/dev/null; then target="🎮 Игры"; else target="$main_group"; fi
+      if _vpn_cfg_has_group "$cfg_dir" "🎮 Игры"; then target="🎮 Игры"; else target="$main_group"; fi
       ;;
     torrent)
-      if [ -f "$cfg" ] && grep -q 'name: 🧲 Торрент' "$cfg" 2>/dev/null; then target="🧲 Торрент"; else target="DIRECT"; fi
+      if _vpn_cfg_has_group "$cfg_dir" "🧲 Торрент"; then target="🧲 Торрент"; else target="DIRECT"; fi
       ;;
-    *) target="$arg1" ;;
+    *)
+      case "$arg1" in
+        *,*|*\;*|*#*) return 1 ;;
+        *) target="$arg1" ;;
+      esac
+      ;;
   esac
 
   # Clean URL if user pasted https://example.com/path (preserve IP/CIDR)
@@ -367,18 +496,46 @@ _vpn_resolve_rule() {
     val="${val#https://}"
     val="${val%%/*}"
     val="${val%%:*}"
+    val="${val#.}"
   fi
 
+  # Convert IDN (e.g. .рф) to punycode if non-ASCII and python3 is available
+  if printf '%s' "$val" | LC_ALL=C grep -q '[^ -~]' 2>/dev/null && command -v python3 >/dev/null 2>&1; then
+    val="$(python3 -c 'import sys; print(sys.argv[1].encode("idna").decode("ascii"))' "$val" 2>/dev/null || printf '%s' "$val")"
+  fi
+
+  # Strict IPv4 / CIDR check (octets 0..255, prefix 0..32)
   if printf '%s' "$val" | grep -qE '^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$'; then
+    if ! printf '%s' "$val" | awk -F'[./]' '{
+      for (i=1; i<=4; i++) if ($i < 0 || $i > 255) exit 1
+      if (NF == 5 && ($5 < 0 || $5 > 32)) exit 1
+      exit 0
+    }'; then
+      return 1
+    fi
     case "$val" in
       */*) printf 'IP-CIDR,%s,%s,no-resolve\n' "$val" "$target" ;;
       *)   printf 'IP-CIDR,%s/32,%s,no-resolve\n' "$val" "$target" ;;
     esac
-  elif printf '%s' "$val" | grep -q '\.'; then
-    printf 'DOMAIN-SUFFIX,%s,%s\n' "$val" "$target"
-  else
-    printf 'DOMAIN-KEYWORD,%s,%s\n' "$val" "$target"
+    return 0
   fi
+
+  # Strict domain validation (RFC-compliant labels)
+  if printf '%s' "$val" | grep -q '\.'; then
+    if printf '%s' "$val" | grep -qE '^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z0-9-]{2,63}$'; then
+      printf 'DOMAIN-SUFFIX,%s,%s\n' "$val" "$target"
+      return 0
+    fi
+    return 1
+  fi
+
+  # Strict keyword validation
+  if printf '%s' "$val" | grep -qE '^[a-zA-Z0-9_-]{2,64}$'; then
+    printf 'DOMAIN-KEYWORD,%s,%s\n' "$val" "$target"
+    return 0
+  fi
+
+  return 1
 }
 
 _vpn_update_cfg() {
@@ -391,8 +548,9 @@ _vpn_update_cfg() {
   local bak_cfg="$cfg_dir/config.yaml.bak"
   local mihomo_bin
   mihomo_bin="$(command -v mihomo 2>/dev/null || echo "/opt/homebrew/bin/mihomo")"
-  local preset
+  local preset saved_mode api_secret
   preset="$(_vpn_get_preset "$cfg_dir")"
+  saved_mode="$(_vpn_get_mode "$cfg_dir")"
 
   local url=""
   if [ -n "$new_url" ]; then
@@ -412,6 +570,8 @@ _vpn_update_cfg() {
       return 1
     fi
   fi
+
+  api_secret="$(_vpn_ensure_secret "$cfg_dir")"
 
   local hwid="" dev_os="Linux" ver_os="" model="Linux"
   if [ "$os" = "Darwin" ]; then
@@ -478,19 +638,21 @@ _vpn_update_cfg() {
       chmod 600 "$cfg_dir/sub.txt"
     fi
     rm -f "$tmp_raw"
-    cat > "$tmp_new" <<'EOF'
+    cat > "$tmp_new" <<EOF
 mixed-port: 7890
 allow-lan: false
-mode: rule
+mode: $saved_mode
 log-level: error
 ipv6: false
 find-process-mode: off
 geodata-loader: memconservative
 external-controller: 127.0.0.1:9090
+secret: "$api_secret"
 external-controller-cors:
   allow-origins:
-    - "*"
-  allow-private-network: true
+    - "http://127.0.0.1:9090"
+    - "http://localhost:9090"
+  allow-private-network: false
 external-ui: ui
 external-ui-url: "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip"
 tun:
@@ -506,9 +668,33 @@ dns:
   ipv6: false
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
+  default-nameserver:
+    - 77.88.8.8
+    - 1.1.1.1
   nameserver:
+    - https://cloudflare-dns.com/dns-query
     - 1.1.1.1
     - 8.8.8.8
+  nameserver-policy:
+    '+.ru': 77.88.8.8
+    '+.su': 77.88.8.8
+    '+.xn--p1ai': 77.88.8.8
+  fake-ip-filter:
+    - "*.lan"
+    - "*.local"
+    - "*.localhost"
+    - "*.home.arpa"
+    - "time.*.com"
+    - "time.*.gov"
+    - "ntp.*.com"
+    - "*.msftconnecttest.com"
+    - "*.msftncsi.com"
+    - "localhost.ptlogin2.qq.com"
+    - "+.stun.*.*"
+    - "+.stun.*.*.*"
+    - "+.srv.nintendo.net"
+    - "+.stun.playstation.net"
+    - "xbox.*.microsoft.com"
 sniffer:
   enable: true
   override-destination: true
@@ -535,29 +721,33 @@ EOF
       _vpn_preset_smart_ru_yaml >> "$tmp_new"
     fi
   else
-    local has_cors="0" has_ec="0" has_sniffer="0" has_ru="0" ru_target="DIRECT" strip_sections="0"
-    grep -q '^external-controller-cors:' "$tmp_raw" && has_cors="1"
+    local has_ec="0" has_sniffer="0" has_ru="0" has_mode="0" ru_target="DIRECT" strip_sections="0"
     grep -q '^external-controller:' "$tmp_raw" && has_ec="1"
     grep -q '^sniffer:' "$tmp_raw" && has_sniffer="1"
+    grep -q '^mode:' "$tmp_raw" && has_mode="1"
     grep -q 'DOMAIN-SUFFIX,ru,' "$tmp_raw" && has_ru="1"
     grep -q 'name: Российские сайты' "$tmp_raw" && ru_target="Российские сайты"
     if [ "$preset" = "smart-ru" ] || [ "$preset" = "custom" ]; then
       strip_sections="1"
     fi
 
-    awk -v has_cors="$has_cors" -v has_ec="$has_ec" -v has_sniffer="$has_sniffer" \
-        -v has_ru="$has_ru" -v ru_target="$ru_target" -v strip_sections="$strip_sections" '
+    awk -v has_ec="$has_ec" -v has_sniffer="$has_sniffer" -v has_mode="$has_mode" \
+        -v has_ru="$has_ru" -v ru_target="$ru_target" -v strip_sections="$strip_sections" \
+        -v api_secret="$api_secret" -v saved_mode="$saved_mode" '
       function print_extra() {
-        if (has_cors == "0") {
-          print "external-controller-cors:"
-          print "  allow-origins:"
-          print "    - \"*\""
-          print "  allow-private-network: true"
-        }
+        print "secret: \"" api_secret "\""
+        print "external-controller-cors:"
+        print "  allow-origins:"
+        print "    - \"http://127.0.0.1:9090\""
+        print "    - \"http://localhost:9090\""
+        print "  allow-private-network: false"
         print "external-ui: ui"
         print "external-ui-url: \"https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip\""
         print "find-process-mode: off"
         print "geodata-loader: memconservative"
+        if (has_mode == "0") {
+          print "mode: " saved_mode
+        }
         if (has_sniffer == "0") {
           print "sniffer:"
           print "  enable: true"
@@ -576,20 +766,24 @@ EOF
           print "external-controller: 127.0.0.1:9090"
           print_extra()
         }
-        in_tun = 0; in_sniffer = 0; in_skip = 0
+        in_tun = 0; in_sniffer = 0; in_skip = 0; in_cors = 0
         tun_done = 0; sniffer_done = 0; ec_done = 0; ru_done = 0
       }
       strip_sections == "1" && /^(proxy-groups|rule-providers|rules):/ {
-        in_skip = 1; in_tun = 0; in_sniffer = 0; next
+        in_skip = 1; in_cors = 0; in_tun = 0; in_sniffer = 0; next
       }
-      /^[^ \t#]/ { in_skip = 0; in_tun = 0; in_sniffer = 0 }
-      in_skip { next }
-      /^(external-ui|external-ui-url|find-process-mode|geodata-loader):/ { next }
+      /^external-controller-cors:/ {
+        in_cors = 1; in_skip = 0; in_tun = 0; in_sniffer = 0; next
+      }
+      /^[^ \t#]/ { in_skip = 0; in_cors = 0; in_tun = 0; in_sniffer = 0 }
+      in_skip || in_cors { next }
+      /^(external-ui|external-ui-url|find-process-mode|geodata-loader|secret):/ { next }
+      /^mode:/ { print "mode: " saved_mode; next }
       /^unified-delay:/ { print "unified-delay: false"; next }
       /^log-level:/ { print "log-level: error"; next }
       /^tcp-concurrent:/ { print "tcp-concurrent: false"; next }
       /^external-controller:/ && ec_done == 0 {
-        print $0
+        print "external-controller: 127.0.0.1:9090"
         print_extra()
         ec_done = 1
         next
@@ -666,28 +860,35 @@ EOF
   fi
 
   if [ "$os" = "Linux" ]; then
-    [ -f "$cfg" ] && sudo cp "$cfg" "$bak_cfg"
-    sudo install -m 644 "$tmp_new" "$cfg"
+    [ -f "$cfg" ] && sudo cp "$cfg" "$bak_cfg" && sudo chmod 600 "$bak_cfg"
+    sudo install -m 600 "$tmp_new" "$cfg"
     rm -f "$tmp_new"
   else
-    [ -f "$cfg" ] && cp "$cfg" "$bak_cfg"
+    [ -f "$cfg" ] && cp "$cfg" "$bak_cfg" && chmod 600 "$bak_cfg"
     mv "$tmp_new" "$cfg"
+    chmod 600 "$cfg"
   fi
   echo "Конфиг обновлён успешно!"
 }
 
 _vpn_api_ping() {
-  local group_arg="${1:-}"
+  local cfg_dir="$1"
+  local group_arg="${2:-}"
   if ! command -v python3 >/dev/null 2>&1; then
     echo "Для vpn ping требуется python3 (или используйте веб-панель: vpn ui)"
     return 1
   fi
-  python3 - "$group_arg" <<'PY'
-import sys, json, urllib.request, urllib.parse
+  local sec
+  sec="$(_vpn_get_secret "$cfg_dir")"
+  VPN_API_SECRET="$sec" python3 - "$group_arg" <<'PY'
+import os, sys, json, urllib.request, urllib.parse
 
 base = "http://127.0.0.1:9090"
+sec = os.environ.get("VPN_API_SECRET", "")
 def get(path, timeout=8):
-    with urllib.request.urlopen(base + path, timeout=timeout) as r:
+    headers = {"Authorization": f"Bearer {sec}"} if sec else {}
+    req = urllib.request.Request(base + path, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode())
 
 try:
@@ -745,23 +946,34 @@ PY
 }
 
 _vpn_api_use() {
-  local pick="${1:-}"
-  local group_arg="${2:-}"
+  local cfg_dir="$1"
+  local pick="${2:-}"
+  local group_arg="${3:-}"
   if ! command -v python3 >/dev/null 2>&1; then
     echo "Для vpn use требуется python3 (или используйте веб-панель: vpn ui)"
     return 1
   fi
-  python3 - "$pick" "$group_arg" <<'PY'
-import sys, json, urllib.request, urllib.parse
+  local sec
+  sec="$(_vpn_get_secret "$cfg_dir")"
+  VPN_API_SECRET="$sec" python3 - "$pick" "$group_arg" <<'PY'
+import os, sys, json, urllib.request, urllib.parse
 
 base = "http://127.0.0.1:9090"
+sec = os.environ.get("VPN_API_SECRET", "")
+def hdrs(extra=None):
+    h = {"Authorization": f"Bearer {sec}"} if sec else {}
+    if extra:
+        h.update(extra)
+    return h
+
 def get(path):
-    with urllib.request.urlopen(base + path, timeout=4) as r:
+    req = urllib.request.Request(base + path, headers=hdrs())
+    with urllib.request.urlopen(req, timeout=4) as r:
         return json.loads(r.read().decode())
 
 def put(path, payload):
     data = json.dumps(payload).encode()
-    req = urllib.request.Request(base + path, data=data, method="PUT", headers={"Content-Type": "application/json"})
+    req = urllib.request.Request(base + path, data=data, method="PUT", headers=hdrs({"Content-Type": "application/json"}))
     with urllib.request.urlopen(req, timeout=4) as r:
         return r.status
 
@@ -840,18 +1052,24 @@ PY
 }
 
 _vpn_api_trace() {
-  local limit="${1:-20}"
+  local cfg_dir="$1"
+  local limit="${2:-20}"
   if ! command -v python3 >/dev/null 2>&1; then
     echo "Для vpn trace требуется python3 (или используйте веб-панель: vpn ui)"
     return 1
   fi
-  python3 - "$limit" <<'PY'
-import sys, json, urllib.request
+  local sec
+  sec="$(_vpn_get_secret "$cfg_dir")"
+  VPN_API_SECRET="$sec" python3 - "$limit" <<'PY'
+import os, sys, json, urllib.request
 
 base = "http://127.0.0.1:9090"
+sec = os.environ.get("VPN_API_SECRET", "")
 limit = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 20
 try:
-    with urllib.request.urlopen(base + "/connections", timeout=4) as r:
+    headers = {"Authorization": f"Bearer {sec}"} if sec else {}
+    req = urllib.request.Request(base + "/connections", headers=headers)
+    with urllib.request.urlopen(req, timeout=4) as r:
         conns = json.loads(r.read().decode()).get("connections") or []
 except Exception as e:
     print(f"API недоступен ({base}): {e}")
@@ -876,12 +1094,21 @@ for c in conns[-limit:]:
 PY
 }
 
+_vpn_macos_plist() {
+  if [ -f "/Library/LaunchDaemons/sh.brew.mihomo.plist" ]; then
+    echo "/Library/LaunchDaemons/sh.brew.mihomo.plist"
+  elif [ -f "/Library/LaunchDaemons/homebrew.mxcl.mihomo.plist" ]; then
+    echo "/Library/LaunchDaemons/homebrew.mxcl.mihomo.plist"
+  fi
+}
+
 _vpn_doctor() {
   local cfg_dir="$1"
   local mihomo_bin
   mihomo_bin="$(command -v mihomo 2>/dev/null || echo "/opt/homebrew/bin/mihomo")"
-  local preset
+  local preset sec
   preset="$(_vpn_get_preset "$cfg_dir")"
+  sec="$(_vpn_get_secret "$cfg_dir")"
 
   echo "=== mihomo-lite doctor ==="
   local proc
@@ -902,14 +1129,20 @@ _vpn_doctor() {
     echo "[FAIL] Конфиг не найден: $cfg_dir/config.yaml (выполните: vpn add <URL>)"
   fi
 
-  if curl -fsS --max-time 2 "http://127.0.0.1:9090/version" >/dev/null 2>&1; then
-    local ver
-    ver="$(curl -fsS --max-time 2 "http://127.0.0.1:9090/version" | grep -oE '"version":"[^"]+"' | cut -d'"' -f4)"
-    echo "[OK] API 127.0.0.1:9090 отвечает (mihomo ${ver:-ok})"
+  local ver_json=""
+  ver_json="$(_vpn_curl_api "$cfg_dir" --max-time 2 "http://127.0.0.1:9090/version" 2>/dev/null || true)"
+  if [ -n "$ver_json" ]; then
+    local ver auth_state="защищён токеном"
+    ver="$(printf '%s' "$ver_json" | grep -oE '"version":"[^"]+"' | cut -d'"' -f4)"
+    [ -z "$sec" ] && auth_state="без токена — выполните vpn update"
+    echo "[OK] API 127.0.0.1:9090 отвечает (mihomo ${ver:-ok}, $auth_state)"
     if command -v python3 >/dev/null 2>&1; then
-      python3 - <<'PY'
-import json, urllib.request
-with urllib.request.urlopen("http://127.0.0.1:9090/configs", timeout=3) as r:
+      VPN_API_SECRET="$sec" python3 - <<'PY'
+import os, json, urllib.request
+sec = os.environ.get("VPN_API_SECRET", "")
+headers = {"Authorization": f"Bearer {sec}"} if sec else {}
+req = urllib.request.Request("http://127.0.0.1:9090/configs", headers=headers)
+with urllib.request.urlopen(req, timeout=3) as r:
     c = json.loads(r.read().decode())
 tun_on = bool((c.get("tun") or {}).get("enable"))
 sniff_on = bool(c.get("sniffing"))
@@ -917,7 +1150,7 @@ print(f"[{'OK' if tun_on else 'FAIL'}] TUN: {'включён' if tun_on else 'в
 PY
     fi
   else
-    echo "[FAIL] API 127.0.0.1:9090 недоступен"
+    echo "[FAIL] API 127.0.0.1:9090 недоступен (или неверный api.secret)"
   fi
 
   if curl -fsSI --max-time 4 "https://ya.ru" >/dev/null 2>&1; then
@@ -944,14 +1177,14 @@ _vpn_help() {
   status                      Статус, сервер, пинг, RAM/CPU (по умолчанию)
   add <URL>                   Добавить или заменить ссылку подписки
   update                      Обновить подписку и перезагрузить конфиг
-  ui                          Открыть веб-панель (http://127.0.0.1:9090/ui)
+  ui                          Открыть веб-панель (с автоподстановкой токена)
 
 Управление в терминале:
   ping [группа]               Пинг всех серверов (от быстрого к медленному)
   use [номер|имя] [группа]    Переключить сервер прямо в консоли
-  mode [rule|global|direct]   Показать или переключить режим работы
+  mode [rule|global|direct]   Показать или переключить режим (сохраняется)
   trace [N]                   Последние N соединений (домен -> правило -> маршрут)
-  doctor                      Диагностика сервиса, TUN, sniffer и маршрутов
+  doctor                      Диагностика сервиса, API, TUN, sniffer и маршрутов
 
 Пресеты и правила:
   preset [smart-ru|custom|provider]  Выбрать пресет правил
@@ -965,6 +1198,7 @@ _vpn_help() {
 Система:
   autostart [on|off|status]          Автозапуск VPN при старте системы
   autoupdate [on|off|status]         Ежедневное автообновление подписки
+  upgrade                            Обновить бинарник ядра mihomo
   uninstall                          Полное удаление сервисов, конфигов и алиаса
   help                               Показать эту справку
 EOF
@@ -988,13 +1222,17 @@ vpn() {
         return 1
       fi
       if [ "$os" = "Darwin" ]; then
-        sudo brew services start mihomo
+        if [ -f "$cfg_dir/autostart.off" ]; then
+          sudo brew services run mihomo
+        else
+          sudo brew services start mihomo
+        fi
       else
         sudo systemctl start mihomo
       fi
       local i=0 started=0
       while [ $i -lt 6 ]; do
-        if curl -fsS --max-time 1 "http://127.0.0.1:9090/version" >/dev/null 2>&1; then
+        if _vpn_curl_api "$cfg_dir" --max-time 1 "http://127.0.0.1:9090/version" >/dev/null 2>&1; then
           started=1
           break
         fi
@@ -1022,7 +1260,12 @@ vpn() {
         return 1
       fi
       if [ "$os" = "Darwin" ]; then
-        sudo brew services restart mihomo
+        if [ -f "$cfg_dir/autostart.off" ]; then
+          sudo brew services stop mihomo >/dev/null 2>&1 || true
+          sudo brew services run mihomo
+        else
+          sudo brew services restart mihomo
+        fi
       else
         sudo systemctl restart mihomo
       fi
@@ -1101,8 +1344,9 @@ vpn() {
     mode)
       if [ -z "$2" ]; then
         local m
-        m="$(curl -fsS --max-time 3 http://127.0.0.1:9090/configs 2>/dev/null | grep -oE '"mode":"[^"]+"' | head -n1 | cut -d'"' -f4)"
-        echo "Текущий режим: ${m:-недоступен}"
+        m="$(_vpn_curl_api "$cfg_dir" --max-time 3 http://127.0.0.1:9090/configs 2>/dev/null | grep -oE '"mode":"[^"]+"' | head -n1 | cut -d'"' -f4)"
+        [ -z "$m" ] && m="$(_vpn_get_mode "$cfg_dir") (сохранён)"
+        echo "Текущий режим: $m"
         echo "Переключить: vpn mode <rule|global|direct>"
         return 0
       fi
@@ -1110,13 +1354,17 @@ vpn() {
       m_lc="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
       case "$m_lc" in
         rule|global|direct)
-          if curl -fsS --max-time 4 -X PATCH "http://127.0.0.1:9090/configs" \
-            -H "Content-Type: application/json" \
-            -d "{\"mode\":\"$m_lc\"}" >/dev/null 2>&1; then
-            echo "Режим переключён: $m_lc"
+          _vpn_save_mode "$cfg_dir" "$m_lc"
+          if pgrep -x mihomo >/dev/null 2>&1; then
+            if _vpn_curl_api "$cfg_dir" --max-time 4 -X PATCH "http://127.0.0.1:9090/configs" \
+              -H "Content-Type: application/json" \
+              -d "{\"mode\":\"$m_lc\"}" >/dev/null 2>&1; then
+              echo "Режим переключён и сохранён: $m_lc"
+            else
+              echo "Режим сохранён ($m_lc), но API недоступен — применится при следующем запуске/update"
+            fi
           else
-            echo "Ошибка: API 127.0.0.1:9090 недоступен"
-            return 1
+            echo "Режим сохранён: $m_lc (применится при запуске)"
           fi
           ;;
         *)
@@ -1126,22 +1374,27 @@ vpn() {
       esac
       ;;
     ping)
-      _vpn_api_ping "${2:-}"
+      _vpn_api_ping "$cfg_dir" "${2:-}"
       ;;
     use)
-      _vpn_api_use "${2:-}" "${3:-}"
+      _vpn_api_use "$cfg_dir" "${2:-}" "${3:-}"
       ;;
     trace|logs)
-      _vpn_api_trace "${2:-20}"
+      _vpn_api_trace "$cfg_dir" "${2:-20}"
       ;;
     doctor)
       _vpn_doctor "$cfg_dir"
       ;;
     ui)
+      local sec ui_url="http://127.0.0.1:9090/ui/"
+      sec="$(_vpn_get_secret "$cfg_dir")"
+      if [ -n "$sec" ]; then
+        ui_url="http://127.0.0.1:9090/ui/?hostname=127.0.0.1&port=9090&secret=$sec"
+      fi
       if [ "$os" = "Darwin" ]; then
-        open "http://127.0.0.1:9090/ui"
+        open "$ui_url"
       else
-        xdg-open "http://127.0.0.1:9090/ui" >/dev/null 2>&1 &
+        xdg-open "$ui_url" >/dev/null 2>&1 &
       fi
       ;;
     rule|rules)
@@ -1158,7 +1411,8 @@ vpn() {
           fi
           local resolved_rule
           resolved_rule="$(_vpn_resolve_rule "$cfg_dir" "$3" "${4:-}")" || {
-            echo "Ошибка формата. Используйте: vpn rule add <direct|vpn|block|ai|yt|tg|ds|games> <домен|IP>"
+            echo "Ошибка: некорректный домен, IP/CIDR или формат правила."
+            echo "Примеры: vpn rule add direct sberbank.ru | vpn rule add vpn 1.2.3.4"
             return 1
           }
           local rf_bak="" had_rf="0"
@@ -1266,17 +1520,34 @@ vpn() {
         return 1
       fi
       echo "$proc"
-      local cur_preset
+      local cur_preset sec
       cur_preset="$(_vpn_get_preset "$cfg_dir")"
+      sec="$(_vpn_get_secret "$cfg_dir")"
       if command -v python3 >/dev/null 2>&1; then
-        python3 - "$cur_preset" <<'PY'
-import sys, json, urllib.request, urllib.parse
+        VPN_API_SECRET="$sec" python3 - "$cur_preset" "$cfg_dir" <<'PY'
+import os, sys, time, json, urllib.request, urllib.parse
 
 preset = sys.argv[1] if len(sys.argv) > 1 else "provider"
+cfg_dir = sys.argv[2] if len(sys.argv) > 2 else ""
+sec = os.environ.get("VPN_API_SECRET", "")
 base = "http://127.0.0.1:9090"
+
 def get(path):
-    with urllib.request.urlopen(base + path, timeout=4) as r:
+    headers = {"Authorization": f"Bearer {sec}"} if sec else {}
+    req = urllib.request.Request(base + path, headers=headers)
+    with urllib.request.urlopen(req, timeout=4) as r:
         return json.loads(r.read().decode())
+
+age_str = ""
+cfg_file = os.path.join(cfg_dir, "config.yaml") if cfg_dir else ""
+if cfg_file and os.path.exists(cfg_file):
+    mins = int((time.time() - os.path.getmtime(cfg_file)) // 60)
+    if mins < 60:
+        age_str = f" | Обновлён: {mins} мин. назад"
+    elif mins < 1440:
+        age_str = f" | Обновлён: {mins // 60} ч. назад"
+    else:
+        age_str = f" | Обновлён: {mins // 1440} дн. назад"
 
 try:
     cfg = get("/configs")
@@ -1286,7 +1557,16 @@ except Exception as e:
     print(f"API недоступен ({base}): {e}")
     raise SystemExit(0)
 
-print(f"Режим: {cfg.get('mode')} | Пресет: {preset} | Правил: {len(rules)}")
+print(f"Режим: {cfg.get('mode')} | Пресет: {preset} | Правил: {len(rules)}{age_str}")
+
+log_file = os.path.join(cfg_dir, "autoupdate.log") if cfg_dir else ""
+if log_file and os.path.exists(log_file):
+    try:
+        last_line = [ln.strip() for ln in open(log_file, errors="ignore") if ln.strip()][-1]
+        if "[ERROR]" in last_line:
+            print(f"[!] Последнее автообновление завершилось с ошибкой: {last_line}")
+    except Exception:
+        pass
 
 main_group = "Зарубежные сайты" if "Зарубежные сайты" in proxies else ("PROXY" if "PROXY" in proxies else "GLOBAL")
 if main_group == "GLOBAL":
@@ -1320,32 +1600,39 @@ print(f"Пинг: {ping_str}")
 PY
       else
         local mode rules_cnt
-        mode="$(curl -fsS --max-time 3 http://127.0.0.1:9090/configs 2>/dev/null | grep -oE '"mode":"[^"]+"' | head -n1 | cut -d'"' -f4)"
-        rules_cnt="$(curl -fsS --max-time 3 http://127.0.0.1:9090/rules 2>/dev/null | grep -o '"type":' | wc -l | tr -d ' ')"
+        mode="$(_vpn_curl_api "$cfg_dir" --max-time 3 http://127.0.0.1:9090/configs 2>/dev/null | grep -oE '"mode":"[^"]+"' | head -n1 | cut -d'"' -f4)"
+        rules_cnt="$(_vpn_curl_api "$cfg_dir" --max-time 3 http://127.0.0.1:9090/rules 2>/dev/null | grep -o '"type":' | wc -l | tr -d ' ')"
         echo "Режим: ${mode:-unknown} | Пресет: $cur_preset | Правил: ${rules_cnt:-0}"
       fi
       ;;
     autostart)
       local sub="${2:-status}"
       if [ "$os" = "Darwin" ]; then
-        local plist="/Library/LaunchDaemons/homebrew.mxcl.mihomo.plist"
+        local plist
+        plist="$(_vpn_macos_plist)"
         case "$sub" in
           on)
+            rm -f "$cfg_dir/autostart.off"
             sudo brew services start mihomo
-            [ -f "$plist" ] && sudo plutil -replace RunAtLoad -bool true "$plist" 2>/dev/null || true
+            plist="$(_vpn_macos_plist)"
+            if [ -n "$plist" ]; then
+              sudo plutil -replace RunAtLoad -bool true "$plist" 2>/dev/null || true
+              sudo plutil -replace KeepAlive -bool true "$plist" 2>/dev/null || true
+            fi
             echo "Автозапуск VPN включён (launchd)"
             ;;
           off)
-            if [ -f "$plist" ]; then
-              sudo plutil -replace RunAtLoad -bool false "$plist"
-              echo "Автозапуск VPN выключен (текущая сессия продолжает работать)"
-            else
-              echo "Сервис mihomo не зарегистрирован в launchd"
+            mkdir -p "$cfg_dir"
+            : > "$cfg_dir/autostart.off"
+            if [ -n "$plist" ]; then
+              sudo plutil -replace RunAtLoad -bool false "$plist" 2>/dev/null || true
+              sudo plutil -replace KeepAlive -bool false "$plist" 2>/dev/null || true
             fi
+            echo "Автозапуск VPN выключен (vpn on теперь будет запускать сессию без регистрации в автозагрузке)"
             ;;
           status)
-            if [ -f "$plist" ] && /usr/libexec/PlistBuddy -c "Print :RunAtLoad" "$plist" 2>/dev/null | grep -qi true; then
-              echo "Автозапуск VPN: включён"
+            if [ ! -f "$cfg_dir/autostart.off" ] && [ -n "$plist" ] && plutil -extract RunAtLoad raw "$plist" 2>/dev/null | grep -qi true; then
+              echo "Автозапуск VPN: включён ($plist)"
             else
               echo "Автозапуск VPN: выключен"
             fi
@@ -1364,11 +1651,12 @@ PY
     autoupdate)
       local sub="${2:-status}"
       local script_path="${_VPN_SCRIPT_PATH:-$HOME/Developments/mihomo-lite/vpn.zsh}"
+      local log_file="$cfg_dir/autoupdate.log"
       if [ "$os" = "Darwin" ]; then
         local agent="$HOME/Library/LaunchAgents/com.mihomo-lite.autoupdate.plist"
         case "$sub" in
           on)
-            mkdir -p "$HOME/Library/LaunchAgents"
+            mkdir -p "$HOME/Library/LaunchAgents" "$cfg_dir"
             cat > "$agent" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1379,7 +1667,7 @@ PY
   <array>
     <string>/bin/zsh</string>
     <string>-c</string>
-    <string>source "$script_path" &amp;&amp; vpn update</string>
+    <string>source "$script_path" &amp;&amp; if vpn update >> "$log_file" 2>&amp;1; then echo "[OK] \$(date '+%Y-%m-%d %H:%M:%S')" >> "$log_file"; else echo "[ERROR] \$(date '+%Y-%m-%d %H:%M:%S') update failed" >> "$log_file"; fi</string>
   </array>
   <key>StartInterval</key><integer>86400</integer>
   <key>RunAtLoad</key><false/>
@@ -1388,7 +1676,7 @@ PY
 EOF
             launchctl unload "$agent" 2>/dev/null || true
             launchctl load "$agent"
-            echo "Ежедневное автообновление подписки включено ($agent)"
+            echo "Ежедневное автообновление подписки включено (лог: $log_file)"
             ;;
           off)
             launchctl unload "$agent" 2>/dev/null || true
@@ -1396,7 +1684,12 @@ EOF
             echo "Автообновление подписки выключено"
             ;;
           status)
-            if [ -f "$agent" ]; then echo "Автообновление: включено (каждые 24ч)"; else echo "Автообновление: выключено"; fi
+            if [ -f "$agent" ]; then
+              echo "Автообновление: включено (каждые 24ч)"
+              [ -f "$log_file" ] && tail -n 1 "$log_file"
+            else
+              echo "Автообновление: выключено"
+            fi
             ;;
           *) echo "Использование: vpn autoupdate <on|off|status>"; return 1 ;;
         esac
@@ -1410,7 +1703,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/env bash -c 'source "$script_path" && vpn update'
+ExecStart=/usr/bin/env bash -c 'source "$script_path" && if vpn update >> "$log_file" 2>&1; then echo "[OK] \$(date "+%%Y-%%m-%%d %%H:%%M:%%S")" >> "$log_file"; else echo "[ERROR] \$(date "+%%Y-%%m-%%d %%H:%%M:%%S") update failed" >> "$log_file"; fi'
 EOF
             sudo tee /etc/systemd/system/mihomo-update.timer >/dev/null <<'EOF'
 [Unit]
@@ -1425,7 +1718,7 @@ WantedBy=timers.target
 EOF
             sudo systemctl daemon-reload
             sudo systemctl enable --now mihomo-update.timer
-            echo "Ежедневное автообновление подписки включено (systemd timer)"
+            echo "Ежедневное автообновление подписки включено (лог: $log_file)"
             ;;
           off)
             sudo systemctl disable --now mihomo-update.timer 2>/dev/null || true
@@ -1435,9 +1728,46 @@ EOF
             ;;
           status)
             systemctl is-enabled mihomo-update.timer 2>/dev/null || echo "disabled"
+            [ -f "$log_file" ] && tail -n 1 "$log_file"
             ;;
           *) echo "Использование: vpn autoupdate <on|off|status>"; return 1 ;;
         esac
+      fi
+      ;;
+    upgrade)
+      if [ "$os" = "Darwin" ]; then
+        echo "Обновляю mihomo через Homebrew..."
+        brew upgrade mihomo
+        pgrep -x mihomo >/dev/null 2>&1 && vpn restart
+      else
+        local arch asset_arch tag dl_url tmp_gz
+        arch="$(uname -m)"
+        case "$arch" in
+          x86_64|amd64) asset_arch="linux-amd64-compatible" ;;
+          aarch64|arm64) asset_arch="linux-arm64" ;;
+          *) echo "Неподдерживаемая архитектура: $arch"; return 1 ;;
+        esac
+        tag="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/MetaCubeX/mihomo/releases/latest | awk -F/ '{print $NF}')"
+        if [ -z "$tag" ]; then
+          echo "Не удалось проверить последнюю версию на GitHub"
+          return 1
+        fi
+        if command -v mihomo >/dev/null 2>&1 && mihomo -v 2>/dev/null | grep -qF "$tag"; then
+          echo "У вас уже установлена последняя версия mihomo ($tag)"
+          return 0
+        fi
+        dl_url="https://github.com/MetaCubeX/mihomo/releases/download/${tag}/mihomo-${asset_arch}-${tag}.gz"
+        tmp_gz="$(mktemp /tmp/mihomo.XXXXXX.gz)"
+        echo "Скачиваю mihomo $tag..."
+        curl -fsSL "$dl_url" -o "$tmp_gz" || { rm -f "$tmp_gz"; return 1; }
+        gzip -t "$tmp_gz" || { echo "Ошибка: архив повреждён"; rm -f "$tmp_gz"; return 1; }
+        gzip -d "$tmp_gz"
+        chmod +x "${tmp_gz%.gz}"
+        "${tmp_gz%.gz}" -v >/dev/null 2>&1 || { echo "Ошибка: бинарник не запускается"; rm -f "${tmp_gz%.gz}"; return 1; }
+        sudo install -m 755 "${tmp_gz%.gz}" /usr/local/bin/mihomo
+        rm -f "${tmp_gz%.gz}"
+        echo "mihomo обновлён до $tag"
+        pgrep -x mihomo >/dev/null 2>&1 && sudo systemctl restart mihomo
       fi
       ;;
     uninstall)
@@ -1483,7 +1813,7 @@ EOF
 if [ -n "${ZSH_VERSION:-}" ]; then
   _vpn_zsh_complete() {
     local -a cmds presets modes rules toggles
-    cmds=(on off restart status add update ui ping use mode trace doctor preset rule autostart autoupdate uninstall help)
+    cmds=(on off restart status add update ui ping use mode trace doctor preset rule autostart autoupdate upgrade uninstall help)
     presets=(smart-ru custom provider)
     modes=(rule global direct)
     rules=(list add rm edit apply)
@@ -1506,7 +1836,7 @@ elif [ -n "${BASH_VERSION:-}" ]; then
   _vpn_bash_complete() {
     local cur="${COMP_WORDS[COMP_CWORD]}"
     if [ "$COMP_CWORD" -eq 1 ]; then
-      COMPREPLY=($(compgen -W "on off restart status add update ui ping use mode trace doctor preset rule autostart autoupdate uninstall help" -- "$cur"))
+      COMPREPLY=($(compgen -W "on off restart status add update ui ping use mode trace doctor preset rule autostart autoupdate upgrade uninstall help" -- "$cur"))
     elif [ "$COMP_CWORD" -eq 2 ]; then
       case "${COMP_WORDS[1]}" in
         preset) COMPREPLY=($(compgen -W "smart-ru custom provider" -- "$cur")) ;;

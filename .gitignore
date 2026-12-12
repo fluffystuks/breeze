@@ -2,6 +2,14 @@ subscription.url
 config.yaml
 config.yaml.bak
 config.yaml.new
+api.secret
+preset.txt
+mode.txt
+autostart.off
+autoupdate.log
+rule-sets/
+ui/
+cache.db
 *.log
 .DS_Store
 __pycache__/

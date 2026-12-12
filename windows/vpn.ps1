@@ -1,25 +1,104 @@
 ﻿# Lightweight mihomo VPN (TUN mode) for Windows PowerShell (zero external dependencies)
 $script:VpnScriptPath = $PSCommandPath
 
+function Get-VpnSecret {
+    param([string]$MihomoDir)
+    $sf = Join-Path $MihomoDir "api.secret"
+    if (Test-Path $sf) {
+        $v = (Get-Content -Path $sf -Raw).Trim()
+        if ($v) { return $v }
+    }
+    $cfg = Join-Path $MihomoDir "config.yaml"
+    if (Test-Path $cfg) {
+        $m = [regex]::Match([System.IO.File]::ReadAllText($cfg), '(?m)^secret:\s*"([^"]+)"')
+        if ($m.Success) { return $m.Groups[1].Value }
+    }
+    return ""
+}
+
+function Ensure-VpnSecret {
+    param([string]$MihomoDir)
+    New-Item -ItemType Directory -Force -Path $MihomoDir | Out-Null
+    $sf = Join-Path $MihomoDir "api.secret"
+    if (Test-Path $sf) {
+        $v = (Get-Content -Path $sf -Raw).Trim()
+        if ($v) { return $v }
+    }
+    $bytes = New-Object byte[] 16
+    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $tok = ($bytes | ForEach-Object { $_.ToString("x2") }) -join ""
+    [System.IO.File]::WriteAllText($sf, $tok + "`n", [System.Text.UTF8Encoding]::new($false))
+    return $tok
+}
+
+function Invoke-VpnApi {
+    param(
+        [string]$MihomoDir,
+        [string]$Path,
+        [string]$Method = "Get",
+        [string]$Body = "",
+        [int]$TimeoutSec = 4
+    )
+    $sec = Get-VpnSecret -MihomoDir $MihomoDir
+    $headers = @{}
+    if ($sec) { $headers["Authorization"] = "Bearer $sec" }
+    $params = @{
+        Method     = $Method
+        Uri        = "http://127.0.0.1:9090$Path"
+        Headers    = $headers
+        TimeoutSec = $TimeoutSec
+    }
+    if ($Body) {
+        $params["Body"] = $Body
+        $params["ContentType"] = "application/json"
+    }
+    return Invoke-RestMethod @params
+}
+
 function Invoke-MihomoReload {
-    param([string]$CfgPath)
-    if (-not (Get-Process -Name mihomo -ErrorAction SilentlyContinue)) {
+    param([string]$MihomoDir, [string]$CfgPath)
+    $proc = Get-Process -Name mihomo -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $proc) {
         return $false
     }
+    $ramMb = $proc.WorkingSet64 / 1MB
+
+    # Full in-process /restart only when RAM > 180 MB; otherwise seamless hot-reload
+    if ($ramMb -gt 180) {
+        $restarted = $false
+        try {
+            Invoke-VpnApi -MihomoDir $MihomoDir -Path "/restart" -Method "Post" -TimeoutSec 5 | Out-Null
+            $restarted = $true
+        } catch {
+            try {
+                Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:9090/restart" -TimeoutSec 5 | Out-Null
+                $restarted = $true
+            } catch {}
+        }
+        if ($restarted) {
+            Start-Sleep -Milliseconds 500
+            for ($i = 0; $i -lt 6; $i++) {
+                try { Invoke-VpnApi -MihomoDir $MihomoDir -Path "/version" -TimeoutSec 1 | Out-Null; break } catch { Start-Sleep -Milliseconds 400 }
+            }
+            Write-Host "mihomo перезагружен (память очищена)" -ForegroundColor Green
+            return $true
+        }
+    }
+
+    $body = (@{ path = $CfgPath } | ConvertTo-Json -Compress)
     try {
-        # POST /restart reloads config.yaml and frees Go heap memory without UAC
-        Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:9090/restart" -TimeoutSec 5 | Out-Null
-        Write-Host "mihomo перезагружен (память очищена)" -ForegroundColor Green
-        return $true
-    } catch {}
-    try {
-        $body = (@{ path = $CfgPath } | ConvertTo-Json -Compress)
-        Invoke-RestMethod -Method Put -Uri "http://127.0.0.1:9090/configs?force=true" -Body $body -ContentType "application/json" -TimeoutSec 5 | Out-Null
-        Write-Host "mihomo перезагружен с новым конфигом" -ForegroundColor Green
+        Invoke-VpnApi -MihomoDir $MihomoDir -Path "/configs?force=true" -Method "Put" -Body $body -TimeoutSec 5 | Out-Null
+        Write-Host "mihomo обновлён без разрыва соединений" -ForegroundColor Green
         return $true
     } catch {
-        Write-Host "Внимание: mihomo запущен, но API (http://127.0.0.1:9090) не ответил. Выполните: vpn restart" -ForegroundColor Yellow
-        return $false
+        try {
+            Invoke-RestMethod -Method Put -Uri "http://127.0.0.1:9090/configs?force=true" -Body $body -ContentType "application/json" -TimeoutSec 5 | Out-Null
+            Write-Host "mihomo обновлён без разрыва соединений" -ForegroundColor Green
+            return $true
+        } catch {
+            Write-Host "Внимание: mihomo запущен, но API (http://127.0.0.1:9090) не ответил. Выполните: vpn restart" -ForegroundColor Yellow
+            return $false
+        }
     }
 }
 
@@ -298,16 +377,37 @@ function Set-VpnPreset {
     [System.IO.File]::WriteAllText($pf, $Preset + "`n", [System.Text.UTF8Encoding]::new($false))
 }
 
+function Get-VpnMode {
+    param([string]$MihomoDir)
+    $mf = Join-Path $MihomoDir "mode.txt"
+    if (Test-Path $mf) {
+        $v = (Get-Content -Path $mf -Raw).Trim().ToLower()
+        if ($v -in @("rule", "global", "direct")) { return $v }
+    }
+    return "rule"
+}
+
+function Set-VpnMode {
+    param([string]$MihomoDir, [string]$Mode)
+    New-Item -ItemType Directory -Force -Path $MihomoDir | Out-Null
+    $mf = Join-Path $MihomoDir "mode.txt"
+    [System.IO.File]::WriteAllText($mf, $Mode + "`n", [System.Text.UTF8Encoding]::new($false))
+}
+
 function Resolve-VpnRule {
     param(
         [string]$MihomoDir,
         [string]$Arg1,
         [string]$Arg2 = ""
     )
-    $Arg1 = ($Arg1 -replace "[\r\n]", "").Trim()
-    $Arg2 = ($Arg2 -replace "[\r\n]", "").Trim()
+    if ($Arg1 -match "[\r\n]" -or $Arg2 -match "[\r\n]") { return $null }
+    $Arg1 = $Arg1.Trim()
+    $Arg2 = $Arg2.Trim()
+
     if (-not $Arg2) {
-        if ($Arg1 -like "*,*") { return $Arg1 }
+        if ($Arg1 -match "^(DOMAIN|DOMAIN-SUFFIX|DOMAIN-KEYWORD|DOMAIN-REGEX|IP-CIDR|IP-CIDR6|SRC-IP-CIDR|GEOIP|GEOSITE|PROCESS-NAME|PROCESS-NAME-REGEX|DST-PORT|SRC-PORT|RULE-SET|MATCH|AND|OR|NOT),[^;#]+$") {
+            return $Arg1
+        }
         return $null
     }
 
@@ -316,33 +416,61 @@ function Resolve-VpnRule {
     $mainGroup = if ($cfgText -match "name:\s*Зарубежные сайты") { "Зарубежные сайты" } else { "PROXY" }
 
     $target = switch ($Arg1.ToLower()) {
-        { $_ -in @("direct", "dir", "ru") } { "DIRECT" }
-        { $_ -in @("vpn", "proxy") }        { $mainGroup }
+        { $_ -in @("direct", "dir", "ru") }    { "DIRECT" }
+        { $_ -in @("vpn", "proxy") }           { $mainGroup }
         { $_ -in @("block", "reject", "ads") } { "REJECT" }
-        { $_ -in @("youtube", "yt") }       { if ($cfgText -match "name:\s*📺 YouTube") { "📺 YouTube" } else { $mainGroup } }
-        { $_ -in @("discord", "ds") }       { if ($cfgText -match "name:\s*Discord") { "Discord" } else { $mainGroup } }
-        { $_ -in @("telegram", "tg") }      { if ($cfgText -match "name:\s*Telegram") { "Telegram" } else { $mainGroup } }
-        "ai"                                { if ($cfgText -match "name:\s*AI") { "AI" } else { $mainGroup } }
-        { $_ -in @("games", "game") }       { if ($cfgText -match "name:\s*🎮 Игры") { "🎮 Игры" } else { $mainGroup } }
-        "torrent"                           { if ($cfgText -match "name:\s*🧲 Торрент") { "🧲 Торрент" } else { "DIRECT" } }
-        default                             { $Arg1 }
+        { $_ -in @("youtube", "yt") }          { if ($cfgText -match "name:\s*📺 YouTube") { "📺 YouTube" } else { $mainGroup } }
+        { $_ -in @("discord", "ds") }          { if ($cfgText -match "name:\s*Discord") { "Discord" } else { $mainGroup } }
+        { $_ -in @("telegram", "tg") }         { if ($cfgText -match "name:\s*Telegram") { "Telegram" } else { $mainGroup } }
+        "ai"                                   { if ($cfgText -match "name:\s*AI") { "AI" } else { $mainGroup } }
+        { $_ -in @("games", "game") }          { if ($cfgText -match "name:\s*🎮 Игры") { "🎮 Игры" } else { $mainGroup } }
+        "torrent"                              { if ($cfgText -match "name:\s*🧲 Торрент") { "🧲 Торрент" } else { "DIRECT" } }
+        default {
+            if ($Arg1 -match "[,;#]") { return $null }
+            $Arg1
+        }
     }
 
-    $val = $Arg2.Trim()
+    $val = $Arg2
     if ($val -notmatch "^\d{1,3}(\.\d{1,3}){3}/\d{1,2}$") {
         $val = $val -replace "^https?://", ""
         $val = ($val -split "/")[0]
         $val = ($val -split ":")[0]
+        $val = $val.TrimStart(".")
     }
 
-    if ($val -match "^\d{1,3}(\.\d{1,3}){3}(/\d{1,2})?$") {
-        if ($val -notmatch "/") { $val = "$val/32" }
-        return "IP-CIDR,$val,$target,no-resolve"
-    } elseif ($val -like "*.*") {
-        return "DOMAIN-SUFFIX,$val,$target"
-    } else {
+    # Convert IDN (e.g. .рф) to Punycode
+    if ($val -match "[^\x00-\x7F]") {
+        try {
+            $idn = New-Object System.Globalization.IdnMapping
+            $val = $idn.GetAscii($val)
+        } catch { return $null }
+    }
+
+    # Strict IPv4 / CIDR validation
+    if ($val -match "^(\d{1,3}(?:\.\d{1,3}){3})(?:/(\d{1,2}))?$") {
+        $ipPart = $Matches[1]
+        $prefix = if ($Matches[2]) { [int]$Matches[2] } else { 32 }
+        $parsedIp = $null
+        if (-not [System.Net.IPAddress]::TryParse($ipPart, [ref]$parsedIp) -or $parsedIp.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork -or $prefix -lt 0 -or $prefix -gt 32) {
+            return $null
+        }
+        return "IP-CIDR,$ipPart/$prefix,$target,no-resolve"
+    }
+
+    # Strict domain validation
+    if ($val -like "*.*") {
+        if ($val -match "^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z0-9-]{2,63}$") {
+            return "DOMAIN-SUFFIX,$val,$target"
+        }
+        return $null
+    }
+
+    # Strict keyword validation
+    if ($val -match "^[a-zA-Z0-9_-]{2,64}$") {
         return "DOMAIN-KEYWORD,$val,$target"
     }
+    return $null
 }
 
 function Resolve-VpnGroupName {
@@ -381,14 +509,14 @@ function Show-VpnHelp {
   status                      Статус, сервер, пинг, RAM/CPU (по умолчанию)
   add <URL>                   Добавить или заменить ссылку подписки
   update                      Обновить подписку и перезагрузить конфиг
-  ui                          Открыть веб-панель (http://127.0.0.1:9090/ui)
+  ui                          Открыть веб-панель (с автоподстановкой токена)
 
 Управление в терминале:
   ping [группа]               Пинг всех серверов (от быстрого к медленному)
   use [номер|имя] [группа]    Переключить сервер прямо в консоли
-  mode [rule|global|direct]   Показать или переключить режим работы
+  mode [rule|global|direct]   Показать или переключить режим (сохраняется)
   trace [N]                   Последние N соединений (домен -> правило -> маршрут)
-  doctor                      Диагностика сервиса, TUN, sniffer и маршрутов
+  doctor                      Диагностика сервиса, API, TUN, sniffer и маршрутов
 
 Пресеты и правила:
   preset [smart-ru|custom|provider]  Выбрать пресет правил
@@ -402,6 +530,7 @@ function Show-VpnHelp {
 Система:
   autostart [on|off|status]          Автозапуск VPN при входе в Windows
   autoupdate [on|off|status]         Ежедневное автообновление подписки
+  upgrade                            Обновить бинарник ядра mihomo.exe
   uninstall                          Полное удаление задач, конфигов и профиля
   help                               Показать эту справку
 "@ | Write-Host
@@ -414,11 +543,12 @@ function Update-MihomoConfig {
         [string]$NewUrl = ""
     )
 
-    $UrlFile = Join-Path $MihomoDir "subscription.url"
-    $CfgPath = Join-Path $MihomoDir "config.yaml"
-    $NewCfg  = Join-Path $MihomoDir "config.yaml.new"
-    $BakCfg  = Join-Path $MihomoDir "config.yaml.bak"
-    $Preset  = Get-VpnPreset -MihomoDir $MihomoDir
+    $UrlFile   = Join-Path $MihomoDir "subscription.url"
+    $CfgPath   = Join-Path $MihomoDir "config.yaml"
+    $NewCfg    = Join-Path $MihomoDir "config.yaml.new"
+    $BakCfg    = Join-Path $MihomoDir "config.yaml.bak"
+    $Preset    = Get-VpnPreset -MihomoDir $MihomoDir
+    $SavedMode = Get-VpnMode -MihomoDir $MihomoDir
 
     $Url = ""
     if ($NewUrl) {
@@ -436,7 +566,7 @@ function Update-MihomoConfig {
         $Url = (Get-Content -Path $UrlFile -Raw).Trim()
     }
 
-    New-Item -ItemType Directory -Force -Path $MihomoDir | Out-Null
+    $ApiSecret = Ensure-VpnSecret -MihomoDir $MihomoDir
 
     $Hwid = ""
     try {
@@ -518,16 +648,18 @@ function Update-MihomoConfig {
         $text = @"
 mixed-port: 7890
 allow-lan: false
-mode: rule
+mode: $SavedMode
 log-level: error
 ipv6: false
 find-process-mode: off
 geodata-loader: memconservative
 external-controller: 127.0.0.1:9090
+secret: "$ApiSecret"
 external-controller-cors:
   allow-origins:
-    - "*"
-  allow-private-network: true
+    - "http://127.0.0.1:9090"
+    - "http://localhost:9090"
+  allow-private-network: false
 external-ui: ui
 external-ui-url: "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip"
 tun:
@@ -543,9 +675,33 @@ dns:
   ipv6: false
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
+  default-nameserver:
+    - 77.88.8.8
+    - 1.1.1.1
   nameserver:
+    - https://cloudflare-dns.com/dns-query
     - 1.1.1.1
     - 8.8.8.8
+  nameserver-policy:
+    '+.ru': 77.88.8.8
+    '+.su': 77.88.8.8
+    '+.xn--p1ai': 77.88.8.8
+  fake-ip-filter:
+    - "*.lan"
+    - "*.local"
+    - "*.localhost"
+    - "*.home.arpa"
+    - "time.*.com"
+    - "time.*.gov"
+    - "ntp.*.com"
+    - "*.msftconnecttest.com"
+    - "*.msftncsi.com"
+    - "localhost.ptlogin2.qq.com"
+    - "+.stun.*.*"
+    - "+.stun.*.*.*"
+    - "+.srv.nintendo.net"
+    - "+.stun.playstation.net"
+    - "xbox.*.microsoft.com"
 sniffer:
   enable: true
   override-destination: true
@@ -568,45 +724,47 @@ proxy-providers:
 $presetBlock
 "@
     } else {
-        if ($Preset -in @("smart-ru", "custom")) {
-            $rawLines = $text -split "`r?`n"
-            $kept = New-Object System.Collections.Generic.List[string]
-            $skip = $false
-            foreach ($ln in $rawLines) {
-                if ($ln -match "^(proxy-groups|rule-providers|rules):") {
-                    $skip = $true
-                    continue
-                }
-                if ($ln -match "^[^ \t#]") {
-                    $skip = $false
-                }
-                if (-not $skip) { $kept.Add($ln) }
+        $rawLines = $text -split "`r?`n"
+        $kept = New-Object System.Collections.Generic.List[string]
+        $skip = $false
+        $stripRules = ($Preset -in @("smart-ru", "custom"))
+        foreach ($ln in $rawLines) {
+            if ($ln -match "^external-controller-cors:") {
+                $skip = $true
+                continue
             }
-            $text = ($kept -join "`n") + "`n"
+            if ($stripRules -and $ln -match "^(proxy-groups|rule-providers|rules):") {
+                $skip = $true
+                continue
+            }
+            if ($ln -match "^[^ \t#]") {
+                $skip = $false
+            }
+            if (-not $skip) { $kept.Add($ln) }
         }
+        $text = ($kept -join "`n") + "`n"
 
         $text = [regex]::Replace($text, "(?m)^unified-delay:\s*\S+", "unified-delay: false")
         $text = [regex]::Replace($text, "(?m)^log-level:\s*\S+", "log-level: error")
         $text = [regex]::Replace($text, "(?m)^tcp-concurrent:\s*\S+", "tcp-concurrent: false")
 
-        foreach ($k in @("external-ui", "external-ui-url", "find-process-mode", "geodata-loader")) {
+        foreach ($k in @("external-ui", "external-ui-url", "find-process-mode", "geodata-loader", "secret", "mode")) {
             $text = [regex]::Replace($text, "(?m)^${k}:.*\r?\n?", "")
         }
 
         $extraLines = @(
+            "secret: `"$ApiSecret`"",
+            "external-controller-cors:",
+            "  allow-origins:",
+            '    - "http://127.0.0.1:9090"',
+            '    - "http://localhost:9090"',
+            "  allow-private-network: false",
             "external-ui: ui",
             'external-ui-url: "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip"',
             "find-process-mode: off",
-            "geodata-loader: memconservative"
+            "geodata-loader: memconservative",
+            "mode: $SavedMode"
         )
-        if ($text -notmatch "(?m)^external-controller-cors:") {
-            $extraLines = @(
-                "external-controller-cors:",
-                "  allow-origins:",
-                '    - "*"',
-                "  allow-private-network: true"
-            ) + $extraLines
-        }
         if ($text -notmatch "(?m)^sniffer:") {
             $extraLines += @(
                 "sniffer:",
@@ -624,7 +782,7 @@ $presetBlock
         $extra = $extraLines -join "`n"
 
         if ($text -match "(?m)^external-controller:") {
-            $text = [regex]::Replace($text, "(?m)^(external-controller:\s*.*)$", "`$1`n$extra", 1)
+            $text = [regex]::Replace($text, "(?m)^external-controller:\s*.*$", "external-controller: 127.0.0.1:9090`n$extra", 1)
         } else {
             $text = "external-controller: 127.0.0.1:9090`n$extra`n$text"
         }
@@ -711,7 +869,7 @@ function vpn {
             $started = $false
             for ($i = 0; $i -lt 6; $i++) {
                 try {
-                    Invoke-RestMethod -Uri "http://127.0.0.1:9090/version" -TimeoutSec 1 | Out-Null
+                    Invoke-VpnApi -MihomoDir $MihomoDir -Path "/version" -TimeoutSec 1 | Out-Null
                     $started = $true
                     break
                 } catch {
@@ -744,20 +902,24 @@ function vpn {
             }
             $presetFile = Join-Path $MihomoDir "preset.txt"
             if (-not (Test-Path $presetFile)) {
-                Write-Host "Выберите пресет правил:"
-                Write-Host "  1) smart-ru  — готовый пресет (РФ напрямую, YouTube/Discord/Telegram/AI/Игры/Торрент) [по умолчанию]"
-                Write-Host "  2) custom    — пустая база под свои правила (локалка напрямую, остальное через VPN)"
-                Write-Host "  3) provider  — оставить правила из самой Clash-подписки"
-                $choice = Read-Host "Выбор [1-3, Enter = 1]"
-                switch ($choice.Trim().ToLower()) {
-                    { $_ -in @("2", "custom") }   { Set-VpnPreset -MihomoDir $MihomoDir -Preset "custom" }
-                    { $_ -in @("3", "provider") } { Set-VpnPreset -MihomoDir $MihomoDir -Preset "provider" }
-                    default                       { Set-VpnPreset -MihomoDir $MihomoDir -Preset "smart-ru" }
+                if ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+                    Write-Host "Выберите пресет правил:"
+                    Write-Host "  1) smart-ru  — готовый пресет (РФ напрямую, YouTube/Discord/Telegram/AI/Игры/Торрент) [по умолчанию]"
+                    Write-Host "  2) custom    — пустая база под свои правила (локалка напрямую, остальное через VPN)"
+                    Write-Host "  3) provider  — оставить правила из самой Clash-подписки"
+                    $choice = Read-Host "Выбор [1-3, Enter = 1]"
+                    switch ($choice.Trim().ToLower()) {
+                        { $_ -in @("2", "custom") }   { Set-VpnPreset -MihomoDir $MihomoDir -Preset "custom" }
+                        { $_ -in @("3", "provider") } { Set-VpnPreset -MihomoDir $MihomoDir -Preset "provider" }
+                        default                       { Set-VpnPreset -MihomoDir $MihomoDir -Preset "smart-ru" }
+                    }
+                } else {
+                    Set-VpnPreset -MihomoDir $MihomoDir -Preset "smart-ru"
                 }
             }
             $ok = Update-MihomoConfig -MihomoDir $MihomoDir -MihomoBin $MihomoBin -NewUrl $Arg
             if ($ok -and (Get-Process -Name mihomo -ErrorAction SilentlyContinue)) {
-                Invoke-MihomoReload -CfgPath $CfgPath | Out-Null
+                Invoke-MihomoReload -MihomoDir $MihomoDir -CfgPath $CfgPath | Out-Null
             } elseif ($ok) {
                 Write-Host "Подписка добавлена. Запустите VPN: vpn on"
             }
@@ -765,7 +927,7 @@ function vpn {
         "update" {
             $ok = Update-MihomoConfig -MihomoDir $MihomoDir -MihomoBin $MihomoBin
             if ($ok -and (Get-Process -Name mihomo -ErrorAction SilentlyContinue)) {
-                Invoke-MihomoReload -CfgPath $CfgPath | Out-Null
+                Invoke-MihomoReload -MihomoDir $MihomoDir -CfgPath $CfgPath | Out-Null
             } elseif ($ok) {
                 Write-Host "Запустите VPN: vpn on"
             }
@@ -798,18 +960,18 @@ function vpn {
                 Write-Host "Добавляйте свои правила: vpn rule add direct site.ru | vpn rule add vpn site.com"
             }
             if (Get-Process -Name mihomo -ErrorAction SilentlyContinue) {
-                Invoke-MihomoReload -CfgPath $CfgPath | Out-Null
+                Invoke-MihomoReload -MihomoDir $MihomoDir -CfgPath $CfgPath | Out-Null
             }
         }
         "mode" {
             if (-not $Arg) {
                 try {
-                    $cfg = Invoke-RestMethod "http://127.0.0.1:9090/configs" -TimeoutSec 3
+                    $cfg = Invoke-VpnApi -MihomoDir $MihomoDir -Path "/configs" -TimeoutSec 3
                     Write-Host "Текущий режим: $($cfg.mode)"
-                    Write-Host "Переключить: vpn mode <rule|global|direct>"
                 } catch {
-                    Write-Host "API 127.0.0.1:9090 недоступен" -ForegroundColor Red
+                    Write-Host "Текущий режим: $(Get-VpnMode -MihomoDir $MihomoDir) (сохранён)"
                 }
+                Write-Host "Переключить: vpn mode <rule|global|direct>"
                 return
             }
             $m = $Arg.ToLower()
@@ -817,24 +979,29 @@ function vpn {
                 Write-Host "Неизвестный режим: $Arg (доступно: rule, global, direct)" -ForegroundColor Red
                 return
             }
-            try {
-                $body = (@{ mode = $m } | ConvertTo-Json -Compress)
-                Invoke-RestMethod -Method Patch -Uri "http://127.0.0.1:9090/configs" -Body $body -ContentType "application/json" -TimeoutSec 4 | Out-Null
-                Write-Host "Режим переключён: $m" -ForegroundColor Green
-            } catch {
-                Write-Host "Ошибка: API 127.0.0.1:9090 недоступен" -ForegroundColor Red
+            Set-VpnMode -MihomoDir $MihomoDir -Mode $m
+            if (Get-Process -Name mihomo -ErrorAction SilentlyContinue) {
+                try {
+                    $body = (@{ mode = $m } | ConvertTo-Json -Compress)
+                    Invoke-VpnApi -MihomoDir $MihomoDir -Path "/configs" -Method "Patch" -Body $body -TimeoutSec 4 | Out-Null
+                    Write-Host "Режим переключён и сохранён: $m" -ForegroundColor Green
+                } catch {
+                    Write-Host "Режим сохранён ($m), но API недоступен" -ForegroundColor Yellow
+                }
+            } else {
+                Write-Host "Режим сохранён: $m (применится при запуске)" -ForegroundColor Green
             }
         }
         "ping" {
             try {
-                $proxies = (Invoke-RestMethod "http://127.0.0.1:9090/proxies" -TimeoutSec 4).proxies
+                $proxies = (Invoke-VpnApi -MihomoDir $MihomoDir -Path "/proxies" -TimeoutSec 4).proxies
                 $group = Resolve-VpnGroupName -Proxies $proxies -Requested $Arg
                 $info = $proxies.$group
                 $now = $info.now
                 $nodes = @($info.all)
                 Write-Host "Пингую группу «$group» ($($nodes.Count) серверов)..."
                 $enc = [uri]::EscapeDataString($group)
-                $delays = Invoke-RestMethod "http://127.0.0.1:9090/group/$enc/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=3000" -TimeoutSec 10
+                $delays = Invoke-VpnApi -MihomoDir $MihomoDir -Path "/group/$enc/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=3000" -TimeoutSec 10
                 $rows = @()
                 for ($i = 0; $i -lt $nodes.Count; $i++) {
                     $n = $nodes[$i]
@@ -852,7 +1019,7 @@ function vpn {
         }
         "use" {
             try {
-                $proxies = (Invoke-RestMethod "http://127.0.0.1:9090/proxies" -TimeoutSec 4).proxies
+                $proxies = (Invoke-VpnApi -MihomoDir $MihomoDir -Path "/proxies" -TimeoutSec 4).proxies
                 $groupReq = if ($Rest.Count -gt 0) { $Rest[0] } else { "" }
                 $group = Resolve-VpnGroupName -Proxies $proxies -Requested $groupReq
                 $info = $proxies.$group
@@ -887,7 +1054,7 @@ function vpn {
                 }
                 $enc = [uri]::EscapeDataString($group)
                 $body = (@{ name = $chosen } | ConvertTo-Json -Compress)
-                Invoke-RestMethod -Method Put -Uri "http://127.0.0.1:9090/proxies/$enc" -Body $body -ContentType "application/json" -TimeoutSec 4 | Out-Null
+                Invoke-VpnApi -MihomoDir $MihomoDir -Path "/proxies/$enc" -Method "Put" -Body $body -TimeoutSec 4 | Out-Null
                 Write-Host "Сервер ($group) переключён на: $chosen" -ForegroundColor Green
             } catch {
                 Write-Host "Ошибка переключения / API недоступен (http://127.0.0.1:9090)" -ForegroundColor Red
@@ -896,7 +1063,7 @@ function vpn {
         { $_ -in @("trace", "logs") } {
             $limit = if ($Arg -match "^\d+$") { [int]$Arg } else { 20 }
             try {
-                $conns = @((Invoke-RestMethod "http://127.0.0.1:9090/connections" -TimeoutSec 4).connections)
+                $conns = @((Invoke-VpnApi -MihomoDir $MihomoDir -Path "/connections" -TimeoutSec 4).connections)
                 if ($conns.Count -eq 0) {
                     Write-Host "Активных соединений сейчас нет."
                     return
@@ -919,6 +1086,7 @@ function vpn {
         }
         "doctor" {
             $curP = Get-VpnPreset -MihomoDir $MihomoDir
+            $sec  = Get-VpnSecret -MihomoDir $MihomoDir
             Write-Host "=== mihomo-lite doctor ==="
             $proc = Get-Process -Name mihomo -ErrorAction SilentlyContinue | Select-Object -First 1
             if ($proc) {
@@ -938,14 +1106,15 @@ function vpn {
                 Write-Host "[FAIL] Конфиг не найден: $CfgPath (выполните: vpn add <URL>)" -ForegroundColor Red
             }
             try {
-                $ver = (Invoke-RestMethod "http://127.0.0.1:9090/version" -TimeoutSec 2).version
-                $cfg = Invoke-RestMethod "http://127.0.0.1:9090/configs" -TimeoutSec 2
-                Write-Host "[OK] API 127.0.0.1:9090 отвечает (mihomo $ver)" -ForegroundColor Green
+                $ver = (Invoke-VpnApi -MihomoDir $MihomoDir -Path "/version" -TimeoutSec 2).version
+                $cfg = Invoke-VpnApi -MihomoDir $MihomoDir -Path "/configs" -TimeoutSec 2
+                $authStr = if ($sec) { "защищён токеном" } else { "без токена — выполните vpn update" }
+                Write-Host "[OK] API 127.0.0.1:9090 отвечает (mihomo $ver, $authStr)" -ForegroundColor Green
                 $tunState = if ($cfg.tun.enable) { "включён" } else { "выключен" }
                 $sniffState = if ($cfg.sniffing) { "включён" } else { "выключен" }
                 Write-Host "[OK] TUN: $tunState | Sniffer: $sniffState | Режим: $($cfg.mode)" -ForegroundColor Green
             } catch {
-                Write-Host "[FAIL] API 127.0.0.1:9090 недоступен" -ForegroundColor Red
+                Write-Host "[FAIL] API 127.0.0.1:9090 недоступен (или неверный api.secret)" -ForegroundColor Red
             }
             & curl.exe -fsSI --max-time 4 "https://ya.ru" *> $null
             if ($LASTEXITCODE -eq 0) { Write-Host "[OK] Доступ к РФ-сайтам (ya.ru) работает" -ForegroundColor Green } else { Write-Host "[WARN] ya.ru не ответил за 4с" -ForegroundColor Yellow }
@@ -953,7 +1122,9 @@ function vpn {
             if ($LASTEXITCODE -eq 0) { Write-Host "[OK] Доступ к зарубежным сайтам работает" -ForegroundColor Green } else { Write-Host "[WARN] gstatic.com не ответил за 4с" -ForegroundColor Yellow }
         }
         "ui" {
-            Start-Process "http://127.0.0.1:9090/ui"
+            $sec = Get-VpnSecret -MihomoDir $MihomoDir
+            $uiUrl = if ($sec) { "http://127.0.0.1:9090/ui/?hostname=127.0.0.1&port=9090&secret=$sec" } else { "http://127.0.0.1:9090/ui/" }
+            Start-Process $uiUrl
         }
         { $_ -in @("rule", "rules") } {
             $RulesFile = Join-Path $MihomoDir "custom-rules.txt"
@@ -972,7 +1143,8 @@ function vpn {
                     }
                     $resolved = Resolve-VpnRule -MihomoDir $MihomoDir -Arg1 $RuleArg1 -Arg2 $RuleArg2
                     if (-not $resolved) {
-                        Write-Host "Ошибка формата. Используйте: vpn rule add <direct|vpn|block|ai|yt|tg|ds|games> <домен|IP>" -ForegroundColor Red
+                        Write-Host "Ошибка: некорректный домен, IP/CIDR или формат правила." -ForegroundColor Red
+                        Write-Host "Примеры: vpn rule add direct sberbank.ru | vpn rule add vpn 1.2.3.4"
                         return
                     }
                     New-Item -ItemType Directory -Force -Path $MihomoDir | Out-Null
@@ -992,7 +1164,7 @@ function vpn {
                     }
                     Write-Host "Правило добавлено: $resolved" -ForegroundColor Green
                     if (Get-Process -Name mihomo -ErrorAction SilentlyContinue) {
-                        Invoke-MihomoReload -CfgPath $CfgPath | Out-Null
+                        Invoke-MihomoReload -MihomoDir $MihomoDir -CfgPath $CfgPath | Out-Null
                     }
                 }
                 { $_ -in @("rm", "remove", "del") } {
@@ -1022,7 +1194,7 @@ function vpn {
                     Write-Host "Правило удалено" -ForegroundColor Green
                     $ok = Update-MihomoConfig -MihomoDir $MihomoDir -MihomoBin $MihomoBin
                     if ($ok -and (Get-Process -Name mihomo -ErrorAction SilentlyContinue)) {
-                        Invoke-MihomoReload -CfgPath $CfgPath | Out-Null
+                        Invoke-MihomoReload -MihomoDir $MihomoDir -CfgPath $CfgPath | Out-Null
                     }
                 }
                 "edit" {
@@ -1034,14 +1206,14 @@ function vpn {
                         Write-Host "Применяю изменения из $RulesFile..."
                         $ok = Update-MihomoConfig -MihomoDir $MihomoDir -MihomoBin $MihomoBin
                         if ($ok -and (Get-Process -Name mihomo -ErrorAction SilentlyContinue)) {
-                            Invoke-MihomoReload -CfgPath $CfgPath | Out-Null
+                            Invoke-MihomoReload -MihomoDir $MihomoDir -CfgPath $CfgPath | Out-Null
                         }
                     }
                 }
                 "apply" {
                     $ok = Update-MihomoConfig -MihomoDir $MihomoDir -MihomoBin $MihomoBin
                     if ($ok -and (Get-Process -Name mihomo -ErrorAction SilentlyContinue)) {
-                        Invoke-MihomoReload -CfgPath $CfgPath | Out-Null
+                        Invoke-MihomoReload -MihomoDir $MihomoDir -CfgPath $CfgPath | Out-Null
                     }
                 }
                 "list" {
@@ -1071,11 +1243,24 @@ function vpn {
             $cpuSec = if ($null -ne $proc.CPU) { [math]::Round($proc.CPU, 1) } else { 0 }
             $curP = Get-VpnPreset -MihomoDir $MihomoDir
             Write-Host ("PID {0} | CPU {1}s | RAM {2} MB" -f $proc.Id, $cpuSec, $ramMb)
+            $ageStr = ""
+            if (Test-Path $CfgPath) {
+                $mins = [int](((Get-Date) - (Get-Item $CfgPath).LastWriteTime).TotalMinutes)
+                $ageStr = if ($mins -lt 60) { " | Обновлён: $mins мин. назад" } elseif ($mins -lt 1440) { " | Обновлён: $([int][math]::Floor($mins / 60)) ч. назад" } else { " | Обновлён: $([int][math]::Floor($mins / 1440)) дн. назад" }
+            }
             try {
-                $cfg = Invoke-RestMethod "http://127.0.0.1:9090/configs"
-                $rules = (Invoke-RestMethod "http://127.0.0.1:9090/rules").rules
-                $proxies = (Invoke-RestMethod "http://127.0.0.1:9090/proxies").proxies
-                Write-Host ("Режим: {0} | Пресет: {1} | Правил: {2}" -f $cfg.mode, $curP, $rules.Count)
+                $cfg = Invoke-VpnApi -MihomoDir $MihomoDir -Path "/configs"
+                $rules = (Invoke-VpnApi -MihomoDir $MihomoDir -Path "/rules").rules
+                $proxies = (Invoke-VpnApi -MihomoDir $MihomoDir -Path "/proxies").proxies
+                Write-Host ("Режим: {0} | Пресет: {1} | Правил: {2}{3}" -f $cfg.mode, $curP, $rules.Count, $ageStr)
+
+                $logFile = Join-Path $MihomoDir "autoupdate.log"
+                if (Test-Path $logFile) {
+                    $lastLn = Get-Content $logFile | Where-Object { $_.Trim() } | Select-Object -Last 1
+                    if ($lastLn -and $lastLn -like "*[ERROR]*") {
+                        Write-Host "[!] Последнее автообновление завершилось с ошибкой: $lastLn" -ForegroundColor Yellow
+                    }
+                }
 
                 $mainGroup = Resolve-VpnGroupName -Proxies $proxies
                 $cur = $mainGroup
@@ -1091,7 +1276,7 @@ function vpn {
                 $ping = "—"
                 try {
                     $enc = [uri]::EscapeDataString($server)
-                    $d = Invoke-RestMethod "http://127.0.0.1:9090/proxies/$enc/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=3000"
+                    $d = Invoke-VpnApi -MihomoDir $MihomoDir -Path "/proxies/$enc/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=3000"
                     $ping = "$($d.delay) ms"
                 } catch {}
                 Write-Host ("Сервер ({0}): {1}" -f $mainGroup, ($chain -join " -> "))
@@ -1123,13 +1308,14 @@ function vpn {
         "autoupdate" {
             $sub = if ($Arg) { $Arg.ToLower() } else { "status" }
             $taskName = "mihomo-lite-autoupdate"
+            $logFile = Join-Path $MihomoDir "autoupdate.log"
             $sp = if ($script:VpnScriptPath) { $script:VpnScriptPath } else { Join-Path $HOME "Developments\mihomo-lite\windows\vpn.ps1" }
             switch ($sub) {
                 "on" {
-                    $psCmd = "powershell.exe -NoProfile -WindowStyle Hidden -Command `". '$sp'; vpn update`""
+                    $psCmd = "powershell.exe -NoProfile -WindowStyle Hidden -Command `". '$sp'; `$ok = Update-MihomoConfig -MihomoDir '$MihomoDir' -MihomoBin '$MihomoBin'; `$ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'; if (`$ok) { Add-Content '$logFile' `"[OK] `$ts`"; Invoke-MihomoReload -MihomoDir '$MihomoDir' -CfgPath '$CfgPath' } else { Add-Content '$logFile' `"[ERROR] `$ts update failed`" }`""
                     & schtasks.exe /Create /TN $taskName /TR $psCmd /SC DAILY /ST 12:00 /F *> $null
                     if ($LASTEXITCODE -eq 0) {
-                        Write-Host "Ежедневное автообновление подписки включено ($taskName)" -ForegroundColor Green
+                        Write-Host "Ежедневное автообновление подписки включено (лог: $logFile)" -ForegroundColor Green
                     } else {
                         Write-Host "Не удалось создать задачу автообновления" -ForegroundColor Red
                     }
@@ -1140,10 +1326,57 @@ function vpn {
                 }
                 "status" {
                     & schtasks.exe /Query /TN $taskName *> $null
-                    if ($LASTEXITCODE -eq 0) { Write-Host "Автообновление: включено (раз в день)" -ForegroundColor Green } else { Write-Host "Автообновление: выключено" }
+                    if ($LASTEXITCODE -eq 0) {
+                        Write-Host "Автообновление: включено (раз в день)" -ForegroundColor Green
+                        if (Test-Path $logFile) { Get-Content $logFile | Select-Object -Last 1 | Write-Host }
+                    } else {
+                        Write-Host "Автообновление: выключено"
+                    }
                 }
                 default { Write-Host "Использование: vpn autoupdate <on|off|status>" -ForegroundColor Red }
             }
+        }
+        "upgrade" {
+            $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "amd64-compatible" }
+            $effUrl = & curl.exe -fsSLI -o NUL -w "%{url_effective}" "https://github.com/MetaCubeX/mihomo/releases/latest" 2>$null
+            $tag = ($effUrl -split "/")[-1].Trim()
+            if (-not $tag -or $tag -notmatch "^v[0-9.]+") {
+                Write-Host "Не удалось получить последнюю версию с GitHub" -ForegroundColor Red
+                return
+            }
+            if (Test-Path $MihomoBin) {
+                $curVer = (& $MihomoBin -v 2>$null) -join " "
+                if ($curVer -like "*$tag*") {
+                    Write-Host "У вас уже установлена последняя версия mihomo ($tag)" -ForegroundColor Green
+                    return
+                }
+            }
+            $zipName = "mihomo-windows-$arch-$tag.zip"
+            $dlUrl = "https://github.com/MetaCubeX/mihomo/releases/download/$tag/$zipName"
+            $tmpZip = Join-Path $env:TEMP $zipName
+            $tmpDir = Join-Path $env:TEMP "mihomo_upgrade"
+            Write-Host "Скачиваю mihomo $tag..."
+            & curl.exe -fsSL $dlUrl -o $tmpZip
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $tmpZip)) {
+                Write-Host "Ошибка скачивания $dlUrl" -ForegroundColor Red
+                return
+            }
+            if (Test-Path $tmpDir) { Remove-Item $tmpDir -Recurse -Force }
+            Expand-Archive -Path $tmpZip -DestinationPath $tmpDir -Force
+            $exeFile = Get-ChildItem -Path $tmpDir -Filter "*.exe" | Select-Object -First 1
+            & $exeFile.FullName -v *> $null
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "Ошибка: скачанный mihomo.exe не прошёл проверку" -ForegroundColor Red
+                Remove-Item $tmpZip, $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+                return
+            }
+            $wasRunning = [bool](Get-Process -Name mihomo -ErrorAction SilentlyContinue)
+            if ($wasRunning) { vpn off; Start-Sleep -Milliseconds 500 }
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $MihomoBin) | Out-Null
+            Move-Item -Path $exeFile.FullName -Destination $MihomoBin -Force
+            Remove-Item $tmpZip, $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Host "mihomo обновлён до $tag" -ForegroundColor Green
+            if ($wasRunning) { vpn on }
         }
         "uninstall" {
             $ans = Read-Host "Удалить mihomo-lite (задачи, конфиги в $MihomoDir и строку из `$PROFILE)? [y/N]"
@@ -1173,7 +1406,7 @@ function vpn {
 
 Register-ArgumentCompleter -CommandName vpn -ParameterName Action -ScriptBlock {
     param($cmd, $param, $wordToComplete)
-    @("on","off","restart","status","add","update","ui","ping","use","mode","trace","doctor","preset","rule","autostart","autoupdate","uninstall","help") |
+    @("on","off","restart","status","add","update","ui","ping","use","mode","trace","doctor","preset","rule","autostart","autoupdate","upgrade","uninstall","help") |
         Where-Object { $_ -like "$wordToComplete*" } |
         ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
 }
