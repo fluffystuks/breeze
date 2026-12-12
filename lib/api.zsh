@@ -66,7 +66,7 @@ _vpn_reload() {
     return 1
   fi
   local rss_kb=0
-  rss_kb="$(ps -Ao rss,comm | awk '/[m]ihomo/ {print $1; exit}')"
+  rss_kb="$(ps -Ao rss,comm | awk '$2 ~ /(^|\/)mihomo$/ {print $1; exit}')"
   local sec
   sec="$(_vpn_get_secret "$cfg_dir")"
 

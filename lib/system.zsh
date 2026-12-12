@@ -18,7 +18,7 @@ _vpn_doctor() {
 
   echo "=== mihomo-lite doctor ==="
   local proc
-  proc="$(ps -Ao pid,%cpu,rss,comm | awk '/[m]ihomo/ {printf "PID %s | CPU %s%% | RAM %.1f MB", $1, $2, $3/1024}')"
+  proc="$(ps -Ao pid,%cpu,rss,comm | awk '$4 ~ /(^|\/)mihomo$/ {printf "PID %s | CPU %s%% | RAM %.1f MB", $1, $2, $3/1024; exit}')"
   if [ -n "$proc" ]; then
     echo "[OK] Процесс: $proc"
   else
@@ -178,7 +178,7 @@ _vpn_cmd_restart() {
 _vpn_cmd_status() {
   local cfg_dir="$1"; shift
   local proc
-  proc=$(ps -Ao pid,%cpu,rss,comm | awk '/[m]ihomo/ {printf "PID %s | CPU %s%% | RAM %.1f MB\n", $1, $2, $3/1024}')
+  proc=$(ps -Ao pid,%cpu,rss,comm | awk '$4 ~ /(^|\/)mihomo$/ {printf "PID %s | CPU %s%% | RAM %.1f MB\n", $1, $2, $3/1024; exit}')
   if [ -z "$proc" ]; then
     echo "mihomo: stopped"
     return 1
