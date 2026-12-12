@@ -1,12 +1,29 @@
-# Lightweight mihomo VPN (TUN mode) for macOS
+# Lightweight mihomo VPN (TUN mode) for macOS and Linux (zsh/bash)
 vpn() {
+  local os
+  os="$(uname -s)"
+  local cfg_dir="/opt/homebrew/etc/mihomo"
+  if [ "$os" = "Darwin" ] && [ ! -d "/opt/homebrew" ]; then
+    cfg_dir="/usr/local/etc/mihomo"
+  elif [ "$os" = "Linux" ]; then
+    cfg_dir="/etc/mihomo"
+  fi
+
   case "$1" in
     on)
-      sudo brew services start mihomo
+      if [ "$os" = "Darwin" ]; then
+        sudo brew services start mihomo
+      else
+        sudo systemctl start mihomo
+      fi
       echo "VPN ON (mihomo TUN)"
       ;;
     off)
-      sudo brew services stop mihomo
+      if [ "$os" = "Darwin" ]; then
+        sudo brew services stop mihomo
+      else
+        sudo systemctl stop mihomo
+      fi
       echo "VPN OFF"
       ;;
     add)
@@ -14,23 +31,35 @@ vpn() {
         echo "Использование: vpn add <ссылка_на_подписку>"
         return 1
       fi
-      python3 /opt/homebrew/etc/mihomo/update.py add "$2" || return 1
+      if [ "$os" = "Linux" ]; then
+        sudo python3 "$cfg_dir/update.py" add "$2" || return 1
+      else
+        python3 "$cfg_dir/update.py" add "$2" || return 1
+      fi
       if pgrep -x mihomo >/dev/null 2>&1; then
-        curl -s -X PUT "http://127.0.0.1:9090/configs?force=true" -d '{"path":"/opt/homebrew/etc/mihomo/config.yaml"}' >/dev/null && echo "mihomo перезагружен с новым конфигом"
+        curl -s -X PUT "http://127.0.0.1:9090/configs?force=true" -d "{\"path\":\"$cfg_dir/config.yaml\"}" >/dev/null && echo "mihomo перезагружен с новым конфигом"
       else
         echo "Подписка добавлена. Запустите VPN: vpn on"
       fi
       ;;
     update)
-      python3 /opt/homebrew/etc/mihomo/update.py || return 1
+      if [ "$os" = "Linux" ]; then
+        sudo python3 "$cfg_dir/update.py" || return 1
+      else
+        python3 "$cfg_dir/update.py" || return 1
+      fi
       if pgrep -x mihomo >/dev/null 2>&1; then
-        curl -s -X PUT "http://127.0.0.1:9090/configs?force=true" -d '{"path":"/opt/homebrew/etc/mihomo/config.yaml"}' >/dev/null && echo "mihomo перезагружен с новым конфигом"
+        curl -s -X PUT "http://127.0.0.1:9090/configs?force=true" -d "{\"path\":\"$cfg_dir/config.yaml\"}" >/dev/null && echo "mihomo перезагружен с новым конфигом"
       else
         echo "Запустите VPN: vpn on"
       fi
       ;;
     ui)
-      open "http://127.0.0.1:9090/ui"
+      if [ "$os" = "Darwin" ]; then
+        open "http://127.0.0.1:9090/ui"
+      else
+        xdg-open "http://127.0.0.1:9090/ui" >/dev/null 2>&1 &
+      fi
       ;;
     status|*)
       local proc
@@ -58,7 +87,6 @@ except Exception as e:
 
 print(f"Режим: {cfg.get('mode')} | Правил: {len(rules)}")
 
-# Pick primary selector group
 main_group = "Зарубежные сайты" if "Зарубежные сайты" in proxies else "GLOBAL"
 if main_group == "GLOBAL":
     for name, info in proxies.items():
