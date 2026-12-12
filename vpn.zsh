@@ -54,22 +54,29 @@ _vpn_update_cfg() {
   echo "Скачиваю свежую подписку..."
   local tmp_raw
   tmp_raw="$(mktemp /tmp/mihomo_raw.XXXXXX)"
-  if ! curl -fsSL \
+  local ok="0"
+  if curl -fsSL \
     -A "FlClashX/v0.5.0-pre.8 core/v1.19.34 Platform/macos" \
     -H "x-hwid: $hwid" \
     -H "x-device-os: $dev_os" \
     -H "x-ver-os: $ver_os" \
     -H "x-device-model: $model" \
     --max-time 20 \
-    "$url" -o "$tmp_raw"; then
-    rm -f "$tmp_raw"
-    echo "Ошибка скачивания подписки."
-    return 1
+    "$url" -o "$tmp_raw" && grep -qE '^(proxies|proxy-providers):' "$tmp_raw"; then
+    ok="1"
+  else
+    for ua in "clash-verge/v2.0.0" "mihomo/1.19.35"; do
+      if curl -fsSL -A "$ua" --max-time 20 "$url" -o "$tmp_raw" && grep -qE '^(proxies|proxy-providers):' "$tmp_raw"; then
+        ok="1"
+        break
+      fi
+    done
   fi
 
-  if ! grep -qE '^(proxies|proxy-providers):' "$tmp_raw"; then
+  if [ "$ok" != "1" ]; then
+    echo "Ошибка: сервер не вернул Clash/mihomo YAML (возможно, это V2Ray/base64 или таймаут)."
+    head -c 160 "$tmp_raw" 2>/dev/null; echo ""
     rm -f "$tmp_raw"
-    echo "Ошибка: ответ не похож на Clash/mihomo конфиг."
     return 1
   fi
 

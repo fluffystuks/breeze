@@ -35,27 +35,39 @@ function Update-MihomoConfig {
 
     Write-Host "Скачиваю свежую подписку..."
     $RawFile = Join-Path $MihomoDir "raw.tmp"
-    $curlOut = & curl.exe -fsSL `
-        -A "FlClashX/v0.5.0-pre.8 core/v1.19.34 Platform/macos" `
-        -H "x-hwid: $Hwid" `
-        -H "x-device-os: Windows" `
-        -H "x-ver-os: $([System.Environment]::OSVersion.Version.ToString())" `
-        -H "x-device-model: PC" `
-        --max-time 20 `
-        -o $RawFile `
-        $Url 2>&1
-
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $RawFile)) {
-        Write-Host "Ошибка скачивания: $curlOut" -ForegroundColor Red
+    $text = ""
+    $uaList = @(
+        @{ ua = "FlClashX/v0.5.0-pre.8 core/v1.19.34 Platform/macos"; hwid = $true },
+        @{ ua = "clash-verge/v2.0.0"; hwid = $false },
+        @{ ua = "mihomo/1.19.35"; hwid = $false }
+    )
+    foreach ($entry in $uaList) {
         if (Test-Path $RawFile) { Remove-Item $RawFile -Force }
+        $args = @("-fsSL", "-A", $entry.ua, "--max-time", "20", "-o", $RawFile)
+        if ($entry.hwid) {
+            $args += @("-H", "x-hwid: $Hwid", "-H", "x-device-os: Windows", "-H", "x-ver-os: $([System.Environment]::OSVersion.Version.ToString())", "-H", "x-device-model: PC")
+        }
+        $curlOut = & curl.exe @args $Url 2>&1
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $RawFile)) {
+            $candidate = [System.IO.File]::ReadAllText($RawFile, [System.Text.UTF8Encoding]::new($false))
+            if ($candidate -match "proxies:" -or $candidate -match "proxy-providers:") {
+                $text = $candidate
+                break
+            }
+            $text = $candidate
+        }
+    }
+    if (Test-Path $RawFile) { Remove-Item $RawFile -Force }
+
+    if (-not $text) {
+        Write-Host "Ошибка скачивания: $curlOut" -ForegroundColor Red
         return $false
     }
 
-    $text = [System.IO.File]::ReadAllText($RawFile, [System.Text.UTF8Encoding]::new($false))
-    Remove-Item $RawFile -Force
-
     if ($text -notmatch "proxies:" -and $text -notmatch "proxy-providers:") {
-        Write-Host "Ошибка: ответ не похож на Clash/mihomo конфиг." -ForegroundColor Red
+        $preview = $text.Substring(0, [Math]::Min(160, $text.Length)).Replace("`r", "").Replace("`n", " ")
+        Write-Host "Ошибка: сервер вернул не Clash/mihomo YAML (возможно, это V2Ray/base64 или HTML):" -ForegroundColor Red
+        Write-Host "  $preview" -ForegroundColor DarkGray
         return $false
     }
 
