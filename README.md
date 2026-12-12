@@ -32,14 +32,13 @@ source ~/.bashrc
 *Скрипт сам скачает последний бинарник `mihomo` с GitHub и настроит `systemd`-сервис `mihomo.service`.*
 
 ### Windows (PowerShell)
-1. Скачайте `mihomo.exe` с [GitHub Releases](https://github.com/MetaCubeX/mihomo/releases) и положите в `%LOCALAPPDATA%\mihomo\mihomo.exe` (или в `PATH`).
-2. Установите скрипты:
 ```powershell
 git clone https://github.com/fluffystuks/mihomo-lite.git "$HOME\Developments\mihomo-lite"
 cd "$HOME\Developments\mihomo-lite"
 .\windows\install.ps1
 . $PROFILE
 ```
+*Скрипт сам скачает нужный `mihomo.exe` (`mihomo-windows-amd64-compatible-v*.zip` или `arm64`) с GitHub Releases.*
 
 ---
 
