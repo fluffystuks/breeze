@@ -24,9 +24,26 @@ elif [ "$OS" = "Linux" ]; then
   MIHOMO_DIR="/etc/mihomo"
 
   if ! command -v mihomo >/dev/null 2>&1; then
-    echo "mihomo не найден. Установите бинарник mihomo в /usr/local/bin/mihomo:"
-    echo "  https://github.com/MetaCubeX/mihomo/releases"
-    exit 1
+    echo "Устанавливаю последнюю версию mihomo с GitHub Releases..."
+    ARCH="$(uname -m)"
+    case "$ARCH" in
+      x86_64|amd64) ASSET_ARCH="linux-amd64-compatible" ;;
+      aarch64|arm64) ASSET_ARCH="linux-arm64" ;;
+      *) echo "Неподдерживаемая архитектура: $ARCH"; exit 1 ;;
+    esac
+
+    DL_URL="$(curl -fsSL https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | grep -oE "https://[^\"]+mihomo-${ASSET_ARCH}-v[0-9.]+\.gz" | head -n 1)"
+    if [ -z "$DL_URL" ]; then
+      echo "Не удалось получить ссылку на релиз mihomo. Скачайте вручную: https://github.com/MetaCubeX/mihomo/releases"
+      exit 1
+    fi
+
+    TMP_GZ="$(mktemp /tmp/mihomo.XXXXXX.gz)"
+    curl -fsSL "$DL_URL" -o "$TMP_GZ"
+    gzip -d "$TMP_GZ"
+    sudo install -m 755 "${TMP_GZ%.gz}" /usr/local/bin/mihomo
+    rm -f "${TMP_GZ%.gz}"
+    echo "Установлен: /usr/local/bin/mihomo"
   fi
 
   MIHOMO_BIN="$(command -v mihomo)"

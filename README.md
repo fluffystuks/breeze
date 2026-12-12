@@ -20,7 +20,7 @@ chmod +x install.sh
 ./install.sh
 source ~/.zshrc   # или source ~/.bashrc на Linux
 ```
-*На macOS `mihomo` ставится через Homebrew автоматически. На Linux предварительно установите бинарник `mihomo` в `/usr/local/bin/mihomo` с [GitHub Releases](https://github.com/MetaCubeX/mihomo/releases) — `install.sh` сам настроит `systemd`-сервис `mihomo.service`.*
+*На macOS `mihomo` ставится через Homebrew, а на Linux — автоматически скачивается последний релиз с GitHub и настраивается `systemd`-сервис `mihomo.service`.*
 
 ### Windows (PowerShell)
 1. Скачайте `mihomo.exe` с [GitHub Releases](https://github.com/MetaCubeX/mihomo/releases) и положите в `%LOCALAPPDATA%\mihomo\mihomo.exe` (или в `PATH`).
