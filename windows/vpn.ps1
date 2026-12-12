@@ -1,4 +1,114 @@
-﻿# Lightweight mihomo VPN (TUN mode) for Windows PowerShell
+﻿# Lightweight mihomo VPN (TUN mode) for Windows PowerShell (zero external dependencies)
+function Update-MihomoConfig {
+    param(
+        [string]$MihomoDir,
+        [string]$MihomoBin,
+        [string]$NewUrl = ""
+    )
+
+    $UrlFile = Join-Path $MihomoDir "subscription.url"
+    $CfgPath = Join-Path $MihomoDir "config.yaml"
+    $NewCfg  = Join-Path $MihomoDir "config.yaml.new"
+    $BakCfg  = Join-Path $MihomoDir "config.yaml.bak"
+
+    if ($NewUrl) {
+        if (-not ($NewUrl -match "^https?://")) {
+            Write-Host "Ошибка: укажите корректную ссылку http:// или https://" -ForegroundColor Red
+            return $false
+        }
+        New-Item -ItemType Directory -Force -Path $MihomoDir | Out-Null
+        [System.IO.File]::WriteAllText($UrlFile, $NewUrl.Trim() + "`n", [System.Text.UTF8Encoding]::new($false))
+        Write-Host "Ссылка подписки сохранена в $UrlFile"
+    }
+
+    if (-not (Test-Path $UrlFile)) {
+        Write-Host "Не найден файл со ссылкой: $UrlFile" -ForegroundColor Red
+        Write-Host "Добавьте подписку командой: vpn add <URL>"
+        return $false
+    }
+
+    $Url = (Get-Content -Path $UrlFile -Raw).Trim()
+    $Hwid = ""
+    try {
+        $Hwid = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Cryptography" -Name "MachineGuid" -ErrorAction Stop).MachineGuid
+    } catch {}
+
+    Write-Host "Скачиваю свежую подписку..."
+    $RawFile = Join-Path $MihomoDir "raw.tmp"
+    $curlOut = & curl.exe -fsSL `
+        -A "FlClashX/v0.5.0-pre.8 core/v1.19.34 Platform/macos" `
+        -H "x-hwid: $Hwid" `
+        -H "x-device-os: Windows" `
+        -H "x-ver-os: $([System.Environment]::OSVersion.Version.ToString())" `
+        -H "x-device-model: PC" `
+        --max-time 20 `
+        -o $RawFile `
+        $Url 2>&1
+
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $RawFile)) {
+        Write-Host "Ошибка скачивания: $curlOut" -ForegroundColor Red
+        if (Test-Path $RawFile) { Remove-Item $RawFile -Force }
+        return $false
+    }
+
+    $text = [System.IO.File]::ReadAllText($RawFile, [System.Text.UTF8Encoding]::new($false))
+    Remove-Item $RawFile -Force
+
+    if ($text -notmatch "proxies:" -and $text -notmatch "proxy-providers:") {
+        Write-Host "Ошибка: ответ не похож на Clash/mihomo конфиг." -ForegroundColor Red
+        return $false
+    }
+
+    $text = [regex]::Replace($text, "(?m)^unified-delay:\s*\S+", "unified-delay: false")
+    $text = [regex]::Replace($text, "(?m)^log-level:\s*\S+", "log-level: error")
+    $text = [regex]::Replace($text, "(?m)^tcp-concurrent:\s*\S+", "tcp-concurrent: false")
+
+    foreach ($k in @("external-ui", "external-ui-url", "find-process-mode", "geodata-loader")) {
+        $text = [regex]::Replace($text, "(?m)^${k}:.*\r?\n?", "")
+    }
+
+    $extraLines = @(
+        "external-ui: ui",
+        'external-ui-url: "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip"',
+        "find-process-mode: off",
+        "geodata-loader: memconservative"
+    )
+    if ($text -notmatch "(?m)^external-controller-cors:") {
+        $extraLines = @(
+            "external-controller-cors:",
+            "  allow-origins:",
+            '    - "*"',
+            "  allow-private-network: true"
+        ) + $extraLines
+    }
+    $extra = $extraLines -join "`n"
+
+    if ($text -match "(?m)^external-controller:") {
+        $text = [regex]::Replace($text, "(?m)^(external-controller:\s*.*)$", "`$1`n$extra", 1)
+    } else {
+        $text = "external-controller: 127.0.0.1:9090`n$extra`n$text"
+    }
+
+    $text = [regex]::Replace($text, "(?m)(^tun:\r?\n\s+enable:\s*)\S+", "`${1}true", 1)
+    $text = [regex]::Replace($text, "(?m)(^sniffer:\r?\n\s+enable:\s*)\S+", "`${1}false", 1)
+
+    [System.IO.File]::WriteAllText($NewCfg, $text, [System.Text.UTF8Encoding]::new($false))
+
+    Write-Host "Проверяю конфиг через mihomo -t..."
+    $testOut = & $MihomoBin -t -f $NewCfg -d $MihomoDir 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Проверка не прошла! Старый конфиг сохранён." -ForegroundColor Red
+        $testOut | ForEach-Object { Write-Host $_ }
+        Remove-Item $NewCfg -Force
+        return $false
+    }
+
+    if (Test-Path $CfgPath) { Move-Item -Path $CfgPath -Destination $BakCfg -Force }
+    Move-Item -Path $NewCfg -Destination $CfgPath -Force
+    Write-Host "Конфиг обновлён успешно!" -ForegroundColor Green
+    return $true
+}
+
 function vpn {
     param(
         [Parameter(Position = 0)][string]$Action = "status",
@@ -10,7 +120,6 @@ function vpn {
     if (-not $MihomoBin) {
         $MihomoBin = Join-Path $MihomoDir "mihomo.exe"
     }
-    $UpdatePy = Join-Path $MihomoDir "update.py"
     $CfgPath = Join-Path $MihomoDir "config.yaml"
 
     switch ($Action.ToLower()) {
@@ -23,7 +132,6 @@ function vpn {
                 Write-Host "mihomo уже запущен"
                 return
             }
-            # TUN на Windows требует запуска от имени администратора
             Start-Process -FilePath $MihomoBin -ArgumentList "-d `"$MihomoDir`"" -Verb RunAs -WindowStyle Hidden
             Write-Host "VPN ON (mihomo TUN)"
         }
@@ -40,20 +148,18 @@ function vpn {
                 Write-Host "Использование: vpn add <ссылка_на_подписку>"
                 return
             }
-            $py = (Get-Command python, python3, py -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-            if (-not $py) { Write-Host "Python не найден в PATH" -ForegroundColor Red; return }
-            & $py $UpdatePy add $Arg
-            if ($LASTEXITCODE -eq 0 -and (Get-Process -Name mihomo -ErrorAction SilentlyContinue)) {
+            $ok = Update-MihomoConfig -MihomoDir $MihomoDir -MihomoBin $MihomoBin -NewUrl $Arg
+            if ($ok -and (Get-Process -Name mihomo -ErrorAction SilentlyContinue)) {
                 $body = (@{ path = $CfgPath } | ConvertTo-Json -Compress)
                 Invoke-RestMethod -Method Put -Uri "http://127.0.0.1:9090/configs?force=true" -Body $body -ContentType "application/json" | Out-Null
                 Write-Host "mihomo перезагружен с новым конфигом"
+            } elseif ($ok) {
+                Write-Host "Подписка добавлена. Запустите VPN: vpn on"
             }
         }
         "update" {
-            $py = (Get-Command python, python3, py -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-            if (-not $py) { Write-Host "Python не найден в PATH" -ForegroundColor Red; return }
-            & $py $UpdatePy
-            if ($LASTEXITCODE -eq 0 -and (Get-Process -Name mihomo -ErrorAction SilentlyContinue)) {
+            $ok = Update-MihomoConfig -MihomoDir $MihomoDir -MihomoBin $MihomoBin
+            if ($ok -and (Get-Process -Name mihomo -ErrorAction SilentlyContinue)) {
                 $body = (@{ path = $CfgPath } | ConvertTo-Json -Compress)
                 Invoke-RestMethod -Method Put -Uri "http://127.0.0.1:9090/configs?force=true" -Body $body -ContentType "application/json" | Out-Null
                 Write-Host "mihomo перезагружен с новым конфигом"

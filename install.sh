@@ -17,8 +17,6 @@ if [ "$OS" = "Darwin" ]; then
   fi
 
   mkdir -p "$MIHOMO_DIR"
-  cp "$REPO_DIR/update.py" "$MIHOMO_DIR/update.py"
-  chmod +x "$MIHOMO_DIR/update.py"
 
 elif [ "$OS" = "Linux" ]; then
   MIHOMO_DIR="/etc/mihomo"
@@ -44,13 +42,11 @@ elif [ "$OS" = "Linux" ]; then
     gzip -d "$TMP_GZ"
     sudo install -m 755 "${TMP_GZ%.gz}" /usr/local/bin/mihomo
     rm -f "${TMP_GZ%.gz}"
-    echo "Установлен: /usr/local/bin/mihomo"
+    echo "Установлен: /usr/local/bin/mihomo ($TAG)"
   fi
 
   MIHOMO_BIN="$(command -v mihomo)"
   sudo mkdir -p "$MIHOMO_DIR"
-  sudo cp "$REPO_DIR/update.py" "$MIHOMO_DIR/update.py"
-  sudo chmod +x "$MIHOMO_DIR/update.py"
 
   sudo tee /etc/systemd/system/mihomo.service >/dev/null <<EOF
 [Unit]

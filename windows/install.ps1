@@ -5,8 +5,6 @@ $RepoDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $MihomoDir = Join-Path $env:LOCALAPPDATA "mihomo"
 New-Item -ItemType Directory -Force -Path $MihomoDir | Out-Null
 
-Copy-Item (Join-Path $RepoDir "update.py") (Join-Path $MihomoDir "update.py") -Force
-
 $ProfileDir = Split-Path -Parent $PROFILE
 New-Item -ItemType Directory -Force -Path $ProfileDir | Out-Null
 $SourceLine = ". `"$RepoDir\windows\vpn.ps1`""

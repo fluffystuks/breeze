@@ -1,4 +1,150 @@
-# Lightweight mihomo VPN (TUN mode) for macOS and Linux (zsh/bash)
+# Lightweight mihomo VPN (TUN mode) for macOS & Linux (zsh/bash, zero external dependencies)
+_vpn_update_cfg() {
+  local cfg_dir="$1"
+  local new_url="${2:-}"
+  local os
+  os="$(uname -s)"
+  local url_file="$cfg_dir/subscription.url"
+  local cfg="$cfg_dir/config.yaml"
+  local raw_cfg="$cfg_dir/config.yaml.raw"
+  local new_cfg="$cfg_dir/config.yaml.new"
+  local bak_cfg="$cfg_dir/config.yaml.bak"
+  local mihomo_bin
+  mihomo_bin="$(command -v mihomo 2>/dev/null || echo "/opt/homebrew/bin/mihomo")"
+
+  if [ -n "$new_url" ]; then
+    case "$new_url" in
+      http://*|https://*) ;;
+      *) echo "Ошибка: укажите корректную ссылку http:// или https://"; return 1 ;;
+    esac
+    if [ "$os" = "Linux" ]; then
+      printf '%s\n' "$new_url" | sudo tee "$url_file" >/dev/null
+      sudo chmod 600 "$url_file"
+    else
+      mkdir -p "$cfg_dir"
+      printf '%s\n' "$new_url" > "$url_file"
+      chmod 600 "$url_file"
+    fi
+    echo "Ссылка подписки сохранена в $url_file"
+  fi
+
+  local url
+  if [ "$os" = "Linux" ]; then
+    url="$(sudo cat "$url_file" 2>/dev/null || true)"
+  else
+    url="$(cat "$url_file" 2>/dev/null || true)"
+  fi
+  if [ -z "$url" ]; then
+    echo "Не найден файл со ссылкой: $url_file"
+    echo "Добавьте подписку командой: vpn add <URL>"
+    return 1
+  fi
+
+  local hwid="" dev_os="Linux" ver_os="" model="Linux"
+  if [ "$os" = "Darwin" ]; then
+    hwid="$(ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null | awk -F'"' '/IOPlatformUUID/ {print $4; exit}')"
+    dev_os="macOS"
+    ver_os="$(sw_vers -productVersion 2>/dev/null || echo "15.0")"
+    model="MacBook"
+  else
+    hwid="$(cat /etc/machine-id 2>/dev/null || cat /var/lib/dbus/machine-id 2>/dev/null || true)"
+    ver_os="$(uname -r)"
+  fi
+
+  echo "Скачиваю свежую подписку..."
+  local tmp_raw
+  tmp_raw="$(mktemp /tmp/mihomo_raw.XXXXXX)"
+  if ! curl -fsSL \
+    -A "FlClashX/v0.5.0-pre.8 core/v1.19.34 Platform/macos" \
+    -H "x-hwid: $hwid" \
+    -H "x-device-os: $dev_os" \
+    -H "x-ver-os: $ver_os" \
+    -H "x-device-model: $model" \
+    --max-time 20 \
+    "$url" -o "$tmp_raw"; then
+    rm -f "$tmp_raw"
+    echo "Ошибка скачивания подписки."
+    return 1
+  fi
+
+  if ! grep -qE '^(proxies|proxy-providers):' "$tmp_raw"; then
+    rm -f "$tmp_raw"
+    echo "Ошибка: ответ не похож на Clash/mihomo конфиг."
+    return 1
+  fi
+
+  local tmp_new
+  tmp_new="$(mktemp /tmp/mihomo_new.XXXXXX)"
+  local has_cors="0"
+  grep -q '^external-controller-cors:' "$tmp_raw" && has_cors="1"
+  local has_ec="0"
+  grep -q '^external-controller:' "$tmp_raw" && has_ec="1"
+
+  awk -v has_cors="$has_cors" -v has_ec="$has_ec" '
+    function print_extra() {
+      if (has_cors == "0") {
+        print "external-controller-cors:"
+        print "  allow-origins:"
+        print "    - \"*\""
+        print "  allow-private-network: true"
+      }
+      print "external-ui: ui"
+      print "external-ui-url: \"https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip\""
+      print "find-process-mode: off"
+      print "geodata-loader: memconservative"
+    }
+    BEGIN {
+      if (has_ec == "0") {
+        print "external-controller: 127.0.0.1:9090"
+        print_extra()
+      }
+      in_tun = 0; in_sniffer = 0; tun_done = 0; sniffer_done = 0; ec_done = 0
+    }
+    /^(external-ui|external-ui-url|find-process-mode|geodata-loader):/ { next }
+    /^unified-delay:/ { print "unified-delay: false"; next }
+    /^log-level:/ { print "log-level: error"; next }
+    /^tcp-concurrent:/ { print "tcp-concurrent: false"; next }
+    /^external-controller:/ && ec_done == 0 {
+      print $0
+      print_extra()
+      ec_done = 1
+      next
+    }
+    /^tun:/ { in_tun = 1; in_sniffer = 0; print; next }
+    /^sniffer:/ { in_sniffer = 1; in_tun = 0; print; next }
+    /^[^ \t#]/ { in_tun = 0; in_sniffer = 0 }
+    in_tun && !tun_done && /^[ \t]+enable:/ {
+      sub(/enable:[ \t]*[^ \t]+/, "enable: true")
+      tun_done = 1
+      print; next
+    }
+    in_sniffer && !sniffer_done && /^[ \t]+enable:/ {
+      sub(/enable:[ \t]*[^ \t]+/, "enable: false")
+      sniffer_done = 1
+      print; next
+    }
+    { print }
+  ' "$tmp_raw" > "$tmp_new"
+  rm -f "$tmp_raw"
+
+  echo "Проверяю конфиг через mihomo -t..."
+  if ! "$mihomo_bin" -t -f "$tmp_new" -d "$cfg_dir"; then
+    echo "Проверка не прошла! Старый конфиг сохранён."
+    rm -f "$tmp_new"
+    return 1
+  fi
+
+  if [ "$os" = "Linux" ]; then
+    [ -f "$cfg" ] && sudo cp "$cfg" "$bak_cfg"
+    sudo install -m 644 "$tmp_new" "$cfg"
+    rm -f "$tmp_new"
+  else
+    [ -f "$cfg" ] && cp "$cfg" "$bak_cfg"
+    mv "$tmp_new" "$cfg"
+  fi
+  echo "Конфиг обновлён успешно!"
+}
+
 vpn() {
   local os
   os="$(uname -s)"
@@ -31,11 +177,7 @@ vpn() {
         echo "Использование: vpn add <ссылка_на_подписку>"
         return 1
       fi
-      if [ "$os" = "Linux" ]; then
-        sudo python3 "$cfg_dir/update.py" add "$2" || return 1
-      else
-        python3 "$cfg_dir/update.py" add "$2" || return 1
-      fi
+      _vpn_update_cfg "$cfg_dir" "$2" || return 1
       if pgrep -x mihomo >/dev/null 2>&1; then
         curl -s -X PUT "http://127.0.0.1:9090/configs?force=true" -d "{\"path\":\"$cfg_dir/config.yaml\"}" >/dev/null && echo "mihomo перезагружен с новым конфигом"
       else
@@ -43,11 +185,7 @@ vpn() {
       fi
       ;;
     update)
-      if [ "$os" = "Linux" ]; then
-        sudo python3 "$cfg_dir/update.py" || return 1
-      else
-        python3 "$cfg_dir/update.py" || return 1
-      fi
+      _vpn_update_cfg "$cfg_dir" || return 1
       if pgrep -x mihomo >/dev/null 2>&1; then
         curl -s -X PUT "http://127.0.0.1:9090/configs?force=true" -d "{\"path\":\"$cfg_dir/config.yaml\"}" >/dev/null && echo "mihomo перезагружен с новым конфигом"
       else
@@ -69,7 +207,8 @@ vpn() {
         return 1
       fi
       echo "$proc"
-      python3 - <<'PY'
+      if command -v python3 >/dev/null 2>&1; then
+        python3 - <<'PY'
 import json, urllib.request, urllib.parse
 
 base = "http://127.0.0.1:9090"
@@ -117,6 +256,11 @@ except Exception:
 print(f"Сервер ({main_group}): {' -> '.join(chain) if chain else server}")
 print(f"Пинг: {ping_str}")
 PY
+      else
+        local mode
+        mode="$(curl -fsS --max-time 3 http://127.0.0.1:9090/configs 2>/dev/null | grep -oE '"mode":"[^"]+"' | head -n1 | cut -d'"' -f4)"
+        echo "Режим: ${mode:-unknown}"
+      fi
       ;;
   esac
 }
