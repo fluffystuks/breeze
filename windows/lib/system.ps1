@@ -190,6 +190,32 @@ function Invoke-VpnStatus {
     }
 }
 
+function Get-VpnLauncher {
+    param([string]$MihomoDir)
+    $source = Get-Item -LiteralPath (Join-Path $script:VpnBaseDir "Launcher.cs") -ErrorAction Stop
+    $launcher = Join-Path $MihomoDir "mihomo-lite-launcher.exe"
+    $existing = Get-Item -LiteralPath $launcher -ErrorAction SilentlyContinue
+    if ($existing -and $existing.LastWriteTimeUtc -ge $source.LastWriteTimeUtc) {
+        return $launcher
+    }
+
+    # Use the .NET Framework compiler available with Windows PowerShell, including from pwsh.
+    $compiler = Join-Path $env:SystemRoot "Microsoft.NET\Framework\v4.0.30319\csc.exe"
+    if (-not (Test-Path -LiteralPath $compiler)) {
+        throw "Для сборки программы запуска нужен компилятор .NET Framework 4.x ($compiler)."
+    }
+    New-Item -ItemType Directory -Force -Path $MihomoDir -ErrorAction Stop | Out-Null
+    $tempExe = Join-Path $MihomoDir ("launcher-" + [guid]::NewGuid().ToString("N") + ".exe")
+    try {
+        $output = & $compiler /nologo /target:winexe /optimize+ "/out:$tempExe" $source.FullName
+        if ($LASTEXITCODE -ne 0) { throw "Ошибка сборки программы запуска: $output" }
+        Move-Item -LiteralPath $tempExe -Destination $launcher -Force -ErrorAction Stop
+    } finally {
+        Remove-Item -LiteralPath $tempExe -Force -ErrorAction SilentlyContinue
+    }
+    return $launcher
+}
+
 function Invoke-VpnAutostart {
     param([string]$Arg = "")
     $sub = if ($Arg) { $Arg.ToLower() } else { "status" }
@@ -197,14 +223,13 @@ function Invoke-VpnAutostart {
     switch ($sub) {
         "on" {
             $regScript = Join-Path $MihomoDir "autostart-setup.ps1"
-            $vbsPath   = Join-Path $MihomoDir "mihomo-launch.vbs"
-            New-Item -ItemType Directory -Force -Path $MihomoDir | Out-Null
-            $vbsCode = "CreateObject(`"WScript.Shell`").Run `"`"`"$MihomoBin`"`" -d `"`"$MihomoDir`"`"`", 0, False"
-            [System.IO.File]::WriteAllText($vbsPath, $vbsCode + "`r`n", [System.Text.Encoding]::Unicode)
-            $escVbs = $vbsPath.Replace("'", "''")
+            $launcher = Get-VpnLauncher -MihomoDir $MihomoDir
+            $escLauncher = $launcher.Replace("'", "''")
+            $escBin = $MihomoBin.Replace("'", "''")
             $escDir = $MihomoDir.Replace("'", "''")
             $setupCode = @"
-`$action   = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '//B "$escVbs"' -WorkingDirectory '$escDir'
+`$ErrorActionPreference = 'Stop'
+`$action   = New-ScheduledTaskAction -Execute '$escLauncher' -Argument 'core "$escBin"' -WorkingDirectory '$escDir'
 `$trigger  = New-ScheduledTaskTrigger -AtLogOn
 `$trigger.Delay = 'PT5S'
 `$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable
@@ -212,11 +237,17 @@ function Invoke-VpnAutostart {
 Register-ScheduledTask -TaskName '$taskName' -Action `$action -Trigger `$trigger -Settings `$settings -Principal `$principal -Force | Out-Null
 "@
             [System.IO.File]::WriteAllText($regScript, $setupCode, [System.Text.UTF8Encoding]::new($true))
-            Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$regScript`"" -Verb RunAs -WindowStyle Hidden -Wait
-            Remove-Item $regScript -Force -ErrorAction SilentlyContinue
+            try {
+                $setup = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$regScript`"" -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop
+                if ($setup.ExitCode -ne 0) { throw "Не удалось зарегистрировать задачу $taskName (код $($setup.ExitCode))." }
+            } finally {
+                Remove-Item -LiteralPath $regScript -Force -ErrorAction SilentlyContinue
+            }
+            Remove-Item -LiteralPath (Join-Path $MihomoDir "mihomo-launch.vbs") -Force -ErrorAction SilentlyContinue
             Write-Host "Автозапуск VPN включён (скрыто, задержка 5с)" -ForegroundColor Green
             $trayRunning = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*tray.ps1*" })
-            if ($trayRunning.Count -gt 0) {
+            $trayAutostart = Get-ItemPropertyValue -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "mihomo-lite-tray" -ErrorAction SilentlyContinue
+            if ($trayAutostart -or $trayRunning.Count -gt 0) {
                 Invoke-VpnTray -MihomoDir $MihomoDir -Arg "autostart" -Rest @("on")
             }
         }
@@ -445,11 +476,10 @@ function Invoke-VpnTray {
             $asSub = if ($Rest.Count -gt 0) { $Rest[0].ToLower() } else { "on" }
             switch ($asSub) {
                 "on" {
-                    New-Item -ItemType Directory -Force -Path $MihomoDir | Out-Null
-                    $vbsPath = Join-Path $MihomoDir "tray-launch.vbs"
-                    $vbsCode = "CreateObject(`"WScript.Shell`").Run `"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"`"$trayScript`"`" -MihomoDir `"`"$MihomoDir`"`"`", 0, False"
-                    [System.IO.File]::WriteAllText($vbsPath, $vbsCode + "`r`n", [System.Text.Encoding]::Unicode)
-                    Set-ItemProperty -Path $runKey -Name $runName -Value "wscript.exe //B `"$vbsPath`""
+                    $launcher = Get-VpnLauncher -MihomoDir $MihomoDir
+                    $command = '"' + $launcher + '" tray "' + $trayScript + '"'
+                    Set-ItemProperty -Path $runKey -Name $runName -Value $command -ErrorAction Stop
+                    Remove-Item -LiteralPath (Join-Path $MihomoDir "tray-launch.vbs") -Force -ErrorAction SilentlyContinue
                     Write-Host "Автозапуск иконки в трее включён (асинхронно, без окна консоли)" -ForegroundColor Green
                 }
                 "off" {
