@@ -7,6 +7,8 @@ preset.txt
 mode.txt
 autostart.off
 autoupdate.log
+autoupdate.hours
+autoupdate-run.ps1
 rule-sets/
 ui/
 cache.db

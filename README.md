@@ -80,7 +80,7 @@ cd "$HOME\Developments\mihomo-lite"
 
 ### Система и автодополнение
 * `vpn autostart [on|off|status]` — автозапуск VPN при старте системы (`launchd` / `systemd` / Task Scheduler)
-* `vpn autoupdate [on|off|status]` — ежедневное автообновление подписки (с логом и индикацией ошибок в `vpn status`)
+* `vpn autoupdate [on [часы]|off|status]` — автообновление подписки (по умолчанию каждые **2 часа**; можно указать свой интервал, например `vpn autoupdate on 6` или `vpn autoupdate 4`)
 * `vpn upgrade` — обновить ядро `mihomo` до последнего релиза
 * `vpn uninstall` — полное удаление сервисов, конфигов и строки из профиля оболочки
 * Поддерживается автодополнение команд по `Tab` (zsh, bash, PowerShell)

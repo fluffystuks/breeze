@@ -528,11 +528,11 @@ function Show-VpnHelp {
   rule apply                         Применить изменения из custom-rules.txt
 
 Система:
-  autostart [on|off|status]          Автозапуск VPN при входе в Windows
-  autoupdate [on|off|status]         Ежедневное автообновление подписки
-  upgrade                            Обновить бинарник ядра mihomo.exe
-  uninstall                          Полное удаление задач, конфигов и профиля
-  help                               Показать эту справку
+  autostart [on|off|status]            Автозапуск VPN при входе в Windows
+  autoupdate [on [часы]|off|status]    Автообновление подписки (по умолч. раз в 2 ч.)
+  upgrade                              Обновить бинарник ядра mihomo.exe
+  uninstall                            Полное удаление задач, конфигов и профиля
+  help                                 Показать эту справку
 "@ | Write-Host
 }
 
@@ -1307,33 +1307,104 @@ function vpn {
         }
         "autoupdate" {
             $sub = if ($Arg) { $Arg.ToLower() } else { "status" }
-            $taskName = "mihomo-lite-autoupdate"
-            $logFile = Join-Path $MihomoDir "autoupdate.log"
+            $hoursArg = if ($Rest.Count -gt 0) { $Rest[0] } else { "" }
+            $hours = 2
+            if ($sub -match "^\d+$") {
+                $hoursArg = $sub
+                $sub = "on"
+            }
+            if ($sub -eq "on" -and $hoursArg) {
+                if ($hoursArg -notmatch "^\d+$" -or [int]$hoursArg -lt 1 -or [int]$hoursArg -gt 720) {
+                    Write-Host "Ошибка: укажите интервал в часах от 1 до 720 (например: vpn autoupdate on 4)" -ForegroundColor Red
+                    return
+                }
+                $hours = [int]$hoursArg
+            }
+
+            $taskName  = "mihomo-lite-autoupdate"
+            $logFile   = Join-Path $MihomoDir "autoupdate.log"
+            $hoursFile = Join-Path $MihomoDir "autoupdate.hours"
+            $runScript = Join-Path $MihomoDir "autoupdate-run.ps1"
+            $curH = if (Test-Path $hoursFile) { (Get-Content $hoursFile -Raw).Trim() } else { "2" }
             $sp = if ($script:VpnScriptPath) { $script:VpnScriptPath } else { Join-Path $HOME "Developments\mihomo-lite\windows\vpn.ps1" }
+
             switch ($sub) {
                 "on" {
-                    $psCmd = "powershell.exe -NoProfile -WindowStyle Hidden -Command `". '$sp'; `$ok = Update-MihomoConfig -MihomoDir '$MihomoDir' -MihomoBin '$MihomoBin'; `$ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'; if (`$ok) { Add-Content '$logFile' `"[OK] `$ts`"; Invoke-MihomoReload -MihomoDir '$MihomoDir' -CfgPath '$CfgPath' } else { Add-Content '$logFile' `"[ERROR] `$ts update failed`" }`""
-                    & schtasks.exe /Create /TN $taskName /TR $psCmd /SC DAILY /ST 12:00 /F *> $null
-                    if ($LASTEXITCODE -eq 0) {
-                        Write-Host "Ежедневное автообновление подписки включено (лог: $logFile)" -ForegroundColor Green
+                    New-Item -ItemType Directory -Force -Path $MihomoDir | Out-Null
+                    $escSp  = $sp.Replace("'", "''")
+                    $escDir = $MihomoDir.Replace("'", "''")
+                    $escBin = $MihomoBin.Replace("'", "''")
+                    $escLog = $logFile.Replace("'", "''")
+                    $escCfg = $CfgPath.Replace("'", "''")
+                    $runnerCode = @"
+. '$escSp'
+`$ok = Update-MihomoConfig -MihomoDir '$escDir' -MihomoBin '$escBin'
+`$ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+if (`$ok) {
+    Add-Content -Path '$escLog' -Value "[OK] `$ts"
+    Invoke-MihomoReload -MihomoDir '$escDir' -CfgPath '$escCfg' | Out-Null
+} else {
+    Add-Content -Path '$escLog' -Value "[ERROR] `$ts update failed"
+}
+"@
+                    [System.IO.File]::WriteAllText($runScript, $runnerCode, [System.Text.UTF8Encoding]::new($true))
+                    [System.IO.File]::WriteAllText($hoursFile, "$hours`n", [System.Text.UTF8Encoding]::new($false))
+
+                    $created = $false
+                    $errDetail = ""
+                    try {
+                        $action   = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$runScript`""
+                        $trigger  = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Hours $hours) -RepetitionDuration (New-TimeSpan -Days 3650)
+                        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+                        Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Force -ErrorAction Stop | Out-Null
+                        $created = $true
+                    } catch {
+                        $errDetail = $_.Exception.Message
+                    }
+
+                    if (-not $created) {
+                        $escRun = $runScript.Replace("'", "''")
+                        $trCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command `"& '$escRun'`""
+                        $scArgs = if ($hours -le 23) {
+                            @("/Create", "/TN", $taskName, "/TR", $trCmd, "/SC", "HOURLY", "/MO", "$hours", "/F")
+                        } else {
+                            $days = [Math]::Max(1, [int][Math]::Round($hours / 24.0))
+                            @("/Create", "/TN", $taskName, "/TR", $trCmd, "/SC", "DAILY", "/MO", "$days", "/F")
+                        }
+                        $schOut = & schtasks.exe @scArgs 2>&1
+                        if ($LASTEXITCODE -eq 0) {
+                            $created = $true
+                        } else {
+                            $errDetail = ($schOut -join " ")
+                            $argLine = ($scArgs | ForEach-Object { if ($_ -match "\s") { "`"$($_ -replace '"','\"')`"" } else { $_ } }) -join " "
+                            Start-Process -FilePath "schtasks.exe" -ArgumentList $argLine -Verb RunAs -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+                            & schtasks.exe /Query /TN $taskName *> $null
+                            if ($LASTEXITCODE -eq 0) { $created = $true }
+                        }
+                    }
+
+                    if ($created) {
+                        Write-Host "Автообновление подписки включено: каждые $hours ч. (лог: $logFile)" -ForegroundColor Green
                     } else {
-                        Write-Host "Не удалось создать задачу автообновления" -ForegroundColor Red
+                        Write-Host "Не удалось создать задачу автообновления: $errDetail" -ForegroundColor Red
                     }
                 }
                 "off" {
+                    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
                     & schtasks.exe /Delete /TN $taskName /F *> $null
+                    Remove-Item $runScript, $hoursFile -Force -ErrorAction SilentlyContinue
                     Write-Host "Автообновление подписки выключено"
                 }
                 "status" {
                     & schtasks.exe /Query /TN $taskName *> $null
                     if ($LASTEXITCODE -eq 0) {
-                        Write-Host "Автообновление: включено (раз в день)" -ForegroundColor Green
+                        Write-Host "Автообновление: включено (каждые $curH ч.)" -ForegroundColor Green
                         if (Test-Path $logFile) { Get-Content $logFile | Select-Object -Last 1 | Write-Host }
                     } else {
-                        Write-Host "Автообновление: выключено"
+                        Write-Host "Автообновление: выключено (включить: vpn autoupdate on [часы], по умолч. 2 ч.)"
                     }
                 }
-                default { Write-Host "Использование: vpn autoupdate <on|off|status>" -ForegroundColor Red }
+                default { Write-Host "Использование: vpn autoupdate <on [часы]|off|status>" -ForegroundColor Red }
             }
         }
         "upgrade" {

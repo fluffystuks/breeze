@@ -1196,11 +1196,11 @@ _vpn_help() {
   rule apply                         Применить изменения из custom-rules.txt
 
 Система:
-  autostart [on|off|status]          Автозапуск VPN при старте системы
-  autoupdate [on|off|status]         Ежедневное автообновление подписки
-  upgrade                            Обновить бинарник ядра mihomo
-  uninstall                          Полное удаление сервисов, конфигов и алиаса
-  help                               Показать эту справку
+  autostart [on|off|status]            Автозапуск VPN при старте системы
+  autoupdate [on [часы]|off|status]    Автообновление подписки (по умолч. раз в 2 ч.)
+  upgrade                              Обновить бинарник ядра mihomo
+  uninstall                            Полное удаление сервисов, конфигов и алиаса
+  help                                 Показать эту справку
 EOF
 }
 
@@ -1650,13 +1650,33 @@ PY
       ;;
     autoupdate)
       local sub="${2:-status}"
+      local hours_arg="${3:-}"
+      local hours=2
+      case "$sub" in
+        [0-9]*)
+          hours_arg="$sub"
+          sub="on"
+          ;;
+      esac
+      if [ "$sub" = "on" ] && [ -n "$hours_arg" ]; then
+        if ! printf '%s' "$hours_arg" | grep -qE '^[0-9]+$' || [ "$hours_arg" -lt 1 ] || [ "$hours_arg" -gt 720 ]; then
+          echo "Ошибка: укажите интервал в часах от 1 до 720 (например: vpn autoupdate on 4)"
+          return 1
+        fi
+        hours="$hours_arg"
+      fi
       local script_path="${_VPN_SCRIPT_PATH:-$HOME/Developments/mihomo-lite/vpn.zsh}"
       local log_file="$cfg_dir/autoupdate.log"
+      local hours_file="$cfg_dir/autoupdate.hours"
+      local cur_h="2"
+      [ -s "$hours_file" ] && cur_h="$(tr -d ' \t\r\n' < "$hours_file")"
       if [ "$os" = "Darwin" ]; then
         local agent="$HOME/Library/LaunchAgents/com.mihomo-lite.autoupdate.plist"
         case "$sub" in
           on)
+            local sec_interval=$((hours * 3600))
             mkdir -p "$HOME/Library/LaunchAgents" "$cfg_dir"
+            printf '%s\n' "$hours" > "$hours_file"
             cat > "$agent" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1669,33 +1689,36 @@ PY
     <string>-c</string>
     <string>source "$script_path" &amp;&amp; if vpn update >> "$log_file" 2>&amp;1; then echo "[OK] \$(date '+%Y-%m-%d %H:%M:%S')" >> "$log_file"; else echo "[ERROR] \$(date '+%Y-%m-%d %H:%M:%S') update failed" >> "$log_file"; fi</string>
   </array>
-  <key>StartInterval</key><integer>86400</integer>
+  <key>StartInterval</key><integer>$sec_interval</integer>
   <key>RunAtLoad</key><false/>
 </dict>
 </plist>
 EOF
             launchctl unload "$agent" 2>/dev/null || true
             launchctl load "$agent"
-            echo "Ежедневное автообновление подписки включено (лог: $log_file)"
+            echo "Автообновление подписки включено: каждые $hours ч. (лог: $log_file)"
             ;;
           off)
             launchctl unload "$agent" 2>/dev/null || true
-            rm -f "$agent"
+            rm -f "$agent" "$hours_file"
             echo "Автообновление подписки выключено"
             ;;
           status)
             if [ -f "$agent" ]; then
-              echo "Автообновление: включено (каждые 24ч)"
+              echo "Автообновление: включено (каждые $cur_h ч.)"
               [ -f "$log_file" ] && tail -n 1 "$log_file"
             else
-              echo "Автообновление: выключено"
+              echo "Автообновление: выключено (включить: vpn autoupdate on [часы], по умолч. 2 ч.)"
             fi
             ;;
-          *) echo "Использование: vpn autoupdate <on|off|status>"; return 1 ;;
+          *) echo "Использование: vpn autoupdate <on [часы]|off|status>"; return 1 ;;
         esac
       else
         case "$sub" in
           on)
+            sudo mkdir -p "$cfg_dir"
+            printf '%s\n' "$hours" | sudo tee "$hours_file" >/dev/null
+            sudo chmod 644 "$hours_file"
             sudo tee /etc/systemd/system/mihomo-update.service >/dev/null <<EOF
 [Unit]
 Description=mihomo-lite subscription auto-update
@@ -1705,12 +1728,13 @@ After=network-online.target
 Type=oneshot
 ExecStart=/usr/bin/env bash -c 'source "$script_path" && if vpn update >> "$log_file" 2>&1; then echo "[OK] \$(date "+%%Y-%%m-%%d %%H:%%M:%%S")" >> "$log_file"; else echo "[ERROR] \$(date "+%%Y-%%m-%%d %%H:%%M:%%S") update failed" >> "$log_file"; fi'
 EOF
-            sudo tee /etc/systemd/system/mihomo-update.timer >/dev/null <<'EOF'
+            sudo tee /etc/systemd/system/mihomo-update.timer >/dev/null <<EOF
 [Unit]
-Description=Daily mihomo-lite subscription update
+Description=Periodic mihomo-lite subscription update (every ${hours}h)
 
 [Timer]
-OnCalendar=daily
+OnBootSec=5min
+OnUnitActiveSec=${hours}h
 Persistent=true
 
 [Install]
@@ -1718,19 +1742,23 @@ WantedBy=timers.target
 EOF
             sudo systemctl daemon-reload
             sudo systemctl enable --now mihomo-update.timer
-            echo "Ежедневное автообновление подписки включено (лог: $log_file)"
+            echo "Автообновление подписки включено: каждые $hours ч. (лог: $log_file)"
             ;;
           off)
             sudo systemctl disable --now mihomo-update.timer 2>/dev/null || true
-            sudo rm -f /etc/systemd/system/mihomo-update.timer /etc/systemd/system/mihomo-update.service
+            sudo rm -f /etc/systemd/system/mihomo-update.timer /etc/systemd/system/mihomo-update.service "$hours_file"
             sudo systemctl daemon-reload
             echo "Автообновление подписки выключено"
             ;;
           status)
-            systemctl is-enabled mihomo-update.timer 2>/dev/null || echo "disabled"
+            if systemctl is-enabled mihomo-update.timer >/dev/null 2>&1; then
+              echo "Автообновление: включено (каждые $cur_h ч.)"
+            else
+              echo "Автообновление: выключено (включить: vpn autoupdate on [часы], по умолч. 2 ч.)"
+            fi
             [ -f "$log_file" ] && tail -n 1 "$log_file"
             ;;
-          *) echo "Использование: vpn autoupdate <on|off|status>"; return 1 ;;
+          *) echo "Использование: vpn autoupdate <on [часы]|off|status>"; return 1 ;;
         esac
       fi
       ;;
