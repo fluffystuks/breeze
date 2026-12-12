@@ -11,7 +11,7 @@
 ## Установка
 
 ```bash
-git clone <URL_РЕПОЗИТОРИЯ> ~/Developments/mihomo-lite
+git clone https://github.com/fluffystuks/mihomo-lite.git ~/Developments/mihomo-lite
 cd ~/Developments/mihomo-lite
 chmod +x install.sh
 ./install.sh
