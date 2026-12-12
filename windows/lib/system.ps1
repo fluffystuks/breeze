@@ -194,11 +194,14 @@ function Invoke-VpnAutostart {
     switch ($sub) {
         "on" {
             $regScript = Join-Path $MihomoDir "autostart-setup.ps1"
+            $vbsPath   = Join-Path $MihomoDir "mihomo-launch.vbs"
             New-Item -ItemType Directory -Force -Path $MihomoDir | Out-Null
-            $escBin = $MihomoBin.Replace("'", "''")
+            $vbsCode = "CreateObject(`"WScript.Shell`").Run `"`"`"$MihomoBin`"`" -d `"`"$MihomoDir`"`"`", 0, False"
+            [System.IO.File]::WriteAllText($vbsPath, $vbsCode + "`r`n", [System.Text.Encoding]::Unicode)
+            $escVbs = $vbsPath.Replace("'", "''")
             $escDir = $MihomoDir.Replace("'", "''")
             $setupCode = @"
-`$action   = New-ScheduledTaskAction -Execute '$escBin' -Argument '-d "$escDir"' -WorkingDirectory '$escDir'
+`$action   = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '//B "$escVbs"' -WorkingDirectory '$escDir'
 `$trigger  = New-ScheduledTaskTrigger -AtLogOn
 `$trigger.Delay = 'PT5S'
 `$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable
@@ -208,7 +211,7 @@ Register-ScheduledTask -TaskName '$taskName' -Action `$action -Trigger `$trigger
             [System.IO.File]::WriteAllText($regScript, $setupCode, [System.Text.UTF8Encoding]::new($true))
             Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$regScript`"" -Verb RunAs -WindowStyle Hidden -Wait
             Remove-Item $regScript -Force -ErrorAction SilentlyContinue
-            Write-Host "Автозапуск VPN включён (Task Scheduler: $taskName, задержка 5с)" -ForegroundColor Green
+            Write-Host "Автозапуск VPN включён (скрыто, задержка 5с)" -ForegroundColor Green
             $trayRunning = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*tray.ps1*" })
             if ($trayRunning.Count -gt 0) {
                 Invoke-VpnTray -MihomoDir $MihomoDir -Arg "autostart" -Rest @("on")
@@ -216,6 +219,7 @@ Register-ScheduledTask -TaskName '$taskName' -Action `$action -Trigger `$trigger
         }
         "off" {
             Start-Process -FilePath "schtasks.exe" -ArgumentList "/Delete /TN `"$taskName`" /F" -Verb RunAs -WindowStyle Hidden -Wait
+            Remove-Item (Join-Path $MihomoDir "mihomo-launch.vbs") -Force -ErrorAction SilentlyContinue
             Write-Host "Автозапуск VPN выключен"
         }
         "status" {
