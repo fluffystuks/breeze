@@ -17,7 +17,7 @@ impl Paths {
     pub fn detect() -> Self {
         let cfg_dir = detect_cfg_dir();
         #[cfg(unix)]
-        for name in ["config.yaml", "config.yaml.bak", "subscription.url", "sub.txt", "api.secret"] {
+        for name in ["config.yaml", "config.yaml.bak", "nodes.full.yaml", "subscription.url", "sub.txt", "api.secret"] {
             use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
             if let Ok(file) = fs::OpenOptions::new().read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(cfg_dir.join(name))
@@ -40,6 +40,10 @@ impl Paths {
 
     pub fn config_yaml(&self) -> PathBuf {
         self.cfg_dir.join("config.yaml")
+    }
+
+    pub fn full_config(&self) -> PathBuf {
+        self.cfg_dir.join("nodes.full.yaml")
     }
 
     pub fn subscription_url(&self) -> PathBuf {

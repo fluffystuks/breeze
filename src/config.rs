@@ -445,7 +445,14 @@ pub fn inject_custom_rules(yaml: &str, custom_rules_text: &str) -> String {
     out
 }
 
-fn save_config(paths: &Paths, files: Vec<(PathBuf, String)>) -> Result<(), String> {
+pub(crate) fn update_lock(paths: &Paths) -> Result<fs::File, String> {
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(paths.cfg_dir.join("update.lock")).map_err(|e| e.to_string())?;
+    lock.try_lock().map_err(|e| format!("Не удалось заблокировать обновление: {e}"))?;
+    Ok(lock)
+}
+
+pub(crate) fn save_config(paths: &Paths, files: Vec<(PathBuf, String)>) -> Result<(), String> {
     let dir = crate::paths::PrivateDir::new(&paths.cfg_dir).map_err(|e| e.to_string())?;
     let mut staged = Vec::new();
     for (i, (dest, body)) in files.into_iter().enumerate() {
@@ -514,9 +521,7 @@ pub fn update_cfg(
         return Err("Ошибка: подписка требует HTTPS. Укажите HTTPS-ссылку через vpn add".into());
     }
 
-    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
-        .open(paths.cfg_dir.join("update.lock")).map_err(|e| e.to_string())?;
-    lock.try_lock().map_err(|e| format!("Не удалось заблокировать обновление: {e}"))?;
+    let _lock = update_lock(paths)?;
     let api_secret = ensure_secret(paths).map_err(|e| format!("Ошибка секрета API: {e}"))?;
     let timeout = timeout_override
         .or_else(|| env::var("VPN_UPDATE_TIMEOUT").ok().and_then(|v| v.parse().ok()))
@@ -548,14 +553,51 @@ pub fn update_cfg(
         cfg_yaml = inject_custom_rules(&cfg_yaml, &custom_text);
     }
 
-    // Validate via mihomo -t in temp directory
+    let mut files = Vec::new();
+    if let Some(active) = crate::nodes::refresh(paths, &cfg_yaml, &preset, &mut files) {
+        cfg_yaml = active;
+    }
+
+    validate_config(paths, &cfg_yaml, (!is_clash).then_some(raw_body.as_str()), started, timeout_override)?;
+
+    if paths.config_yaml().try_exists().map_err(|e| e.to_string())? {
+        let old = fs::read_to_string(paths.config_yaml()).map_err(|e| e.to_string())?;
+        files.push((paths.cfg_dir.join("config.yaml.bak"), old));
+    }
+    if !is_clash {
+        files.push((paths.sub_txt(), raw_body));
+    }
+    files.push((paths.subscription_url(), format!("{url}\n")));
+    if let Some(p) = new_preset.filter(|s| !s.is_empty()) {
+        files.push((paths.preset_txt(), format!("{p}\n")));
+    }
+    files.push((paths.config_yaml(), cfg_yaml));
+    save_config(paths, files)?;
+
+    if new_url.is_some() {
+        println!(
+            "Ссылка подписки сохранена в {}",
+            paths.subscription_url().display()
+        );
+    }
+    println!("Конфиг обновлён успешно!");
+    Ok(())
+}
+
+pub(crate) fn validate_config(
+    paths: &Paths,
+    cfg_yaml: &str,
+    subscription: Option<&str>,
+    started: Instant,
+    timeout_override: Option<u64>,
+) -> Result<(), String> {
     let work = crate::paths::PrivateDir::new(&env::temp_dir())
         .map_err(|e| format!("Ошибка создания temp dir: {e}"))?;
     let work_dir = &work.0;
     let tmp_cfg = work_dir.join("config.yaml");
     let tmp_sub = work_dir.join("sub.txt");
-    let test_cfg = if !is_clash {
-        write_utf8_file(&tmp_sub, &raw_body)
+    let test_cfg = if let Some(raw_body) = subscription {
+        write_utf8_file(&tmp_sub, raw_body)
             .map_err(|e| format!("Ошибка записи sub.txt: {e}"))?;
         let replaced = cfg_yaml.replace(
             "    path: ./sub.txt",
@@ -566,9 +608,9 @@ pub fn update_cfg(
             .map_err(|e| format!("Ошибка записи validate.yaml: {e}"))?;
         validate_path
     } else {
-        write_utf8_file(&tmp_cfg, &cfg_yaml)
+        write_utf8_file(&tmp_cfg, cfg_yaml)
             .map_err(|e| format!("Ошибка записи config.yaml: {e}"))?;
-        tmp_cfg.clone()
+        tmp_cfg
     };
 
     println!("Проверяю конфиг через mihomo -t...");
@@ -576,11 +618,11 @@ pub fn update_cfg(
     let mut cmd = crate::windows::hidden(&paths.mihomo_bin);
     #[cfg(not(windows))]
     let mut cmd = Command::new(&paths.mihomo_bin);
-    cmd.args(["-t", "-f"])
+    cmd.env("GOGC", "50").env("GOMEMLIMIT", "64MiB").args(["-t", "-f"])
         .arg(&test_cfg)
         .arg("-d")
         .arg(&paths.cfg_dir);
-    if !is_clash {
+    if subscription.is_some() {
         let sep = if cfg!(windows) { ";" } else { ":" };
         let existing = env::var("SAFE_PATHS").unwrap_or_default();
         let combined = if existing.is_empty() {
@@ -614,29 +656,6 @@ pub fn update_cfg(
     if !status.success() {
         return Err("Проверка не прошла! Старый конфиг и ссылка сохранены.".into());
     }
-
-    let mut files = Vec::new();
-    if paths.config_yaml().try_exists().map_err(|e| e.to_string())? {
-        let old = fs::read_to_string(paths.config_yaml()).map_err(|e| e.to_string())?;
-        files.push((paths.cfg_dir.join("config.yaml.bak"), old));
-    }
-    if !is_clash {
-        files.push((paths.sub_txt(), raw_body));
-    }
-    files.push((paths.subscription_url(), format!("{url}\n")));
-    if let Some(p) = new_preset.filter(|s| !s.is_empty()) {
-        files.push((paths.preset_txt(), format!("{p}\n")));
-    }
-    files.push((paths.config_yaml(), cfg_yaml));
-    save_config(paths, files)?;
-
-    if new_url.is_some() {
-        println!(
-            "Ссылка подписки сохранена в {}",
-            paths.subscription_url().display()
-        );
-    }
-    println!("Конфиг обновлён успешно!");
     Ok(())
 }
 

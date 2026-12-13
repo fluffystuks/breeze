@@ -1,0 +1,149 @@
+use std::fs;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::paths::{write_utf8_file, Paths, GITHUB_REPO, RELEASE_CHANNEL, VERSION};
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn is_version_greater(remote: &str, local: &str) -> bool {
+    let parse = |s: &str| -> Option<Vec<u32>> {
+        let parts: Vec<u32> = s
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .split('.')
+            .map(|p| p.parse::<u32>().ok())
+            .collect::<Option<Vec<_>>>()?;
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts)
+        }
+    };
+    let (Some(mut r), Some(mut l)) = (parse(remote), parse(local)) else {
+        return false;
+    };
+    let max_len = r.len().max(l.len());
+    r.resize(max_len, 0);
+    l.resize(max_len, 0);
+    r > l
+}
+
+pub fn is_update_check_enabled(paths: &Paths) -> bool {
+    !paths.update_check_off().exists()
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct UpdateState {
+    pub checked_at: u64,
+    pub latest_version: String,
+    pub notified_version: String,
+}
+
+pub fn read_update_state(paths: &Paths) -> UpdateState {
+    let mut st = UpdateState::default();
+    let Ok(content) = fs::read_to_string(paths.client_update_state()) else {
+        return st;
+    };
+    for line in content.lines() {
+        if let Some(v) = line.strip_prefix("checked_at=") {
+            if let Ok(ts) = v.trim().parse::<u64>() {
+                st.checked_at = ts;
+            }
+        } else if let Some(v) = line.strip_prefix("latest_version=") {
+            st.latest_version = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("notified_version=") {
+            st.notified_version = v.trim().to_string();
+        }
+    }
+    st
+}
+
+pub fn write_update_state(paths: &Paths, st: &UpdateState) {
+    let body = format!(
+        "checked_at={}\nlatest_version={}\nnotified_version={}\n",
+        st.checked_at, st.latest_version, st.notified_version
+    );
+    let _ = write_utf8_file(&paths.client_update_state(), &body);
+}
+
+pub fn fetch_remote_version(timeout_secs: u64) -> Option<String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(timeout_secs))
+        .timeout_read(Duration::from_secs(timeout_secs))
+        .build();
+    let text = agent
+        .get(&format!("https://github.com/{GITHUB_REPO}/releases/{RELEASE_CHANNEL}/VERSION"))
+        .set("User-Agent", "mihomo-lite")
+        .call()
+        .ok()?
+        .into_string()
+        .ok()?;
+    let trimmed = text.trim();
+    if trimmed.split('.').count() == 3 && trimmed
+        .split('.')
+        .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+pub(super) fn show_update_hint(paths: &Paths) {
+    if !is_update_check_enabled(paths) {
+        return;
+    }
+    let st = read_update_state(paths);
+    if !st.latest_version.is_empty() && is_version_greater(&st.latest_version, VERSION) {
+        println!(
+            "Доступно обновление mihomo-lite v{} (текущая v{}). Выполните: vpn upgrade client",
+            st.latest_version, VERSION
+        );
+    }
+}
+
+pub fn cmd_update_check(paths: &Paths, arg: &str) -> i32 {
+    match arg {
+        "on" => {
+            let _ = fs::remove_file(paths.update_check_off());
+            println!("Автопроверка обновлений клиента включена");
+            0
+        }
+        "off" => {
+            let _ = write_utf8_file(&paths.update_check_off(), "");
+            println!("Автопроверка обновлений клиента выключена");
+            0
+        }
+        "" | "status" => {
+            if is_update_check_enabled(paths) {
+                println!("Автопроверка обновлений клиента: включена");
+            } else {
+                println!("Автопроверка обновлений клиента: выключена");
+            }
+            0
+        }
+        _ => {
+            eprintln!("Использование: vpn update-check <on|off|status>");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_version_compare() {
+        assert!(is_version_greater("1.0.1", "1.0.0"));
+        assert!(is_version_greater("1.2.0", "1.1.9"));
+        assert!(is_version_greater("v2.0.0", "1.9.9"));
+        assert!(!is_version_greater("1.0.0", "1.0.0"));
+        assert!(!is_version_greater("0.9.9", "1.0.0"));
+    }
+}

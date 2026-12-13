@@ -1,6 +1,7 @@
 mod api;
 mod completions;
 mod config;
+mod nodes;
 mod paths;
 mod presets;
 mod rules;
@@ -165,6 +166,7 @@ fn main() {
                 1
             }
         },
+        "nodes" => nodes::cmd_nodes(&paths, args.get(1).map(String::as_str).unwrap_or("")),
         "ping" => cmd_ping(&paths, args.get(1).map(|s| s.as_str()).unwrap_or("")),
         "use" => cmd_use(
             &paths,

@@ -294,7 +294,7 @@ pub fn cmd_use(paths: &Paths, pick_arg: &str, group_arg: &str) -> i32 {
         return 1;
     };
     let now = info.get("now").and_then(|v| v.as_str()).unwrap_or("");
-    let nodes: Vec<String> = info
+    let mut nodes: Vec<String> = info
         .get("all")
         .and_then(|v| v.as_array())
         .map(|arr| {
@@ -304,6 +304,7 @@ pub fn cmd_use(paths: &Paths, pick_arg: &str, group_arg: &str) -> i32 {
         })
         .unwrap_or_default();
 
+    crate::nodes::extend(paths, &group, &mut nodes);
     let pick = if pick_arg.is_empty() {
         println!("Группа: {group}");
         for (i, n) in nodes.iter().enumerate() {
@@ -349,13 +350,10 @@ pub fn cmd_use(paths: &Paths, pick_arg: &str, group_arg: &str) -> i32 {
         return 1;
     };
 
-    let enc = percent_encode(&group);
-    let body = json!({ "name": chosen });
-    if let Err(e) = api_request(paths, "PUT", &format!("/proxies/{enc}"), Some(&body), 4) {
+    if let Err(e) = crate::nodes::switch(paths, &group, &chosen) {
         eprintln!("Не удалось переключить сервер: {e}");
         return 1;
     }
-    let _ = api_request(paths, "DELETE", "/connections", None, 2);
     println!("Переключено ({group}): {chosen}");
     0
 }

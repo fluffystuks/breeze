@@ -14,7 +14,7 @@ fn main() -> ExitCode {
         let Ok(dir) = std::env::current_dir() else {
             return ExitCode::FAILURE;
         };
-        child.arg("-d").arg(dir);
+        child.env("GOGC", "50").env("GOMEMLIMIT", "64MiB").arg("-d").arg(dir);
     } else if mode == "tray" {
         child.args(["tray", "on"]);
     } else if mode == "update" {

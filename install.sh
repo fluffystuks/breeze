@@ -80,6 +80,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Environment=GOGC=50 GOMEMLIMIT=64MiB
 ExecStart=$MIHOMO_BIN -d $MIHOMO_DIR
 Restart=on-failure
 RestartSec=3
@@ -112,6 +113,10 @@ if [ "$OS" = Darwin ]; then
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>Label</key><string>io.mihomo-lite.core</string>
+<key>EnvironmentVariables</key><dict>
+<key>GOGC</key><string>50</string>
+<key>GOMEMLIMIT</key><string>64MiB</string>
+</dict>
 <key>ProgramArguments</key><array>
 <string>$HELPER/mihomo</string><string>-d</string><string>$MIHOMO_DIR</string>
 </array>

@@ -64,6 +64,7 @@ mod native {
         server: String,
         current: String,
         nodes: Vec<String>,
+        lazy_nodes: bool,
         delays: HashMap<String, u64>,
         available_update: String,
     }
@@ -78,6 +79,7 @@ mod native {
                 server: String::new(),
                 current: String::new(),
                 nodes: Vec::new(),
+                lazy_nodes: false,
                 delays: HashMap::new(),
                 available_update: String::new(),
             }
@@ -245,6 +247,7 @@ mod native {
                         })
                         .unwrap_or_default();
                 }
+                st.lazy_nodes = crate::nodes::extend(paths, &group, &mut st.nodes);
                 for n in &st.nodes {
                     if let Some(d) = last_delay(proxies, n) {
                         st.delays.insert(n.clone(), d);
@@ -323,6 +326,12 @@ mod native {
         if st.running && !st.group.is_empty() && !st.nodes.is_empty() {
             let srv_menu = Submenu::new(format!("Сменить сервер ({})", st.group), true);
             let _ = srv_menu.append(&MenuItem::with_id("ping", "↻ Пинг серверов", true, None));
+            let toggle = if st.lazy_nodes {
+                MenuItem::with_id("nodes_all", "Загрузить все варианты", true, None)
+            } else {
+                MenuItem::with_id("nodes_lazy", "Оставить выбранные серверы", true, None)
+            };
+            let _ = srv_menu.append(&toggle);
             let _ = srv_menu.append(&PredefinedMenuItem::separator());
             for node in &st.nodes {
                 let label = match st.delays.get(node) {
@@ -532,15 +541,11 @@ mod native {
                                 );
                                 let _ = api_request(&act_paths, "DELETE", "/connections", None, 2);
                             } else if let Some(node) = action_id.strip_prefix("node:") {
-                                let enc = percent_encode(&act_group);
-                                let _ = api_request(
-                                    &act_paths,
-                                    "PUT",
-                                    &format!("/proxies/{enc}"),
-                                    Some(&json!({ "name": node })),
-                                    3,
-                                );
-                                let _ = api_request(&act_paths, "DELETE", "/connections", None, 2);
+                                if let Err(e) = crate::nodes::switch(&act_paths, &act_group, node) {
+                                    eprintln!("Не удалось переключить сервер: {e}");
+                                }
+                            } else if action_id == "nodes_all" || action_id == "nodes_lazy" {
+                                crate::nodes::cmd_nodes(&act_paths, &action_id[6..]);
                             } else if action_id == "check_update" {
                                 let found = check_update_if_due(&act_paths, true);
                                 let fresh = fetch_state(&act_paths, &found);
