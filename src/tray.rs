@@ -44,7 +44,7 @@ mod native {
     use tray_icon::{Icon, TrayIconBuilder};
 
     use crate::api::{
-        api_get, api_request, last_delay, percent_encode, resolve_active_chain, resolve_group_name,
+        api_get, api_request, last_delay, percent_encode, resolve_active_chain, resolve_group_name, tray_get,
     };
     use crate::config::update_and_reload;
     use crate::paths::{write_utf8_file, Paths, VERSION};
@@ -64,7 +64,6 @@ mod native {
         server: String,
         current: String,
         nodes: Vec<String>,
-        lazy_nodes: bool,
         delays: HashMap<String, u64>,
         available_update: String,
     }
@@ -79,7 +78,6 @@ mod native {
                 server: String::new(),
                 current: String::new(),
                 nodes: Vec::new(),
-                lazy_nodes: false,
                 delays: HashMap::new(),
                 available_update: String::new(),
             }
@@ -123,6 +121,7 @@ mod native {
 
     enum UserEvent {
         StateUpdated(TrayState),
+        Polled(Arc<TrayState>, TrayState),
         MenuClicked(MenuId),
     }
 
@@ -205,29 +204,72 @@ mod native {
         best
     }
 
-    fn fetch_state(paths: &Paths, prev_update: &str) -> TrayState {
+    #[derive(serde::Deserialize)]
+    struct Mode {
+        mode: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Selection {
+        now: String,
+    }
+
+    // Only the active selector can tell us whether a manual choice changed.
+    // For nested groups (including Auto), refresh the whole chain as before.
+    fn can_reuse_nodes(st: &TrayState, mode: &str, update: &str) -> bool {
+        st.api_ok && !st.group.is_empty() && !st.current.is_empty()
+            && st.server == st.current && st.mode.eq_ignore_ascii_case(mode)
+            && st.available_update == update
+    }
+
+    #[test]
+    fn only_stable_manual_selections_can_skip_the_catalogue() {
         let mut st = TrayState {
-            available_update: prev_update.to_string(),
+            running: true,
+            api_ok: true,
+            mode: "rule".into(),
+            group: "PROXY".into(),
+            server: "A".into(),
+            current: "A".into(),
             ..TrayState::default()
         };
+        assert!(can_reuse_nodes(&st, "Rule", ""));
+        assert!(!can_reuse_nodes(&st, "direct", ""));
+        assert!(!can_reuse_nodes(&st, "rule", "1.1.0"));
+        st.current = "Auto".into();
+        assert!(!can_reuse_nodes(&st, "rule", ""));
+        st.current = "A".into();
+        st.api_ok = false;
+        assert!(!can_reuse_nodes(&st, "rule", ""));
+    }
 
-        match api_get(paths, "/configs", 2) {
-            Ok(cfg) => {
-                st.running = true;
-                st.api_ok = true;
-                st.mode = cfg
-                    .get("mode")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("rule")
-                    .to_lowercase();
-            }
-            Err(_) => {
-                st.running = is_mihomo_running();
-                return st;
-            }
-        }
+    #[test]
+    fn thin_poll_ignores_unneeded_proxy_data() {
+        let selection: Selection = serde_json::from_value(json!({
+            "now": "A", "all": ["A", "B"], "history": [{"delay": 100}]
+        })).unwrap();
+        assert_eq!(selection.now, "A");
+        assert!(serde_json::from_value::<Selection>(json!({"all": []})).is_err());
+    }
 
-        if let Ok(root) = api_get(paths, "/proxies", 2) {
+    fn fetch_state(paths: &Paths, update: &str) -> TrayState {
+        read_state(paths, update, tray_get(paths, "/configs"))
+    }
+
+    fn read_state(paths: &Paths, update: &str, config: Option<Mode>) -> TrayState {
+        let mut st = TrayState {
+            available_update: update.to_string(),
+            ..TrayState::default()
+        };
+        let Some(config) = config else {
+            st.running = is_mihomo_running();
+            return st;
+        };
+        st.running = true;
+        st.api_ok = true;
+        st.mode = config.mode.to_lowercase();
+
+        if let Some(root) = tray_get::<serde_json::Value>(paths, "/proxies") {
             if let Some(proxies) = root.get("proxies").and_then(|v| v.as_object()) {
                 let group = resolve_group_name(proxies, "");
                 st.group = group.clone();
@@ -247,7 +289,6 @@ mod native {
                         })
                         .unwrap_or_default();
                 }
-                st.lazy_nodes = crate::nodes::extend(paths, &group, &mut st.nodes);
                 for n in &st.nodes {
                     if let Some(d) = last_delay(proxies, n) {
                         st.delays.insert(n.clone(), d);
@@ -259,6 +300,17 @@ mod native {
         }
 
         st
+    }
+
+    fn poll(paths: &Paths, previous: &TrayState, update: &str, full: bool) -> Option<TrayState> {
+        let config = tray_get::<Mode>(paths, "/configs");
+        if !full && config.as_ref().is_some_and(|cfg| can_reuse_nodes(previous, &cfg.mode, update)) {
+            let path = format!("/proxies/{}", percent_encode(&previous.group));
+            if tray_get::<Selection>(paths, &path).is_some_and(|s| s.now == previous.current) {
+                return None;
+            }
+        }
+        Some(read_state(paths, update, config))
     }
 
     fn check_update_if_due(paths: &Paths, manual: bool) -> String {
@@ -326,12 +378,6 @@ mod native {
         if st.running && !st.group.is_empty() && !st.nodes.is_empty() {
             let srv_menu = Submenu::new(format!("Сменить сервер ({})", st.group), true);
             let _ = srv_menu.append(&MenuItem::with_id("ping", "↻ Пинг серверов", true, None));
-            let toggle = if st.lazy_nodes {
-                MenuItem::with_id("nodes_all", "Загрузить все варианты", true, None)
-            } else {
-                MenuItem::with_id("nodes_lazy", "Оставить выбранные серверы", true, None)
-            };
-            let _ = srv_menu.append(&toggle);
             let _ = srv_menu.append(&PredefinedMenuItem::separator());
             for node in &st.nodes {
                 let label = match st.delays.get(node) {
@@ -422,7 +468,7 @@ mod native {
             };
             (icon.clone(), tooltip)
         };
-        let initial_state = fetch_state(&paths, "");
+        let initial_state = Arc::new(fetch_state(&paths, ""));
         let (icon, tooltip) = presentation(&initial_state);
         let initial_menu = build_menu(&paths, &initial_state);
 
@@ -441,34 +487,32 @@ mod native {
             let _ = menu_proxy.send_event(UserEvent::MenuClicked(ev.id));
         }));
 
-        // Background poller thread (every 12 seconds)
         let poll_paths = paths.clone();
         let poll_proxy = proxy.clone();
         let poll_state = shared_state.clone();
         thread::spawn(move || {
             let mut ticks: u64 = 0;
             loop {
-                let prev_upd = {
-                    let guard = poll_state.lock().unwrap();
-                    guard.available_update.clone()
-                };
-                let upd = if ticks % 50 == 0 {
+                let previous = poll_state.lock().unwrap().clone();
+                let update = if ticks % 50 == 0 {
                     check_update_if_due(&poll_paths, false)
                 } else {
-                    prev_upd
+                    previous.available_update.clone()
                 };
-                let next = fetch_state(&poll_paths, &upd);
-                let changed = {
-                    let mut guard = poll_state.lock().unwrap();
-                    if *guard != next {
-                        *guard = next.clone();
-                        true
-                    } else {
-                        false
+                // The initial menu already has a fresh list. Reconcile delays and
+                // provider changes every fifth tick even if the selection is stable.
+                let next = if ticks == 0 {
+                    (previous.available_update != update).then(|| TrayState {
+                        available_update: update,
+                        ..(*previous).clone()
+                    })
+                } else {
+                    poll(&poll_paths, &previous, &update, ticks % 5 == 0)
+                };
+                if let Some(next) = next.filter(|next| next != previous.as_ref()) {
+                    if poll_proxy.send_event(UserEvent::Polled(previous, next)).is_err() {
+                        break;
                     }
-                };
-                if changed {
-                    let _ = poll_proxy.send_event(UserEvent::StateUpdated(next));
                 }
                 ticks = ticks.wrapping_add(1);
                 thread::sleep(Duration::from_secs(12));
@@ -481,13 +525,16 @@ mod native {
 
             if let Event::UserEvent(user_ev) = event {
                 match user_ev {
-                    UserEvent::StateUpdated(st) => {
+                    // An action may have finished while an earlier poll was in flight.
+                    UserEvent::Polled(previous, _) if !Arc::ptr_eq(&previous, &last_state) => {}
+                    UserEvent::StateUpdated(st) | UserEvent::Polled(_, st) => {
                         let (icon, tooltip) = presentation(&st);
                         let _ = tray_icon.set_icon(Some(icon));
                         let _ = tray_icon.set_tooltip(Some(tooltip));
                         let new_menu = build_menu(&paths, &st);
                         tray_icon.set_menu(Some(Box::new(new_menu)));
-                        last_state = st;
+                        last_state = Arc::new(st);
+                        *shared_state.lock().unwrap() = last_state.clone();
                     }
                     UserEvent::MenuClicked(id) => {
                         let id_str = id.0.as_str();
@@ -541,11 +588,9 @@ mod native {
                                 );
                                 let _ = api_request(&act_paths, "DELETE", "/connections", None, 2);
                             } else if let Some(node) = action_id.strip_prefix("node:") {
-                                if let Err(e) = crate::nodes::switch(&act_paths, &act_group, node) {
+                                if let Err(e) = crate::api::switch_node(&act_paths, &act_group, node) {
                                     eprintln!("Не удалось переключить сервер: {e}");
                                 }
-                            } else if action_id == "nodes_all" || action_id == "nodes_lazy" {
-                                crate::nodes::cmd_nodes(&act_paths, &action_id[6..]);
                             } else if action_id == "check_update" {
                                 let found = check_update_if_due(&act_paths, true);
                                 let fresh = fetch_state(&act_paths, &found);

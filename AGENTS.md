@@ -11,7 +11,6 @@
 | Точка входа CLI и маршрутизация команд | `src/main.rs` |
 | Определение путей (`cfg_dir`, `mihomo`) | `src/paths.rs` |
 | API ядра (`127.0.0.1:9090`), пинг, смена нод, trace | `src/api.rs` |
-| Выборочная загрузка серверов, переключение через CLI и трей, восстановление полного каталога | `src/nodes.rs` |
 | Загрузка подписки и генерация `config.yaml` | `src/config.rs` |
 | Пресеты маршрутизации (`smart-ru`, `smart-ru-lite`, `custom`, `provider`) | `src/presets.rs` |
 | Пользовательские правила (`custom-rules.txt`) и IDN | `src/rules.rs` |
@@ -42,9 +41,7 @@
 2. **Хранение данных пользователя:**
    - `Paths::detect()` в `src/paths.rs` учитывает `MIHOMO_DIR`. Для тестов с записью конфигурации используйте отдельный временный каталог.
    - Все конфиги и runtime-файлы лежат в `cfg_dir` (`/opt/homebrew/etc/mihomo`, `/usr/local/etc/mihomo`, `/etc/mihomo` или `%LOCALAPPDATA%\mihomo`), а не в корне репозитория:
-     `subscription.url`, `config.yaml`, `nodes.full.yaml`, `sub.txt`, `api.secret`, `preset.txt`, `mode.txt`, `custom-rules.txt`, `autostart.off`, `autoupdate.log`, `autoupdate.hours`, `client-update.state`, `update-check.off`.
-
-   - В режиме `nodes lazy` первая строка `config.yaml` содержит индекс. Полный каталог `nodes.full.yaml` обновляется вместе с активным конфигом под `update.lock`. Не выводите содержимое этих файлов в логи.
+     `subscription.url`, `config.yaml`, `sub.txt`, `api.secret`, `preset.txt`, `mode.txt`, `custom-rules.txt`, `autostart.off`, `autoupdate.log`, `autoupdate.hours`, `client-update.state`, `update-check.off`.
 
 3. **Кодировка Windows-установщика:**
    - `windows/install.ps1` храните в **UTF-8 с BOM** (для корректной работы кириллицы в Windows PowerShell 5.1).

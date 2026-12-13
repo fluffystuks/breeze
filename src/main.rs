@@ -1,7 +1,6 @@
 mod api;
 mod completions;
 mod config;
-mod nodes;
 mod paths;
 mod presets;
 mod rules;
@@ -59,7 +58,7 @@ fn main() {
         }
         "off" => cmd_off(&paths),
         "restart" => cmd_restart(&paths),
-        "status" => cmd_status(&paths),
+        "status" => cmd_status(&paths, args.iter().skip(1).any(|a| a == "--ping")),
         "add" => {
             let Some(url) = args.get(1) else {
                 eprintln!("Использование: vpn add <HTTPS-ссылка-подписки>");
@@ -166,7 +165,6 @@ fn main() {
                 1
             }
         },
-        "nodes" => nodes::cmd_nodes(&paths, args.get(1).map(String::as_str).unwrap_or("")),
         "ping" => cmd_ping(&paths, args.get(1).map(|s| s.as_str()).unwrap_or("")),
         "use" => cmd_use(
             &paths,

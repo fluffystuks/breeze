@@ -5,7 +5,7 @@ pub fn cmd_completions(shell: &str) -> i32 {
                 r#"#compdef vpn
 _vpn_zsh_complete() {{
   local -a cmds presets modes rules toggles
-  cmds=(on off restart status add update ui nodes ping use mode trace doctor preset rule autostart autoupdate update-check tray upgrade uninstall completions version help)
+  cmds=(on off restart status add update ui ping use mode trace doctor preset rule autostart autoupdate update-check tray upgrade uninstall completions version help)
   presets=(smart-ru smart-ru-lite custom provider)
   modes=(rule global direct)
   rules=(list add rm edit apply)
@@ -15,7 +15,7 @@ _vpn_zsh_complete() {{
   elif (( CURRENT == 3 )); then
     case "${{words[2]}}" in
       on) compadd -- --no-update ;;
-      nodes) compadd lazy all status ;;
+      status) compadd -- --ping ;;
       preset) compadd -a presets ;;
       mode) compadd -a modes ;;
       rule|rules) compadd -a rules ;;
@@ -41,11 +41,11 @@ fi"#
                 r#"_vpn_bash_complete() {{
   local cur="${{COMP_WORDS[COMP_CWORD]}}"
   if [ "$COMP_CWORD" -eq 1 ]; then
-    COMPREPLY=($(compgen -W "on off restart status add update ui nodes ping use mode trace doctor preset rule autostart autoupdate update-check tray upgrade uninstall completions version help" -- "$cur"))
+    COMPREPLY=($(compgen -W "on off restart status add update ui ping use mode trace doctor preset rule autostart autoupdate update-check tray upgrade uninstall completions version help" -- "$cur"))
   elif [ "$COMP_CWORD" -eq 2 ]; then
     case "${{COMP_WORDS[1]}}" in
       on) COMPREPLY=($(compgen -W "--no-update" -- "$cur")) ;;
-      nodes) COMPREPLY=($(compgen -W "lazy all status" -- "$cur")) ;;
+      status) COMPREPLY=($(compgen -W "--ping" -- "$cur")) ;;
       preset) COMPREPLY=($(compgen -W "smart-ru smart-ru-lite custom provider" -- "$cur")) ;;
       mode) COMPREPLY=($(compgen -W "rule global direct" -- "$cur")) ;;
       rule|rules) COMPREPLY=($(compgen -W "list add rm edit apply" -- "$cur")) ;;
@@ -73,11 +73,11 @@ complete -F _vpn_bash_complete vpn"#
   if (-not $wordToComplete) {{ $idx++ }}
   $list = @()
   if ($idx -le 2) {{
-    $list = @("on","off","restart","status","add","update","ui","nodes","ping","use","mode","trace","doctor","preset","rule","autostart","autoupdate","update-check","tray","upgrade","uninstall","completions","version","help")
+    $list = @("on","off","restart","status","add","update","ui","ping","use","mode","trace","doctor","preset","rule","autostart","autoupdate","update-check","tray","upgrade","uninstall","completions","version","help")
   }} elseif ($idx -eq 3) {{
     switch ($tokens[1].ToLower()) {{
       "on"           {{ $list = @("--no-update") }}
-      "nodes"        {{ $list = @("lazy","all","status") }}
+      "status"       {{ $list = @("--ping") }}
       "preset"       {{ $list = @("smart-ru","smart-ru-lite","custom","provider") }}
       "mode"         {{ $list = @("rule","global","direct") }}
       "rule"         {{ $list = @("list","add","rm","edit","apply") }}

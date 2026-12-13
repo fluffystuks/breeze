@@ -57,6 +57,24 @@ fn build_agent(timeout_secs: u64) -> ureq::Agent {
         .build()
 }
 
+fn local_request(agent: &ureq::Agent, paths: &Paths, method: &str, path: &str) -> ureq::Request {
+    let mut req = agent.request(method, &format!("{API_BASE}{path}"));
+    let sec = get_secret(paths);
+    if !sec.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {sec}"));
+    }
+    req
+}
+
+#[cfg(any(target_os = "macos", windows))]
+pub fn tray_get<T: serde::de::DeserializeOwned>(paths: &Paths, path: &str) -> Option<T> {
+    // Reuse connections, but always read the current controller secret.
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    let agent = AGENT.get_or_init(|| build_agent(2));
+    let response = local_request(agent, paths, "GET", path).call().ok()?;
+    serde_json::from_reader(io::BufReader::new(response.into_reader())).ok()
+}
+
 pub fn api_request(
     paths: &Paths,
     method: &str,
@@ -64,13 +82,7 @@ pub fn api_request(
     body: Option<&Value>,
     timeout_secs: u64,
 ) -> Result<Option<Value>, String> {
-    let url = format!("{API_BASE}{path}");
-    let agent = build_agent(timeout_secs);
-    let mut req = agent.request(method, &url);
-    let sec = get_secret(paths);
-    if !sec.is_empty() {
-        req = req.set("Authorization", &format!("Bearer {sec}"));
-    }
+    let req = local_request(&build_agent(timeout_secs), paths, method, path);
     let resp = match body {
         Some(v) => req
             .set("Content-Type", "application/json; charset=utf-8")
@@ -175,6 +187,13 @@ pub fn last_delay(proxies: &serde_json::Map<String, Value>, node: &str) -> Optio
     if d > 0 { Some(d) } else { None }
 }
 
+pub fn measure_delay(paths: &Paths, node: &str) -> Result<u64, String> {
+    let encoded = percent_encode(node);
+    let path = format!("/proxies/{encoded}/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=3000");
+    api_get(paths, &path, 5)?["delay"].as_u64().filter(|d| *d > 0)
+        .ok_or_else(|| "ядро не вернуло задержку".into())
+}
+
 pub fn wait_for_api(paths: &Paths) -> bool {
     for _ in 0..10 {
         std::thread::sleep(Duration::from_millis(400));
@@ -276,6 +295,13 @@ pub fn cmd_ping(paths: &Paths, group_arg: &str) -> i32 {
     0
 }
 
+pub fn switch_node(paths: &Paths, group: &str, name: &str) -> Result<(), String> {
+    let path = format!("/proxies/{}", percent_encode(group));
+    api_request(paths, "PUT", &path, Some(&json!({ "name": name })), 4)?;
+    let _ = api_request(paths, "DELETE", "/connections", None, 2);
+    Ok(())
+}
+
 pub fn cmd_use(paths: &Paths, pick_arg: &str, group_arg: &str) -> i32 {
     let root = match api_get(paths, "/proxies", 4) {
         Ok(v) => v,
@@ -294,7 +320,7 @@ pub fn cmd_use(paths: &Paths, pick_arg: &str, group_arg: &str) -> i32 {
         return 1;
     };
     let now = info.get("now").and_then(|v| v.as_str()).unwrap_or("");
-    let mut nodes: Vec<String> = info
+    let nodes: Vec<String> = info
         .get("all")
         .and_then(|v| v.as_array())
         .map(|arr| {
@@ -304,7 +330,6 @@ pub fn cmd_use(paths: &Paths, pick_arg: &str, group_arg: &str) -> i32 {
         })
         .unwrap_or_default();
 
-    crate::nodes::extend(paths, &group, &mut nodes);
     let pick = if pick_arg.is_empty() {
         println!("Группа: {group}");
         for (i, n) in nodes.iter().enumerate() {
@@ -350,7 +375,7 @@ pub fn cmd_use(paths: &Paths, pick_arg: &str, group_arg: &str) -> i32 {
         return 1;
     };
 
-    if let Err(e) = crate::nodes::switch(paths, &group, &chosen) {
+    if let Err(e) = switch_node(paths, &group, &chosen) {
         eprintln!("Не удалось переключить сервер: {e}");
         return 1;
     }

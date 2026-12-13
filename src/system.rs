@@ -43,14 +43,13 @@ pub fn show_help() {
   on [--no-update]            Обновить подписку и запустить VPN (mihomo TUN)
   off                         Остановить VPN
   restart                     Перезапустить VPN (сброс памяти)
-  status                      Статус, сервер, пинг, RAM/CPU (по умолчанию)
+  status [--ping]             Статус и память. --ping измеряет задержку активного узла
   add <URL>                   Добавить или заменить HTTPS-ссылку подписки
   update                      Обновить подписку и перезагрузить конфиг
   ui                          Открыть веб-панель (с автоподстановкой токена)
 
 Управление в терминале:
-  nodes [lazy|all|status]     Загружать выбранные серверы или весь список
-  ping [группа]               Пинг загруженных серверов (от быстрого к медленному)
+  ping [группа]               Пинг серверов группы (от быстрого к медленному)
   use [номер|имя] [группа]    Переключить сервер прямо в консоли
   mode [rule|global|direct]   Показать или переключить режим (сохраняется)
   trace [N]                   Последние N соединений (домен -> правило -> маршрут)
@@ -101,23 +100,69 @@ pub fn is_mihomo_running() -> bool {
     }
 }
 
+#[cfg(unix)]
+fn process_memory() -> Option<(i32, f64)> {
+    let out = Command::new("ps").args(["-A", "-o", "pid=,rss=,comm="]).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let pid = parts.next()?.parse().ok()?;
+        let rss_kib: f64 = parts.next()?.parse().ok()?;
+        let comm = parts.next()?;
+        (comm == "mihomo" || comm.ends_with("/mihomo")).then_some((pid, rss_kib / 1024.0))
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_top_memory(output: &str, pid: i32) -> Option<String> {
+    output.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        if fields.next()?.parse::<i32>().ok()? != pid {
+            return None;
+        }
+        let value = fields.next()?.trim_end_matches(['+', '-']);
+        let unit = match value.chars().last()? {
+            'K' => "КиБ",
+            'M' => "МиБ",
+            'G' => "ГиБ",
+            'B' => "Б",
+            _ => return None,
+        };
+        let number = &value[..value.len() - 1];
+        number.parse::<f64>().ok()?;
+        Some(format!("{number} {unit}"))
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn mac_memory(pid: i32) -> Option<String> {
+    // macOS top can read MEM for the root-owned service without elevation.
+    let out = Command::new("/usr/bin/top")
+        .args(["-l", "1", "-pid", &pid.to_string(), "-stats", "pid,mem"])
+        .output().ok()?;
+    parse_top_memory(&String::from_utf8_lossy(&out.stdout), pid)
+}
+
+fn memory_label() -> String {
+    #[cfg(unix)]
+    if let Some((_pid, rss)) = process_memory() {
+        #[cfg(target_os = "macos")]
+        if let Some(footprint) = mac_memory(_pid) {
+            return format!(" | Память macOS: {footprint} | RSS: {rss:.1} МиБ");
+        }
+        return format!(" | RSS: {rss:.1} МиБ");
+    }
+    #[cfg(windows)]
+    if let Some(mb) = mihomo_ram_mb() {
+        return format!(" | Рабочий набор: {mb:.1} МиБ");
+    }
+    String::new()
+}
+
+// Keep the existing reload threshold based on RSS, independent of status formatting.
 pub fn mihomo_ram_mb() -> Option<f64> {
     #[cfg(unix)]
     {
-        let out = Command::new("ps")
-            .args(["-A", "-o", "rss=,comm="])
-            .output()
-            .ok()?;
-        let text = String::from_utf8(out.stdout).ok()?;
-        for line in text.lines() {
-            let mut parts = line.split_whitespace();
-            let rss_kb: f64 = parts.next()?.parse().ok()?;
-            let comm = parts.next().unwrap_or("");
-            if comm == "mihomo" || comm.ends_with("/mihomo") {
-                return Some(rss_kb / 1024.0);
-            }
-        }
-        None
+        process_memory().map(|(_, rss)| rss)
     }
 
     #[cfg(windows)]
@@ -381,7 +426,7 @@ pub fn cmd_restart(paths: &Paths) -> i32 {
     cmd_on(paths, true)
 }
 
-pub fn cmd_status(paths: &Paths) -> i32 {
+pub fn cmd_status(paths: &Paths, measure: bool) -> i32 {
     let preset = get_preset(paths);
     let saved_mode = get_mode(paths);
 
@@ -392,35 +437,50 @@ pub fn cmd_status(paths: &Paths) -> i32 {
         return 0;
     }
 
-    let ram_str = mihomo_ram_mb()
-        .map(|mb| format!(" | RAM: {mb:.1} MB"))
-        .unwrap_or_default();
+    let ram_str = memory_label();
     println!("Статус: ВКЛЮЧЁН (mihomo){ram_str}");
 
-    match api_get(paths, "/configs", 2) {
+    let mode = match api_get(paths, "/configs", 2) {
         Ok(cfg) => {
             let mode = cfg.get("mode").and_then(|v| v.as_str()).unwrap_or(&saved_mode);
             println!("Пресет: {preset} | Режим: {mode}");
+            mode.to_owned()
         }
         Err(_) => {
             println!("Пресет: {preset} | API недоступен ({API_BASE})");
             show_update_hint(paths);
             return 0;
         }
-    }
+    };
 
     if let Ok(root) = api_get(paths, "/proxies", 2) {
         if let Some(proxies) = root.get("proxies").and_then(|v| v.as_object()) {
-            let group = resolve_group_name(proxies, "");
+            let group = match mode.as_str() {
+                "direct" => "DIRECT".to_owned(),
+                "global" => "GLOBAL".to_owned(),
+                _ => resolve_group_name(proxies, ""),
+            };
             let chain = resolve_active_chain(proxies, &group);
-            if !chain.is_empty() {
-                let leaf = chain.last().unwrap();
-                let ping = match last_delay(proxies, leaf) {
-                    Some(d) => format!("{d} ms"),
-                    None => "—".to_string(),
-                };
+            let leaf = chain.last().unwrap_or(&group);
+            if chain.is_empty() {
+                println!("Маршрут: {group}");
+            } else {
                 println!("Сервер ({group}): {}", chain.join(" -> "));
-                println!("Пинг: {ping}");
+            }
+            if matches!(leaf.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP") {
+                println!("Пинг сервера неприменим для {leaf}");
+            } else if measure {
+                match crate::api::measure_delay(paths, leaf) {
+                    Ok(d) => println!("Пинг сейчас: {d} мс"),
+                    Err(e) => {
+                        eprintln!("Не удалось измерить пинг: {e}");
+                        return 1;
+                    }
+                }
+            } else if let Some(d) = last_delay(proxies, leaf) {
+                println!("Последний замер: {d} мс");
+            } else {
+                println!("Нет замера задержки. Проверить: vpn status --ping");
             }
         }
     }
@@ -436,9 +496,7 @@ pub fn cmd_doctor(paths: &Paths) -> i32 {
     println!("=== mihomo-lite doctor (v{VERSION}) ===");
     println!("Конфиг-директория: {}", paths.cfg_dir.display());
     if is_mihomo_running() {
-        let ram = mihomo_ram_mb()
-            .map(|mb| format!(" | RAM {mb:.1} MB"))
-            .unwrap_or_default();
+        let ram = memory_label();
         println!("[OK] Процесс: mihomo запущен{ram}");
     } else {
         println!("[FAIL] Процесс mihomo не запущен (выполните: vpn on)");
@@ -850,4 +908,18 @@ pub fn cmd_uninstall(paths: &Paths) -> i32 {
         println!("mihomo-lite удалён.");
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_top_memory;
+
+    #[test]
+    fn memory_matches_only_the_requested_pid() {
+        let out = "Processes: 500 total\nPID MEM\n111 1G\n12 43M+\n";
+        assert_eq!(parse_top_memory(out, 12).as_deref(), Some("43 МиБ"));
+        assert_eq!(parse_top_memory(out, 111).as_deref(), Some("1 ГиБ"));
+        assert_eq!(parse_top_memory(out, 11), None);
+        assert_eq!(parse_top_memory("12 N/A", 12), None);
+    }
 }
