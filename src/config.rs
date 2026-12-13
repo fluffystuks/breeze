@@ -235,9 +235,10 @@ tun:
   stack: mixed
   dns-hijack:
     - any:53
+    - tcp://any:53
   auto-route: true
   auto-detect-interface: true
-  strict-route: false
+  strict-route: true
 {PRESET_DNS_YAML}sniffer:
   enable: true
   override-destination: true
@@ -305,22 +306,7 @@ fn normalize_single_yaml_doc(raw: &str) -> Result<String, String> {
     Ok(out)
 }
 
-fn is_yaml_key(line: &str, key: &str) -> bool {
-    let (name, _) = match line.split_once(':') {
-        Some(parts) => parts,
-        None => return false,
-    };
-    let name = name.trim_end_matches([' ', '\t']);
-    name == key
-        || name.strip_prefix('"').and_then(|name| name.strip_suffix('"')) == Some(key)
-        || name.strip_prefix('\'').and_then(|name| name.strip_suffix('\'')) == Some(key)
-}
-
-fn is_tun_key(line: &str) -> bool {
-    is_yaml_key(line, "tun")
-}
-
-fn append_extra_block(out: &mut String, api_secret: &str, saved_mode: &str, has_mode: bool, has_sniffer: bool) {
+fn append_extra_block(out: &mut String, api_secret: &str, saved_mode: &str, has_sniffer: bool) {
     out.push_str(&format!("secret: \"{api_secret}\"\n"));
     out.push_str("external-controller-unix: \"\"\n");
     out.push_str("external-controller-pipe: \"\"\n");
@@ -334,9 +320,7 @@ fn append_extra_block(out: &mut String, api_secret: &str, saved_mode: &str, has_
     out.push_str("external-ui-url: \"https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip\"\n");
     out.push_str("find-process-mode: off\n");
     out.push_str("geodata-loader: memconservative\n");
-    if !has_mode {
-        out.push_str(&format!("mode: {saved_mode}\n"));
-    }
+    out.push_str(&format!("mode: {saved_mode}\n"));
     if !has_sniffer {
         out.push_str(
             "sniffer:\n  enable: true\n  override-destination: true\n  sniff:\n    TLS:\n      ports: [443, 8443]\n    HTTP:\n      ports: [80, 8080-8880]\n    QUIC:\n      ports: [443, 8443]\n",
@@ -352,147 +336,66 @@ pub fn transform_clash_yaml(
 ) -> Result<String, String> {
     let norm = normalize_single_yaml_doc(raw)?;
 
-    let has_ec = norm.lines().any(|l| l.starts_with("external-controller:"));
-    let has_sniffer = norm.lines().any(|l| l.starts_with("sniffer:"));
-    let has_mode = norm.lines().any(|l| l.starts_with("mode:"));
-    let has_tun = norm.lines().any(is_tun_key);
-    let has_ru = norm.contains("DOMAIN-SUFFIX,ru,");
-    let ru_target = if norm.contains("name: Российские сайты") {
-        "Российские сайты"
-    } else {
-        "DIRECT"
-    };
-    let strip_sections = preset == "smart-ru" || preset == "smart-ru-lite" || preset == "custom";
+    use serde_yaml_ng::Value;
+    let invalid = |_| "Некорректная YAML-подписка";
+    let mut doc: Value = serde_yaml_ng::from_str(&norm).map_err(invalid)?;
+    doc.apply_merge().map_err(invalid)?;
+    let root = doc.as_mapping_mut().ok_or("Ожидается YAML-словарь")?;
+    let strip_sections = preset != "provider";
 
-    let mut out = String::with_capacity(norm.len() + 2048);
-    if !has_ec {
-        out.push_str("external-controller: 127.0.0.1:9090\n");
-        append_extra_block(&mut out, api_secret, saved_mode, has_mode, has_sniffer);
+    // Only import outbound settings. Never inherit listeners, controller, UI or routes.
+    root.retain(|key, _| match key.as_str() {
+        Some("proxies" | "proxy-providers" | "proxy-groups" | "rule-providers"
+            | "rules" | "sub-rules" | "dns" | "hosts" | "profile" | "sniffer"
+            | "unified-delay" | "tcp-concurrent" | "log-level" | "global-client-fingerprint") => true,
+        _ => false,
+    });
+    if strip_sections {
+        for key in ["proxy-groups", "rule-providers", "rules", "sub-rules", "dns"] {
+            root.remove(key);
+        }
     }
-
-    let mut in_sniffer = false;
-    let mut in_skip = false;
-    let mut in_cors = false;
-    let mut sniffer_done = false;
-    let mut ec_done = false;
-    let mut ru_done = false;
-
-    for line in norm.lines() {
-        if strip_sections
-            && ["proxy-groups", "rule-providers", "rules", "dns"]
-                .iter()
-                .any(|key| is_yaml_key(line, key))
-        {
-            in_skip = true;
-            in_cors = false;
-            in_sniffer = false;
-            continue;
+    if let Some(dns) = root.get_mut("dns") {
+        let dns = dns.as_mapping_mut().ok_or("Некорректный раздел dns")?;
+        dns.remove("listen");
+        dns.insert("ipv6".into(), false.into());
+    }
+    if let Some(sniffer) = root.get_mut("sniffer") {
+        sniffer.as_mapping_mut().ok_or("Некорректный раздел sniffer")?
+            .insert("enable".into(), true.into());
+    }
+    for key in ["unified-delay", "tcp-concurrent"] {
+        if let Some(value) = root.get_mut(key) {
+            *value = false.into();
         }
-        if line.starts_with("external-controller-cors:")
-            || line.starts_with("external-controller-unix:")
-            || line.starts_with("external-controller-pipe:")
-            || line.starts_with("external-controller-tls:")
-        {
-            in_cors = true;
-            in_skip = false;
-            in_sniffer = false;
-            continue;
-        }
-
-        let is_top_level = !line.is_empty()
-            && !line.starts_with(' ')
-            && !line.starts_with('\t')
-            && !line.starts_with('#')
-            && !(line == "-" || line.starts_with("- ") || line.starts_with("-\t"));
-        if is_top_level {
-            in_skip = false;
-            in_cors = false;
-            in_sniffer = false;
-        }
-
-        if in_skip || in_cors {
-            continue;
-        }
-
-        if line.starts_with("external-ui:")
-            || line.starts_with("external-ui-url:")
-            || line.starts_with("find-process-mode:")
-            || line.starts_with("geodata-loader:")
-            || line.starts_with("secret:")
-        {
-            continue;
-        }
-
-        if line.starts_with("mode:") {
-            out.push_str(&format!("mode: {saved_mode}\n"));
-            continue;
-        }
-        if line.starts_with("unified-delay:") {
-            out.push_str("unified-delay: false\n");
-            continue;
-        }
-        if line.starts_with("log-level:") {
-            out.push_str("log-level: error\n");
-            continue;
-        }
-        if line.starts_with("tcp-concurrent:") {
-            out.push_str("tcp-concurrent: false\n");
-            continue;
-        }
-        if line.starts_with("external-controller:") && !ec_done {
-            out.push_str("external-controller: 127.0.0.1:9090\n");
-            append_extra_block(&mut out, api_secret, saved_mode, has_mode, has_sniffer);
-            ec_done = true;
-            continue;
-        }
-        if is_tun_key(line) {
-            if let Some(colon) = line.find(':') {
-                out.push_str("x-mihomo-lite-subscription-tun: &mihomo_lite_subscription_tun");
-                out.push_str(&line[colon + 1..]);
-                out.push('\n');
+    }
+    root.insert("log-level".into(), "error".into());
+    let rules = root.remove("rules");
+    let mut out = String::from("mixed-port: 7890\nallow-lan: false\nbind-address: 127.0.0.1\nipv6: false\nexternal-controller: 127.0.0.1:9090\n");
+    append_extra_block(&mut out, api_secret, saved_mode, root.contains_key("sniffer"));
+    out.push_str(&serde_yaml_ng::to_string(root).map_err(invalid)?);
+    if let Some(mut rules) = rules {
+        let list = rules.as_sequence_mut().ok_or("Некорректный раздел rules")?;
+        if !list.iter().any(|r| r.as_str().is_some_and(|s| s.starts_with("DOMAIN-SUFFIX,ru,"))) {
+            if let Some(i) = list.iter().position(|r| r.as_str().is_some_and(|s| s.starts_with("MATCH,"))) {
+                let target = if root.get("proxy-groups").and_then(Value::as_sequence)
+                    .is_some_and(|groups| groups.iter().any(|g| g["name"] == "Российские сайты")) {
+                    "Российские сайты"
+                } else {
+                    "DIRECT"
+                };
+                list.splice(i..i, ["ru", "su", "xn--p1ai"].map(|tld|
+                    Value::String(format!("DOMAIN-SUFFIX,{tld},{target}"))));
             }
-            continue;
         }
-        if line.starts_with("sniffer:") {
-            in_sniffer = true;
+        out.push_str("rules:\n");
+        for line in serde_yaml_ng::to_string(list).map_err(invalid)?.lines() {
+            out.push_str("  ");
             out.push_str(line);
             out.push('\n');
-            continue;
         }
-        if in_sniffer && !sniffer_done && line.trim_start().starts_with("enable:") {
-            let indent_len = line.len() - line.trim_start().len();
-            out.push_str(&line[..indent_len]);
-            out.push_str("enable: true\n");
-            sniffer_done = true;
-            continue;
-        }
-        if !strip_sections
-            && !has_ru
-            && !ru_done
-            && line.trim_start().starts_with("- MATCH,")
-        {
-            out.push_str(&format!("  - DOMAIN-SUFFIX,ru,{ru_target}\n"));
-            out.push_str(&format!("  - DOMAIN-SUFFIX,su,{ru_target}\n"));
-            out.push_str(&format!("  - DOMAIN-SUFFIX,xn--p1ai,{ru_target}\n"));
-            ru_done = true;
-            out.push_str(line);
-            out.push('\n');
-            continue;
-        }
-
-        out.push_str(line);
-        out.push('\n');
     }
-
-    out.push_str("tun:\n");
-    if has_tun {
-        out.push_str("  <<: *mihomo_lite_subscription_tun\n");
-    }
-    out.push_str("  enable: true\n");
-    out.push_str("  auto-route: true\n");
-    if !has_tun {
-        out.push_str("  auto-detect-interface: true\n");
-    }
+    out.push_str("tun:\n  enable: true\n  auto-route: true\n  auto-detect-interface: true\n  strict-route: true\n  dns-hijack: [any:53, tcp://any:53]\n");
 
     if strip_sections {
         out.push_str(PRESET_DNS_YAML);
@@ -800,6 +703,35 @@ mod tests {
 
         let out = transform_clash_yaml(input, "rule", "test", "provider").unwrap();
         assert!(out.contains("rule-set:category-ru,ru-apps"));
+    }
+
+    #[test]
+    fn subscription_cannot_publish_services_or_override_tun() {
+        let raw = r#"
+defaults: &defaults {allow-lan: true, mixed-port: 9999, bind-address: "*"}
+<<: *defaults
+proxies: []
+"external-controller": 0.0.0.0:9091
+'secret': remote
+listeners: [{type: http, port: 8080}]
+tun: {auto-route: false, dns-hijack: []}
+dns: {listen: '0.0.0.0:53', ipv6: true}
+rules: [MATCH]
+"#;
+        for preset in ["provider", "smart-ru", "smart-ru-lite", "custom"] {
+            let out = transform_clash_yaml(raw, "rule", "local", preset).unwrap();
+            let cfg: serde_yaml_ng::Value = serde_yaml_ng::from_str(&out).unwrap();
+            assert_eq!(cfg["external-controller"], "127.0.0.1:9090");
+            assert_eq!(cfg["secret"], "local");
+            assert_eq!(cfg["mixed-port"], 7890);
+            assert_eq!(cfg["allow-lan"], false);
+            assert!(cfg["listeners"].is_null() && cfg["dns"]["listen"].is_null());
+            assert_eq!(cfg["dns"]["ipv6"], false);
+            assert_eq!(cfg["tun"]["auto-route"], true);
+            assert_eq!(cfg["tun"]["strict-route"], true);
+            assert_eq!(cfg["tun"]["dns-hijack"][1], "tcp://any:53");
+        }
+        assert!(transform_clash_yaml("proxies: []\nproxies: []", "rule", "s", "provider").is_err());
     }
 
     #[test]

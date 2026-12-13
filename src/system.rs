@@ -255,7 +255,11 @@ fn mac_service(start: bool, paths: &Paths) -> bool {
     let mut cmd = Command::new("sudo");
     if paths.mihomo_bin == std::path::Path::new(crate::paths::MAC_CORE) {
         if start {
-            cmd.args(["launchctl", "bootstrap", "system", MAC_SERVICE]);
+            // After a crash the job can still be registered with launchd.
+            return cmd.args(["launchctl", "bootstrap", "system", MAC_SERVICE])
+                .status().is_ok_and(|s| s.success())
+                || Command::new("sudo").args(["launchctl", "kickstart", "system/io.mihomo-lite.core"])
+                    .status().is_ok_and(|s| s.success());
         } else {
             cmd.args(["launchctl", "bootout", "system/io.mihomo-lite.core"]);
         }
@@ -612,18 +616,20 @@ pub fn cmd_autostart(paths: &Paths, arg: &str) -> i32 {
         }
         match sub {
             "on" => {
+                if !mac_service(true, paths) {
+                    eprintln!("Не удалось изменить автозапуск mihomo");
+                    return 1;
+                }
                 let _ = fs::remove_file(paths.cfg_dir.join("autostart.off"));
-                let _ = Command::new("sudo")
-                    .args(["brew", "services", "start", "mihomo"])
-                    .status();
                 println!("Автозапуск VPN включён (brew services)");
                 0
             }
             "off" => {
+                if !mac_service(false, paths) {
+                    eprintln!("Не удалось изменить автозапуск mihomo");
+                    return 1;
+                }
                 let _ = write_utf8_file(&paths.cfg_dir.join("autostart.off"), "");
-                let _ = Command::new("sudo")
-                    .args(["brew", "services", "stop", "mihomo"])
-                    .status();
                 println!("Автозапуск VPN выключен");
                 0
             }
@@ -646,12 +652,20 @@ pub fn cmd_autostart(paths: &Paths, arg: &str) -> i32 {
     {
         match sub {
             "on" => {
-                let _ = Command::new("sudo").args(["systemctl", "enable", "mihomo"]).status();
+                if !Command::new("sudo").args(["systemctl", "enable", "mihomo"]).status()
+                    .is_ok_and(|s| s.success()) {
+                    eprintln!("Не удалось изменить автозапуск mihomo");
+                    return 1;
+                }
                 println!("Автозапуск VPN включён (systemd)");
                 0
             }
             "off" => {
-                let _ = Command::new("sudo").args(["systemctl", "disable", "mihomo"]).status();
+                if !Command::new("sudo").args(["systemctl", "disable", "mihomo"]).status()
+                    .is_ok_and(|s| s.success()) {
+                    eprintln!("Не удалось изменить автозапуск mihomo");
+                    return 1;
+                }
                 println!("Автозапуск VPN выключен");
                 0
             }
@@ -1627,6 +1641,47 @@ pub fn cmd_upgrade(paths: &Paths, target: &str) -> i32 {
     }
 }
 
+#[cfg(unix)]
+fn remove_unix_client() -> io::Result<()> {
+    let home = env::var_os("HOME").map(PathBuf::from).ok_or_else(|| io::Error::other("Нет HOME"))?;
+    let exe = env::current_exe()?;
+    #[cfg(target_os = "macos")]
+    let installed = home.join(".local/bin/vpn");
+    #[cfg(target_os = "linux")]
+    let installed = PathBuf::from("/usr/local/bin/vpn");
+    if exe != installed {
+        return Ok(());
+    }
+    for (profile, shell) in [(".bashrc", "bash"), (".zshrc", "zsh")] {
+        let path = home.join(profile);
+        if !path.try_exists()? {
+            continue;
+        }
+        let text = fs::read_to_string(&path)?;
+        let line = format!(r#"eval "$(vpn completions {shell})""#);
+        let cleaned: String = text.split_inclusive('\n').filter(|l| l.trim_end() != line).collect();
+        if cleaned != text {
+            fs::write(path, cleaned)?;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let unit = "/etc/systemd/system/mihomo.service";
+        if fs::read_to_string(unit)?.lines().any(|line| line == "# Installed by mihomo-lite") {
+            if !Command::new("sudo").args(["rm", "-f", unit]).status()?.success()
+                || !Command::new("sudo").args(["systemctl", "daemon-reload"]).status()?.success() {
+                return Err(io::Error::other("Не удалось удалить службу"));
+            }
+        }
+        if !Command::new("sudo").args(["rm", "-f", "/usr/local/bin/vpn"]).status()?.success() {
+            return Err(io::Error::other("Не удалось удалить vpn"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    fs::remove_file(exe)?;
+    Ok(())
+}
+
 pub fn cmd_uninstall(paths: &Paths) -> i32 {
     print!(
         "Удалить mihomo-lite (автозапуск и конфиги в {})? [y/N]: ",
@@ -1645,8 +1700,13 @@ pub fn cmd_uninstall(paths: &Paths) -> i32 {
     if cmd_off(paths) != 0 {
         return 1;
     }
-    stop_tray();
-    let tray = cmd_tray(paths, &["autostart".to_string(), "off".to_string()]);
+    #[cfg(target_os = "linux")]
+    let tray = 0;
+    #[cfg(not(target_os = "linux"))]
+    let tray = {
+        stop_tray();
+        cmd_tray(paths, &["autostart".to_string(), "off".to_string()])
+    };
     let update = cmd_autoupdate(paths, &["off".to_string()]);
     let autostart = cmd_autostart(paths, "off");
     if tray != 0 || update != 0 || autostart != 0 {
@@ -1713,10 +1773,18 @@ pub fn cmd_uninstall(paths: &Paths) -> i32 {
     #[cfg(not(windows))]
     {
         if let Err(e) = fs::remove_dir_all(&paths.cfg_dir) {
-            if e.kind() != io::ErrorKind::NotFound {
+            // The user owns the contents, but /etc itself belongs to root.
+            let removed = e.kind() == io::ErrorKind::PermissionDenied
+                && matches!(paths.cfg_dir.to_str(), Some("/etc/mihomo" | "/opt/homebrew/etc/mihomo" | "/usr/local/etc/mihomo"))
+                && Command::new("sudo").arg("rmdir").arg(&paths.cfg_dir).status().is_ok_and(|s| s.success());
+            if !removed && e.kind() != io::ErrorKind::NotFound {
                 eprintln!("Не удалось удалить {}: {e}", paths.cfg_dir.display());
                 return 1;
             }
+        }
+        if let Err(e) = remove_unix_client() {
+            eprintln!("Не удалось завершить удаление: {e}");
+            return 1;
         }
         println!("mihomo-lite удалён.");
     }

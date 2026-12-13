@@ -87,6 +87,7 @@ elif [ "$OS" = "Linux" ]; then
   fi
 
   sudo tee /etc/systemd/system/mihomo.service >/dev/null <<EOF
+# Installed by mihomo-lite
 [Unit]
 Description=mihomo daemon
 After=network-online.target
