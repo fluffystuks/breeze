@@ -232,9 +232,16 @@ pub fn open_web_ui(paths: &Paths) -> i32 {
         .spawn();
 
     #[cfg(target_os = "windows")]
-    let _ = Command::new("cmd")
-        .args(["/C", "start", "", &url])
-        .status();
+    {
+        let script = format!("$ErrorActionPreference = 'Stop'; Start-Process -FilePath '{url}'");
+        let result = Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", &script])
+            .status();
+        if !result.is_ok_and(|s| s.success()) {
+            eprintln!("Не удалось открыть веб-панель VPN");
+            return 1;
+        }
+    }
 
     0
 }
@@ -663,18 +670,33 @@ pub fn cmd_autostart(paths: &Paths, arg: &str) -> i32 {
         let task = "mihomo-lite-autostart";
         match sub {
             "on" => {
+                use base64::Engine;
+
                 let bin = paths.mihomo_bin.to_string_lossy().replace('\'', "''");
                 let dir = paths.cfg_dir.to_string_lossy().replace('\'', "''");
                 let ps = format!(
-                    "$a = New-ScheduledTaskAction -Execute '{bin}' -Argument '-d \"{dir}\"' -WorkingDirectory '{dir}'; \
+                    "$ErrorActionPreference = 'Stop'; \
+                     $a = New-ScheduledTaskAction -Execute '{bin}' -Argument '-d \"{dir}\"' -WorkingDirectory '{dir}'; \
                      $t = New-ScheduledTaskTrigger -AtLogOn; $t.Delay = 'PT5S'; \
                      $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero); \
                      $p = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Highest; \
                      Register-ScheduledTask -TaskName '{task}' -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null"
                 );
-                let _ = Command::new("powershell.exe")
-                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &format!("Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command \"{ps}\"'")])
+                let script_bytes: Vec<u8> = ps.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                let encoded = base64::engine::general_purpose::STANDARD.encode(script_bytes);
+                let elevate = format!(
+                    "$ErrorActionPreference = 'Stop'; \
+                     $p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru \
+                     -ArgumentList '-NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}'; \
+                     exit $p.ExitCode"
+                );
+                let result = Command::new("powershell.exe")
+                    .args(["-NoProfile", "-Command", &elevate])
                     .status();
+                if !result.is_ok_and(|s| s.success()) {
+                    eprintln!("Не удалось включить автозапуск VPN");
+                    return 1;
+                }
                 println!("Автозапуск VPN включён");
                 0
             }
