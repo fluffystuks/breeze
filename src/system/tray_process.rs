@@ -261,7 +261,7 @@ mod tests {
         let temp = crate::paths::PrivateDir::new(&env::temp_dir()).unwrap();
         let paths = Paths { cfg_dir: temp.0.clone(), mihomo_bin: PathBuf::new() };
         let launcher = install_launcher(&paths).unwrap();
-        let pe = fs::read(&launcher).unwrap();
+        let pe = std::fs::read(&launcher).unwrap();
         let header = u32::from_le_bytes(pe[60..64].try_into().unwrap()) as usize;
         assert_eq!(&pe[header + 92..header + 94], &2u16.to_le_bytes());
         assert!(!Command::new(launcher).status().unwrap().success());
