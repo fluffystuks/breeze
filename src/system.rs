@@ -237,6 +237,26 @@ pub fn open_web_ui(paths: &Paths) -> i32 {
     0
 }
 
+#[cfg(target_os = "macos")]
+const MAC_SERVICE: &str = "/Library/PrivilegedHelperTools/mihomo-lite/service.plist";
+#[cfg(target_os = "macos")]
+const MAC_AUTOSTART: &str = "/Library/LaunchDaemons/io.mihomo-lite.core.plist";
+
+#[cfg(target_os = "macos")]
+fn mac_service(start: bool, paths: &Paths) -> bool {
+    let mut cmd = Command::new("sudo");
+    if paths.mihomo_bin == std::path::Path::new(crate::paths::MAC_CORE) {
+        if start {
+            cmd.args(["launchctl", "bootstrap", "system", MAC_SERVICE]);
+        } else {
+            cmd.args(["launchctl", "bootout", "system/io.mihomo-lite.core"]);
+        }
+    } else {
+        cmd.args(["brew", "services", if start { "start" } else { "stop" }, "mihomo"]);
+    }
+    cmd.status().is_ok_and(|s| s.success())
+}
+
 pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
     if !no_update && paths.subscription_url().exists() {
         if let Err(e) = update_cfg(paths, None, None, Some(5)) {
@@ -263,18 +283,12 @@ pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
             println!("VPN уже запущен");
             return 0;
         }
-        let status = Command::new("sudo")
-            .args(["brew", "services", "start", "mihomo"])
-            .status();
-        match status {
-            Ok(s) if s.success() => {
-                println!("VPN включён (mihomo TUN)");
-                0
-            }
-            _ => {
-                eprintln!("Не удалось запустить mihomo через brew services");
-                1
-            }
+        if mac_service(true, paths) {
+            println!("VPN включён (mihomo TUN)");
+            0
+        } else {
+            eprintln!("Не удалось запустить службу mihomo");
+            1
         }
     }
 
@@ -325,14 +339,10 @@ pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
 pub fn cmd_off(_paths: &Paths) -> i32 {
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("sudo")
-            .args(["brew", "services", "stop", "mihomo"])
-            .status();
-        let _ = Command::new("sudo")
-            .args(["pkill", "-x", "mihomo"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        if !mac_service(false, _paths) && is_mihomo_running() {
+            eprintln!("Не удалось остановить службу mihomo");
+            return 1;
+        }
         println!("VPN выключен");
         0
     }
@@ -556,6 +566,21 @@ pub fn cmd_autostart(paths: &Paths, arg: &str) -> i32 {
     let sub = if arg.is_empty() { "status" } else { arg };
     #[cfg(target_os = "macos")]
     {
+        if paths.mihomo_bin == std::path::Path::new(crate::paths::MAC_CORE) {
+            let result = match sub {
+                "on" => Command::new("sudo")
+                    .args(["install", "-o", "root", "-g", "wheel", "-m", "644", MAC_SERVICE, MAC_AUTOSTART])
+                    .status(),
+                "off" => Command::new("sudo").args(["rm", "-f", MAC_AUTOSTART]).status(),
+                "status" => {
+                    let enabled = std::path::Path::new(MAC_AUTOSTART).exists();
+                    println!("Автозапуск VPN: {}", if enabled { "включён" } else { "выключен" });
+                    return 0;
+                }
+                _ => return 1,
+            };
+            return if result.is_ok_and(|s| s.success()) { 0 } else { 1 };
+        }
         match sub {
             "on" => {
                 let _ = fs::remove_file(paths.cfg_dir.join("autostart.off"));
@@ -998,7 +1023,7 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
     }
 
     let asset = release_asset_name();
-    let url = format!("https://github.com/{GITHUB_REPO}/releases/latest/download/{asset}");
+    let url = format!("https://github.com/{GITHUB_REPO}/releases/download/rust-build/{asset}");
     println!("Скачиваю mihomo-lite v{remote} ({asset})...");
 
     let agent = ureq::AgentBuilder::new()
@@ -1067,16 +1092,12 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
 pub fn upgrade_core(paths: &Paths) -> i32 {
     #[cfg(target_os = "macos")]
     {
-        let _ = paths;
-        let status = Command::new("brew").args(["upgrade", "mihomo"]).status();
-        return if status.map(|s| s.success()).unwrap_or(false) {
-            0
-        } else {
-            1
-        };
+        if paths.mihomo_bin != std::path::Path::new(crate::paths::MAC_CORE) {
+            let status = Command::new("brew").args(["upgrade", "mihomo"]).status();
+            return i32::from(!status.is_ok_and(|s| s.success()));
+        }
     }
 
-    #[cfg(not(target_os = "macos"))]
     {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
@@ -1116,6 +1137,10 @@ pub fn upgrade_core(paths: &Paths) -> i32 {
             }
         }
 
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        let asset_name = format!("mihomo-darwin-amd64-compatible-{tag}.gz");
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let asset_name = format!("mihomo-darwin-arm64-{tag}.gz");
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let asset_name = format!("mihomo-linux-amd64-compatible-{tag}.gz");
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1165,7 +1190,7 @@ pub fn upgrade_core(paths: &Paths) -> i32 {
             std::thread::sleep(Duration::from_millis(500));
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             let tmp_bin = env::temp_dir().join("mihomo.new");
             let gz_ok = Command::new("gzip")
@@ -1176,7 +1201,8 @@ pub fn upgrade_core(paths: &Paths) -> i32 {
                 .map(|s| s.success())
                 .unwrap_or(false);
             let _ = fs::remove_file(&tmp_archive);
-            if !gz_ok {
+            use std::os::unix::fs::PermissionsExt;
+            if !gz_ok || fs::set_permissions(&tmp_bin, fs::Permissions::from_mode(0o755)).is_err() {
                 eprintln!("Ошибка распаковки {asset_name}");
                 let _ = fs::remove_file(&tmp_bin);
                 return 1;
@@ -1193,12 +1219,13 @@ pub fn upgrade_core(paths: &Paths) -> i32 {
                 let _ = fs::remove_file(&tmp_bin);
                 return 1;
             }
-            let _ = Command::new("sudo")
+            let installed = Command::new("sudo")
                 .args(["install", "-m", "755"])
                 .arg(&tmp_bin)
                 .arg(&paths.mihomo_bin)
                 .status();
             let _ = fs::remove_file(&tmp_bin);
+            if !installed.is_ok_and(|s| s.success()) { return 1; }
         }
 
         #[cfg(target_os = "windows")]
@@ -1313,6 +1340,17 @@ pub fn cmd_uninstall(paths: &Paths) -> i32 {
     cmd_tray(paths, &["autostart".to_string(), "off".to_string()]);
     cmd_autoupdate(paths, &["off".to_string()]);
     cmd_autostart(paths, "off");
+
+    #[cfg(target_os = "macos")]
+    if paths.mihomo_bin == std::path::Path::new(crate::paths::MAC_CORE) {
+        let removed = Command::new("sudo")
+            .args(["rm", "-f", MAC_SERVICE, crate::paths::MAC_CORE])
+            .status();
+        if !removed.is_ok_and(|s| s.success()) {
+            eprintln!("Не удалось удалить ядро mihomo");
+            return 1;
+        }
+    }
 
     if paths.cfg_dir.exists() {
         let _ = fs::remove_dir_all(&paths.cfg_dir);

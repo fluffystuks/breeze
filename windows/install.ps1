@@ -1,70 +1,71 @@
-﻿$ErrorActionPreference = "Stop"
+﻿& {
+$ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-
-$RepoDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+$ProgressPreference = 'SilentlyContinue'
 $MihomoDir = Join-Path $env:LOCALAPPDATA "mihomo"
 $BinDir = Join-Path $MihomoDir "bin"
-New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-
-$arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "amd64" }
-$vpnAsset = "mihomo-lite-windows-$arch.exe"
 $vpnExe = Join-Path $BinDir "vpn.exe"
-$dlUrl = "https://github.com/fluffystuks/mihomo-lite/releases/latest/download/$vpnAsset"
-$tmpVpn = Join-Path $env:TEMP $vpnAsset
+$coreExe = Join-Path $MihomoDir "mihomo.exe"
+$cpu = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+switch ($cpu) {
+    "ARM64" {
+        $arch = $coreArch = "arm64"
+        $coreHash = "1c97ca17a867bad9a5052cb3a3e2773c7ae6da814acb662c6047549ed7c243d2"
+    }
+    "AMD64" {
+        $arch = "amd64"
+        $coreArch = "amd64-compatible"
+        $coreHash = "ef7dd4dfd66a3c0f89325b6a69a946ca0962f5419c2e35df70d64647cde5dc6a"
+    }
+    default { throw "Unsupported architecture: $cpu" }
+}
 
-$downloaded = $false
+function Get-VerifiedFile($url, $path, $hash) {
+    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $path
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $hash) {
+        throw "SHA-256 mismatch: $url"
+    }
+}
+
+$base = "https://github.com/fluffystuks/mihomo-lite/releases/download/rust-build"
+$asset = "mihomo-lite-windows-$arch.exe"
+$tmp = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
-    & curl.exe -fsSL $dlUrl -o $tmpVpn
-    if ($LASTEXITCODE -eq 0 -and (Test-Path $tmpVpn)) {
-        Move-Item -Path $tmpVpn -Destination $vpnExe -Force
-        $downloaded = $true
+    Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS.txt" -OutFile "$tmp\sums.txt"
+    $sums = Get-Content -Raw -LiteralPath "$tmp\sums.txt"
+    if ($sums -notmatch "(?m)^([a-f0-9]{64}) +$([regex]::Escape($asset))\r?$") {
+        throw "Missing SHA-256 for $asset"
     }
-} catch {}
-
-if (-not $downloaded) {
-    $cargo = Get-Command cargo -ErrorAction SilentlyContinue
-    if ($cargo -and (Test-Path (Join-Path $RepoDir "Cargo.toml"))) {
-        Write-Host "Релиз на GitHub не найден, собираю vpn.exe локально через cargo..."
-        Push-Location $RepoDir
-        try {
-            & cargo build --release
-            if ($LASTEXITCODE -ne 0) { throw "Ошибка cargo build --release" }
-            Copy-Item -Path (Join-Path $RepoDir "target\release\vpn.exe") -Destination $vpnExe -Force
-        } finally {
-            Pop-Location
-        }
-    } else {
-        Write-Host "Ошибка: не удалось скачать $dlUrl и не найден cargo для локальной сборки." -ForegroundColor Red
-        exit 1
+    Get-VerifiedFile "$base/$asset" "$tmp\vpn.exe" $Matches[1]
+    New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+    if (!(Test-Path -LiteralPath $coreExe) -and !(Get-Command mihomo.exe -ErrorAction SilentlyContinue)) {
+        $url = "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-windows-$coreArch-v1.19.35.zip"
+        Get-VerifiedFile $url "$tmp\core.zip" $coreHash
+        Expand-Archive -LiteralPath "$tmp\core.zip" -DestinationPath "$tmp\core"
+        $core = Get-ChildItem "$tmp\core" -Recurse -Filter 'mihomo*.exe' | Select-Object -First 1
+        if (!$core) { throw "Missing mihomo.exe in archive" }
+        Copy-Item -LiteralPath $core.FullName -Destination $coreExe
     }
+    $tray = Get-CimInstance Win32_Process -Filter "Name='vpn.exe'" | Where-Object {
+        $_.ExecutablePath -eq $vpnExe -and $_.CommandLine -like '*tray run*'
+    }
+    foreach ($process in $tray) { Stop-Process -Id $process.ProcessId -Force }
+    Copy-Item -LiteralPath "$tmp\vpn.exe" -Destination $vpnExe -Force
+    if ($tray) { & $vpnExe tray on }
+} finally {
+    Remove-Item -LiteralPath $tmp -Recurse -Force
 }
-Write-Host "Установлен: $vpnExe" -ForegroundColor Green
 
-# Add %LOCALAPPDATA%\mihomo\bin to user PATH if missing
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-if (-not $userPath) { $userPath = "" }
-$parts = @($userPath -split ";" | Where-Object { $_ })
-if ($parts -notcontains $BinDir) {
-    $newPath = ($parts + $BinDir) -join ";"
-    [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
-    $env:Path = "$BinDir;$env:Path"
-    Write-Host "Добавлен в PATH: $BinDir"
+if (($userPath -split ";") -notcontains $BinDir) {
+    [Environment]::SetEnvironmentVariable("Path", "$BinDir;$userPath", "User")
 }
-
-$ProfileDir = Split-Path -Parent $PROFILE
-New-Item -ItemType Directory -Force -Path $ProfileDir | Out-Null
+if (($env:Path -split ";") -notcontains $BinDir) { $env:Path = "$BinDir;$env:Path" }
 $CompLine = 'Invoke-Expression (& vpn completions powershell | Out-String)'
-if (-not (Test-Path $PROFILE) -or -not (Select-String -Path $PROFILE -Pattern "vpn completions powershell" -Quiet)) {
+if ($PROFILE -and (!(Test-Path $PROFILE) -or !(Select-String -Path $PROFILE -Pattern "vpn completions powershell" -Quiet))) {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $PROFILE) | Out-Null
     [System.IO.File]::AppendAllText($PROFILE, "`r`n$CompLine`r`n", [System.Text.UTF8Encoding]::new($true))
-    Write-Host "Добавлено автодополнение в $PROFILE"
 }
-
-$MihomoExe = Join-Path $MihomoDir "mihomo.exe"
-$MihomoCmd = Get-Command mihomo -ErrorAction SilentlyContinue
-if (-not $MihomoCmd -and -not (Test-Path $MihomoExe)) {
-    & $vpnExe upgrade core
+Write-Host "Installed $vpnExe. Next: vpn add '<URL>', vpn on, vpn tray on"
 }
-
-Write-Host "Готово! Перезапустите PowerShell и выполните:"
-Write-Host "  vpn add <ссылка_на_подписку>"
-Write-Host "  vpn on"

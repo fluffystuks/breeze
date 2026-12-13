@@ -3,7 +3,8 @@ set -euo pipefail
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
-REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
 GITHUB_REPO="fluffystuks/mihomo-lite"
 
 case "$OS:$ARCH" in
@@ -18,19 +19,11 @@ case "$OS:$ARCH" in
 esac
 
 if [ "$OS" = "Darwin" ]; then
-  if [ -d "/opt/homebrew" ]; then
-    MIHOMO_DIR="/opt/homebrew/etc/mihomo"
-    BIN_DIR="/opt/homebrew/bin"
-  else
-    MIHOMO_DIR="/usr/local/etc/mihomo"
-    BIN_DIR="/usr/local/bin"
-  fi
-
-  if ! command -v mihomo >/dev/null 2>&1; then
-    echo "Устанавливаю mihomo через Homebrew..."
-    brew install mihomo
-  fi
-  mkdir -p "$MIHOMO_DIR" "$BIN_DIR"
+  BIN_DIR="$HOME/.local/bin"
+  mkdir -p "$BIN_DIR"
+  MIHOMO_DIR="/usr/local/etc/mihomo"
+  if [ -d /opt/homebrew ]; then MIHOMO_DIR="/opt/homebrew/etc/mihomo"; fi
+  HELPER=/Library/PrivilegedHelperTools/mihomo-lite
 elif [ "$OS" = "Linux" ]; then
   MIHOMO_DIR="/etc/mihomo"
   BIN_DIR="/usr/local/bin"
@@ -107,34 +100,50 @@ EOF
 fi
 
 # Install mihomo-lite binary (vpn)
-TMP_VPN="$(mktemp /tmp/mihomo-lite-vpn.XXXXXX)"
-DL_URL="https://github.com/${GITHUB_REPO}/releases/latest/download/${ASSET}"
-SUMS_URL="https://github.com/${GITHUB_REPO}/releases/latest/download/SHA256SUMS.txt"
-
-if curl -fsSL "$DL_URL" -o "$TMP_VPN" 2>/dev/null; then
-  if EXPECTED_SHA="$(curl -fsSL "$SUMS_URL" 2>/dev/null | awk -v a="$ASSET" '$2 == a {print tolower($1); exit}')" && [ -n "$EXPECTED_SHA" ]; then
-    ACTUAL_SHA=""
-    if command -v sha256sum >/dev/null 2>&1; then
-      ACTUAL_SHA="$(sha256sum "$TMP_VPN" | awk '{print tolower($1)}')"
-    elif command -v shasum >/dev/null 2>&1; then
-      ACTUAL_SHA="$(shasum -a 256 "$TMP_VPN" | awk '{print tolower($1)}')"
-    fi
-    if [ -n "$ACTUAL_SHA" ] && [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-      echo "Ошибка: не совпала контрольная сумма SHA-256 для $ASSET!"
-      rm -f "$TMP_VPN"
-      exit 1
-    fi
+TMP_VPN="$TMP_DIR/vpn"
+BASE="https://github.com/$GITHUB_REPO/releases/download/rust-build"
+curl -fsSL --retry 2 "$BASE/$ASSET" -o "$TMP_VPN"
+curl -fsSL --retry 2 "$BASE/SHA256SUMS.txt" -o "$TMP_DIR/sums"
+EXPECTED_SHA="$(awk -v a="$ASSET" '$2 == a {print $1}' "$TMP_DIR/sums")"
+check_sha() {
+  local actual
+  if command -v sha256sum >/dev/null; then
+    actual="$(sha256sum "$1")"
+  else
+    actual="$(shasum -a 256 "$1")"
   fi
-  chmod +x "$TMP_VPN"
-elif [ -f "$REPO_DIR/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
-  echo "Релиз на GitHub не найден, собираю бинарник локально через cargo..."
-  (cd "$REPO_DIR" && cargo build --release)
-  cp "$REPO_DIR/target/release/vpn" "$TMP_VPN"
-  chmod +x "$TMP_VPN"
-else
-  rm -f "$TMP_VPN"
-  echo "Ошибка: не удалось скачать $DL_URL и не найден cargo для локальной сборки."
-  exit 1
+  [ "${actual%% *}" = "$2" ] || { echo "Ошибка SHA-256: $1" >&2; exit 1; }
+}
+check_sha "$TMP_VPN" "$EXPECTED_SHA"
+
+if [ "$OS" = Darwin ]; then
+  if [ ! -x "$HELPER/mihomo" ] && [ ! -x /opt/homebrew/bin/mihomo ] && [ ! -x /usr/local/bin/mihomo ]; then
+    case "$ARCH" in
+      arm64|aarch64) core=arm64; sha=82964a173f0c8741e22cf361dd9b78da1e8840c02ec0a1af6b5aa849a684aed7 ;;
+      *) core=amd64-compatible; sha=59d6ff6d2e9d38ea5716e430edb400c3492eafb4e9e3eda6b3d933dd5f6f6147 ;;
+    esac
+    curl -fsSL --retry 2 "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-darwin-$core-v1.19.35.gz" -o "$TMP_DIR/core.gz"
+    check_sha "$TMP_DIR/core.gz" "$sha"
+    gzip -dc "$TMP_DIR/core.gz" > "$TMP_DIR/mihomo"
+    cat > "$TMP_DIR/service.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>io.mihomo-lite.core</string>
+<key>ProgramArguments</key><array>
+<string>$HELPER/mihomo</string><string>-d</string><string>$MIHOMO_DIR</string>
+</array>
+<key>RunAtLoad</key><true/>
+</dict></plist>
+EOF
+    plutil -lint "$TMP_DIR/service.plist"
+    sudo mkdir -p "$HELPER"
+    sudo install -o root -g wheel -m 644 "$TMP_DIR/service.plist" "$HELPER/service.plist"
+    sudo install -o root -g wheel -m 755 "$TMP_DIR/mihomo" "$HELPER/mihomo"
+  fi
+  if [ ! -d "$MIHOMO_DIR" ]; then
+    sudo mkdir -p "$MIHOMO_DIR"
+    sudo chown "$(id -u)" "$MIHOMO_DIR"
+  fi
 fi
 
 TARGET_VPN="$BIN_DIR/vpn"
@@ -157,6 +166,9 @@ case "${SHELL:-}" in
     ;;
 esac
 
+if [ "$OS" = Darwin ] && ! grep -qF 'export PATH="$HOME/.local/bin:$PATH"' "$SHELL_RC" 2>/dev/null; then
+  printf '\n%s\n' 'export PATH="$HOME/.local/bin:$PATH"' >> "$SHELL_RC"
+fi
 if ! grep -qF "vpn completions" "$SHELL_RC" 2>/dev/null; then
   printf '\n%s\n' "$COMP_LINE" >> "$SHELL_RC"
   echo "Добавлено автодополнение в $SHELL_RC"

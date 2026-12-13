@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REMOTE_VERSION_URL: &str =
-    "https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/VERSION";
+    "https://raw.githubusercontent.com/fluffystuks/mihomo-lite/rust/VERSION";
 pub const GITHUB_REPO: &str = "fluffystuks/mihomo-lite";
 
 #[derive(Debug, Clone)]
@@ -101,11 +101,19 @@ pub fn detect_cfg_dir() -> PathBuf {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub const MAC_CORE: &str = "/Library/PrivilegedHelperTools/mihomo-lite/mihomo";
+
 pub fn detect_mihomo_bin(cfg_dir: &Path) -> PathBuf {
     #[cfg(target_os = "windows")]
     let bin_name = "mihomo.exe";
     #[cfg(not(target_os = "windows"))]
     let bin_name = "mihomo";
+
+    #[cfg(target_os = "macos")]
+    if Path::new(MAC_CORE).is_file() {
+        return PathBuf::from(MAC_CORE);
+    }
 
     if let Some(found) = find_in_path(bin_name) {
         return found;

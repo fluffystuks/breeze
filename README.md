@@ -3,7 +3,7 @@
 Лёгкий VPN на базе чистого ядра **mihomo** для **macOS**, **Linux** и **Windows** (без тяжёлого GUI на Flutter/Electron), с режимом `TUN`, пресетами правил и управлением прямо из терминала.
 
 ## Что даёт
-* **Единый нативный бинарник (~1.6 MB)** на Rust (`vpn` / `vpn.exe`) со встроенным системным треем — без зависимостей от Python, PowerShell-хоста или Electron/Flutter
+* **Нативный клиент** на Rust (`vpn` / `vpn.exe`) со встроенным системным треем
 * Потребление ~100–130 MB RAM и ~0–1% CPU в простое
 * Полный перехват системного трафика (`TUN`), включая терминал (`Ghostty`, `curl`, `git`, `ssh` и т.д.)
 * Поддержка **Clash YAML** и **V2Ray / Happ / base64** подписок
@@ -11,31 +11,46 @@
 
 ---
 
-## Установка
+## Установка из ветки `rust`
 
-### macOS / Linux
-```bash
-curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/install.sh | bash
-```
-*Или из клонированного репозитория:*
-```bash
-git clone https://github.com/fluffystuks/mihomo-lite.git ~/Developments/mihomo-lite
-cd ~/Developments/mihomo-lite
-chmod +x install.sh && ./install.sh
-```
-*Скрипт установит бинарник `vpn`, скачает последний `mihomo` (через Homebrew на macOS или с GitHub + `systemd` на Linux) и подключит автодополнение.*
+Установщик скачивает готовый клиент с треем из [предварительной сборки rust-build](https://github.com/fluffystuks/mihomo-lite/releases/tag/rust-build) и проверяет SHA-256. На macOS и Windows он также устанавливает ядро mihomo v1.19.35, если его ещё нет. Rust, Git, Python и Homebrew устанавливать не нужно.
 
-### Windows (PowerShell)
-```powershell
-irm https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/windows/install.ps1 | iex
+### macOS (Apple Silicon и Intel)
+
+В Терминале выполните одну команду и введите пароль администратора по запросу.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/rust/install.sh | bash
 ```
-*Или из клонированного репозитория:*
+
+Откройте новую вкладку терминала. Клиент установлен в `~/.local/bin/vpn`. На чистой системе ядром управляет `launchd`. Если mihomo уже установлен через Homebrew, клиент продолжит использовать `brew services`.
+
+### Windows (x64 и ARM64)
+
+В обычном окне PowerShell 5.1 или новее выполните
+
 ```powershell
-git clone https://github.com/fluffystuks/mihomo-lite.git "$HOME\Developments\mihomo-lite"
-cd "$HOME\Developments\mihomo-lite"
-.\windows\install.ps1
+irm https://raw.githubusercontent.com/fluffystuks/mihomo-lite/rust/windows/install.ps1 | iex
 ```
-*Скрипт установит `vpn.exe` в `%LOCALAPPDATA%\mihomo\bin`, добавит его в `PATH`, скачает `mihomo.exe` и подключит автодополнение.*
+
+Команда `vpn` доступна сразу. Клиент находится в `%LOCALAPPDATA%\mihomo\bin`. При включении VPN подтвердите запрос прав администратора для TUN.
+
+### Первый запуск
+
+Замените адрес в кавычках своей ссылкой на подписку. Выберите пресет по подсказке в терминале.
+
+```sh
+vpn add 'https://example.com/subscription'
+vpn on
+vpn status
+vpn tray on
+```
+
+Для запуска иконки при входе в систему выполните `vpn tray autostart on`. Чтобы обновить клиент до свежей сборки ветки, повторите команду установки. Повторно вводить подписку не нужно.
+
+### Linux
+
+На Linux с systemd, curl и gzip используйте ту же команду установки, что и на macOS. Управление доступно через терминал без трея.
 
 ---
 
@@ -91,7 +106,3 @@ cd "$HOME\Developments\mihomo-lite"
 
 * **Защита локального API:** автоматически генерируется случайный токен `api.secret` (`chmod 600`) и отключается сторонний CORS — сайты в браузере не имеют доступа к `127.0.0.1:9090`, а `vpn ui` подставляет токен автоматически.
 * **Лимит устройств у провайдера (HWID):** некоторые VPN-провайдеры привязывают подписку к `x-hwid` устройства — каждая ОС/машина занимает отдельный слот в лимите подписки.
-* **Запуск `vpn on` / `vpn off` на macOS без ввода пароля (по желанию):**
-  ```bash
-  echo "$USER ALL=(ALL) NOPASSWD: /opt/homebrew/bin/brew services * mihomo" | sudo tee /etc/sudoers.d/mihomo-lite && sudo chmod 440 /etc/sudoers.d/mihomo-lite
-  ```
