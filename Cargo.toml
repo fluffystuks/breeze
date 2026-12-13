@@ -1,6 +1,6 @@
 [package]
 name = "mihomo-lite"
-version = "1.0.6"
+version = "1.0.7"
 edition = "2021"
 description = "Lightweight cross-platform mihomo VPN (TUN) client with built-in system tray"
 license = "MIT"

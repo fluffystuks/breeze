@@ -22,7 +22,7 @@
 В Терминале выполните одну команду и введите пароль администратора по запросу.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/v1.0.6/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/v1.0.7/install.sh | bash
 ```
 
 Откройте новую вкладку терминала. Клиент установлен в `~/.local/bin/vpn`. На чистой системе ядром управляет `launchd`. Если mihomo уже установлен через Homebrew, клиент продолжит использовать `brew services`.
@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/v1.0.6/inst
 В обычном окне PowerShell 5.1 или новее выполните
 
 ```powershell
-(irm https://raw.githubusercontent.com/fluffystuks/mihomo-lite/v1.0.6/windows/install.ps1).TrimStart([char]0xFEFF) | iex
+(irm https://raw.githubusercontent.com/fluffystuks/mihomo-lite/v1.0.7/windows/install.ps1).TrimStart([char]0xFEFF) | iex
 ```
 
 Команда `vpn` доступна сразу. Клиент находится в `%LOCALAPPDATA%\mihomo\bin`. При включении VPN подтвердите запрос прав администратора для TUN.

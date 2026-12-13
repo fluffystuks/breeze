@@ -3,6 +3,7 @@ import hashlib
 import http.server
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import threading
@@ -75,7 +76,30 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPReq
     if not windows:
         config += "tun:\n  enable: true\n  auto-route: true\n  route-address: [192.0.2.0/24]\n"
     (cfg / "config.yaml").write_text(config)
+    if os.environ.get("GITHUB_REF_TYPE") == "tag":
+        # Exercise the actual upgrade path against the published preview channel.
+        # Build a lower version without touching release metadata or artifacts.
+        old = Path(os.environ["RUNNER_TEMP"]) / "upgrade-client"
+        old.mkdir()
+        for folder in ["src", "windows"]:
+            shutil.copytree(folder, old / folder)
+        for file in ["Cargo.lock", "build.rs"]:
+            shutil.copy(file, old)
+        version = Path("VERSION").read_text().strip()
+        manifest = Path("Cargo.toml").read_text().replace(f'version = "{version}"', 'version = "0.0.0"', 1)
+        (old / "Cargo.toml").write_text(manifest)
+        target = Path("target").resolve()
+        run("cargo", "build", "--offline", "--features", "preview", "--target-dir", target, cwd=old)
+        previous = target / "debug" / vpn.name
+        if not mac and not windows:
+            run("sudo", "install", "-m", "755", previous, vpn)
+        else:
+            shutil.copy2(previous, vpn)
+        assert b"v0.0.0" in run(vpn, "version", stdout=subprocess.PIPE).stdout
+        run(vpn, "upgrade", "client")
+        assert b"v0.0.0" not in run(vpn, "version", stdout=subprocess.PIPE).stdout
     run(*install)
+    assert hashlib.sha256(vpn.read_bytes()).hexdigest() == digest
     assert (cfg / "config.yaml").read_text() == config
     server.shutdown()
 (asset.parent / "SHA256SUMS.txt").unlink()

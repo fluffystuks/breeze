@@ -55,7 +55,7 @@ for kind in [socket.SOCK_DGRAM, socket.SOCK_STREAM]:
 PY
   route=$(ip -6 route get 2001:db8:2::1 2>&1 || true)
   echo "$mode IPv6 route: $route"
-  if [[ "$route" == *"dev wan"* ]]; then echo "::warning::IPv6 bypass in $mode"; fi
+  if [[ "$route" == *"dev wan"* ]]; then echo "::error::IPv6 bypass in $mode"; exit 1; fi
   kill -KILL "$pid"
   wait "$pid" || true
   pid=
