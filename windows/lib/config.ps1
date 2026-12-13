@@ -5,7 +5,8 @@ function Update-MihomoConfig {
         [string]$MihomoDir,
         [string]$MihomoBin,
         [string]$NewUrl = "",
-        [string]$NewPreset = ""
+        [string]$NewPreset = "",
+        [int]$TimeoutSec = 20
     )
 
     $lock = $null
@@ -15,7 +16,7 @@ function Update-MihomoConfig {
         $lockPath = Join-Path $MihomoDir ".update.lock"
         $lock = [System.IO.File]::Open($lockPath, "OpenOrCreate", "ReadWrite", "None")
         New-Item -ItemType Directory -Path $workDir -ErrorAction Stop | Out-Null
-        return Write-MihomoConfig -MihomoDir $MihomoDir -MihomoBin $MihomoBin -WorkDir $workDir -NewUrl $NewUrl -NewPreset $NewPreset
+        return Write-MihomoConfig -MihomoDir $MihomoDir -MihomoBin $MihomoBin -WorkDir $workDir -NewUrl $NewUrl -NewPreset $NewPreset -TimeoutSec $TimeoutSec
     } catch {
         Write-Host "Ошибка обновления: $_" -ForegroundColor Red
         return $false
@@ -30,7 +31,7 @@ function Update-MihomoConfig {
 }
 
 function Write-MihomoConfig {
-    param([string]$MihomoDir, [string]$MihomoBin, [string]$WorkDir, [string]$NewUrl, [string]$NewPreset)
+    param([string]$MihomoDir, [string]$MihomoBin, [string]$WorkDir, [string]$NewUrl, [string]$NewPreset, [int]$TimeoutSec = 20)
     $UrlFile   = Join-Path $MihomoDir "subscription.url"
     $CfgPath   = Join-Path $MihomoDir "config.yaml"
     $NewCfg    = Join-Path $WorkDir "config.yaml"
@@ -76,14 +77,16 @@ function Write-MihomoConfig {
     )
     $escapedUrl = $Url.Replace('\', '\\').Replace('"', '\"')
     $curlCfgLine = "url = `"$escapedUrl`""
+    $connectTimeout = [Math]::Min($TimeoutSec, 5)
     foreach ($entry in $uaList) {
         if (Test-Path $RawFile) { Remove-Item $RawFile -Force }
-        $curlArgs = @("-q", "-fsSL", "-K", "-", "--proto", "=http,https", "--proto-redir", "=http,https", "-A", $entry.ua, "--max-time", "20", "-o", $RawFile)
+        $curlArgs = @("-q", "-fsSL", "-K", "-", "--proto", "=http,https", "--proto-redir", "=http,https", "-A", $entry.ua, "--connect-timeout", "$connectTimeout", "--max-time", "$TimeoutSec", "-o", $RawFile)
         if ($entry.hwid) {
             $curlArgs += @("-H", "x-hwid: $Hwid", "-H", "x-device-os: Windows", "-H", "x-ver-os: $([System.Environment]::OSVersion.Version.ToString())", "-H", "x-device-model: PC")
         }
         $curlOut = $curlCfgLine | & curl.exe @curlArgs 2>&1
-        if ($LASTEXITCODE -eq 0 -and (Test-Path $RawFile)) {
+        $curlRc = $LASTEXITCODE
+        if ($curlRc -eq 0 -and (Test-Path $RawFile)) {
             $candidate = [System.IO.File]::ReadAllText($RawFile, [System.Text.UTF8Encoding]::new($false))
             $text = $candidate
             if ($candidate -match "proxies:" -or $candidate -match "proxy-providers:") {
@@ -101,6 +104,8 @@ function Write-MihomoConfig {
                     break
                 }
             } catch {}
+        } elseif ($curlRc -in @(6, 7, 28)) {
+            break
         }
     }
     if (Test-Path $RawFile) { Remove-Item $RawFile -Force }

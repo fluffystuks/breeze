@@ -77,7 +77,7 @@ _vpn_help() {
 Использование: vpn <команда>
 
 Основные команды:
-  on                          Запустить VPN (mihomo TUN)
+  on [--no-update]            Обновить подписку и запустить VPN (mihomo TUN)
   off                         Остановить VPN
   restart                     Перезапустить VPN (сброс памяти)
   status                      Статус, сервер, пинг, RAM/CPU (по умолчанию)
@@ -105,15 +105,73 @@ _vpn_help() {
   autostart [on|off|status]            Автозапуск VPN при старте системы
   autoupdate [on [часы]|off|status]    Автообновление подписки (по умолч. раз в 2 ч.)
   tray [on|off|status|autostart]       Иконка в Menu Bar (macOS: статус, пауза, серверы)
-  upgrade                              Обновить бинарник ядра mihomo
+  upgrade [client|core]                Обновить клиент mihomo-lite и ядро mihomo
   uninstall                            Полное удаление сервисов, конфигов и алиаса
   help                                 Показать эту справку
 EOF
 }
 
+_vpn_client_version() {
+  local vf="$_VPN_BASE_DIR/VERSION"
+  if [ -f "$vf" ]; then
+    tr -d ' \t\r\n' < "$vf"
+  else
+    echo "0.0.0"
+  fi
+}
+
+_vpn_version_gt() {
+  local a="${1#v}" b="${2#v}"
+  [ -n "$a" ] && [ -n "$b" ] || return 1
+  local a1 a2 a3 b1 b2 b3
+  IFS='.' read -r a1 a2 a3 <<EOF
+$a
+EOF
+  IFS='.' read -r b1 b2 b3 <<EOF
+$b
+EOF
+  a1="${a1:-0}"; a2="${a2:-0}"; a3="${a3:-0}"
+  b1="${b1:-0}"; b2="${b2:-0}"; b3="${b3:-0}"
+  case "$a1$a2$a3$b1$b2$b3" in
+    *[!0-9]*) return 1 ;;
+  esac
+  if [ "$a1" -ne "$b1" ]; then [ "$a1" -gt "$b1" ]; return $?; fi
+  if [ "$a2" -ne "$b2" ]; then [ "$a2" -gt "$b2" ]; return $?; fi
+  [ "$a3" -gt "$b3" ]
+}
+
+_vpn_client_update_hint() {
+  local cfg_dir="$1"
+  local state_file="$cfg_dir/client-update.state"
+  [ -f "$state_file" ] || return 0
+  local latest cur
+  latest="$(sed -n 's/^latest_version=//p' "$state_file" | head -n1 | tr -d ' \t\r\n')"
+  cur="$(_vpn_client_version)"
+  if [ -n "$latest" ] && _vpn_version_gt "$latest" "$cur"; then
+    echo "Доступно обновление mihomo-lite: v$latest (текущая: v$cur) — выполните: vpn upgrade"
+  fi
+}
+
 _vpn_cmd_on() {
   local os="$1"; shift
   local cfg_dir="$1"; shift
+  local no_update=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --no-update|-n) no_update=1 ;;
+    esac
+    shift
+  done
+  if [ "$no_update" -eq 0 ] && [ -f "$cfg_dir/subscription.url" ]; then
+    if ! VPN_UPDATE_TIMEOUT=5 _vpn_update_cfg "$cfg_dir"; then
+      if [ -f "$cfg_dir/config.yaml" ]; then
+        echo "Предупреждение: не удалось обновить подписку, запускаю с текущим конфигом" >&2
+      else
+        echo "Ошибка: не удалось обновить подписку и локальный конфиг не найден ($cfg_dir/config.yaml)" >&2
+        return 1
+      fi
+    fi
+  fi
   if [ ! -f "$cfg_dir/config.yaml" ]; then
     echo "Ошибка: конфиг не найден ($cfg_dir/config.yaml)"
     echo "Сначала добавьте подписку: vpn add <URL>"
@@ -136,6 +194,7 @@ _vpn_cmd_on() {
       if printf '%s' "$tun_json" | grep -qE '"enable"[[:space:]]*:[[:space:]]*true' &&
          printf '%s' "$tun_json" | grep -qE '"auto-route"[[:space:]]*:[[:space:]]*true'; then
         echo "VPN ON (mihomo TUN)"
+        _vpn_client_update_hint "$cfg_dir"
         return 0
       fi
     fi
@@ -273,6 +332,7 @@ PY
     rules_cnt="$(_vpn_curl_api "$cfg_dir" --max-time 3 http://127.0.0.1:9090/rules 2>/dev/null | grep -o '"type":' | wc -l | tr -d ' ')"
     echo "Режим: ${mode:-unknown} | Пресет: $cur_preset | Правил: ${rules_cnt:-0}"
   fi
+  _vpn_client_update_hint "$cfg_dir"
 }
 
 _vpn_cmd_autostart() {
@@ -564,11 +624,74 @@ EOF
   esac
 }
 
+_vpn_upgrade_client() {
+  local os="$1" cfg_dir="$2"
+  if [ ! -d "$_VPN_BASE_DIR/.git" ] || ! command -v git >/dev/null 2>&1; then
+    echo "Пропуск обновления клиента: $_VPN_BASE_DIR не является git-репозиторием" >&2
+    return 1
+  fi
+  local old_ver new_ver old_rev new_rev
+  old_ver="$(_vpn_client_version)"
+  old_rev="$(git -C "$_VPN_BASE_DIR" rev-parse HEAD 2>/dev/null || true)"
+  echo "Обновляю клиент mihomo-lite (текущая: v$old_ver)..."
+  if ! git -C "$_VPN_BASE_DIR" pull --ff-only; then
+    echo "Не удалось обновить клиент через git pull --ff-only (возможно, есть локальные изменения в $_VPN_BASE_DIR)" >&2
+    return 1
+  fi
+  new_ver="$(_vpn_client_version)"
+  new_rev="$(git -C "$_VPN_BASE_DIR" rev-parse HEAD 2>/dev/null || true)"
+  _VPN_LOADED=0
+  _vpn_load_modules >/dev/null 2>&1 || true
+  if [ "$old_rev" != "$new_rev" ]; then
+    if [ "$old_ver" != "$new_ver" ]; then
+      echo "Клиент mihomo-lite обновлён: v$old_ver -> v$new_ver"
+    else
+      echo "Клиент mihomo-lite обновлён (v$new_ver)"
+    fi
+    if [ "$os" = "Darwin" ] && pgrep -x mihomo-tray >/dev/null 2>&1; then
+      local src="$_VPN_BASE_DIR/macos/tray.swift"
+      local bin="$cfg_dir/mihomo-tray"
+      local script_path="${_VPN_SCRIPT_PATH:-$_VPN_BASE_DIR/vpn.zsh}"
+      if [ -f "$src" ] && [ "$src" -nt "$bin" ] && command -v swiftc >/dev/null 2>&1; then
+        echo "Пересобираю и перезапускаю иконку Menu Bar..."
+        if swiftc -O -framework Cocoa "$src" -o "$bin.new"; then
+          mv "$bin.new" "$bin"
+          pkill -x mihomo-tray 2>/dev/null || true
+          sleep 0.3
+          (nohup "$bin" --cfg-dir "$cfg_dir" --script "$script_path" >/dev/null 2>&1 &)
+        else
+          rm -f "$bin.new"
+          echo "Предупреждение: не удалось пересобрать иконку Menu Bar" >&2
+        fi
+      fi
+    fi
+  else
+    echo "У вас уже установлена последняя версия mihomo-lite (v$new_ver)"
+  fi
+  return 0
+}
+
 _vpn_cmd_upgrade() {
   local os="$1"; shift
+  local cfg_dir="$1"; shift
+  local target="${1:-all}"
+  case "$target" in
+    all|client|core) ;;
+    *)
+      echo "Использование: vpn upgrade [client|core]"
+      return 1
+      ;;
+  esac
+  local rc=0
+  if [ "$target" = "all" ] || [ "$target" = "client" ]; then
+    _vpn_upgrade_client "$os" "$cfg_dir" || rc=1
+  fi
+  if [ "$target" = "client" ]; then
+    return $rc
+  fi
   if [ "$os" = "Darwin" ]; then
     echo "Обновляю mihomo через Homebrew..."
-    brew upgrade mihomo
+    brew upgrade mihomo || rc=1
     pgrep -x mihomo >/dev/null 2>&1 && vpn restart
   else
     local arch asset_arch tag dl_url tmp_gz
@@ -585,7 +708,7 @@ _vpn_cmd_upgrade() {
     fi
     if command -v mihomo >/dev/null 2>&1 && mihomo -v 2>/dev/null | grep -qF "$tag"; then
       echo "У вас уже установлена последняя версия mihomo ($tag)"
-      return 0
+      return $rc
     fi
     dl_url="https://github.com/MetaCubeX/mihomo/releases/download/${tag}/mihomo-${asset_arch}-${tag}.gz"
     tmp_gz="$(mktemp /tmp/mihomo.XXXXXX.gz)"
@@ -600,6 +723,7 @@ _vpn_cmd_upgrade() {
     echo "mihomo обновлён до $tag"
     pgrep -x mihomo >/dev/null 2>&1 && sudo systemctl restart mihomo
   fi
+  return $rc
 }
 
 _vpn_cmd_uninstall() {

@@ -82,7 +82,8 @@ $script:State = @{
     Group   = ""
     Server  = ""
     Nodes   = @()
-    Proxies = $null
+    Current = ""
+    Delays  = @{}
 }
 
 $tray = New-Object System.Windows.Forms.NotifyIcon
@@ -109,6 +110,94 @@ function Show-TrayNotice {
     $tray.ShowBalloonTip(2500)
 }
 
+$script:AvailableClientUpdate = ""
+$script:UpdateCheckInFlight = $false
+$script:ManualUpdateCheck = $false
+$script:LastUpdateCheckTick = [datetime]::MinValue
+
+function Read-ClientUpdateState {
+    $sf = Join-Path $MihomoDir "client-update.state"
+    $res = @{ CheckedAt = [int64]0; Latest = ""; Notified = "" }
+    if (-not (Test-Path -LiteralPath $sf)) { return $res }
+    foreach ($line in (Get-Content -LiteralPath $sf -ErrorAction SilentlyContinue)) {
+        if ($line -match '^checked_at=(\d+)$') { $res.CheckedAt = [int64]$matches[1] }
+        elseif ($line -match '^latest_version=(.+)$') { $res.Latest = $matches[1].Trim() }
+        elseif ($line -match '^notified_version=(.+)$') { $res.Notified = $matches[1].Trim() }
+    }
+    return $res
+}
+
+function Write-ClientUpdateState {
+    param([int64]$CheckedAt, [string]$Latest, [string]$Notified)
+    $sf = Join-Path $MihomoDir "client-update.state"
+    $body = "checked_at=$CheckedAt`nlatest_version=$Latest`nnotified_version=$Notified`n"
+    try { [System.IO.File]::WriteAllText($sf, $body, [System.Text.UTF8Encoding]::new($false)) } catch {}
+}
+
+function Invoke-ClientUpdateCheck {
+    param([switch]$Manual)
+    if ($script:UpdateCheckInFlight) { return }
+    $localVer = Get-VpnClientVersion
+    $st = Read-ClientUpdateState
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    if (-not $Manual -and ($now - $st.CheckedAt) -lt (12 * 3600)) {
+        if ($st.Latest -and (Test-VpnVersionGreater -Remote $st.Latest -Local $localVer)) {
+            $script:AvailableClientUpdate = $st.Latest
+        } else {
+            $script:AvailableClientUpdate = ""
+        }
+        return
+    }
+    if (-not $Manual -and ([datetime]::UtcNow - $script:LastUpdateCheckTick).TotalMinutes -lt 30) { return }
+    $script:LastUpdateCheckTick = [datetime]::UtcNow
+    $script:UpdateCheckInFlight = $true
+    $script:ManualUpdateCheck = [bool]$Manual
+    try {
+        $wc = New-Object System.Net.WebClient
+        $wc.Encoding = [System.Text.Encoding]::UTF8
+        $wc.add_DownloadStringCompleted({
+            param($sender, $ev)
+            $isManual = $script:ManualUpdateCheck
+            $script:UpdateCheckInFlight = $false
+            $script:ManualUpdateCheck = $false
+            try { $sender.Dispose() } catch {}
+            if ($ev.Cancelled -or $ev.Error -ne $null) {
+                if ($isManual) { Show-TrayNotice "mihomo-lite" "Не удалось проверить обновления" "Warning" }
+                return
+            }
+            $remoteVer = ($ev.Result -as [string]).Trim()
+            if ($remoteVer -notmatch '^\d+\.\d+(\.\d+)?$') {
+                if ($isManual) { Show-TrayNotice "mihomo-lite" "Не удалось проверить обновления" "Warning" }
+                return
+            }
+            $curLocal = Get-VpnClientVersion
+            $curState = Read-ClientUpdateState
+            $curNow = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+            $hasUpdate = Test-VpnVersionGreater -Remote $remoteVer -Local $curLocal
+            $notified = $curState.Notified
+            $shouldNotify = $hasUpdate -and ($isManual -or ($notified -ne $remoteVer))
+            if ($shouldNotify) { $notified = $remoteVer }
+            Write-ClientUpdateState -CheckedAt $curNow -Latest $remoteVer -Notified $notified
+            if ($hasUpdate) {
+                $script:AvailableClientUpdate = $remoteVer
+                if ($shouldNotify) {
+                    Show-TrayNotice "mihomo-lite" "Доступно обновление v$remoteVer (текущая v$curLocal)" "Info"
+                }
+            } else {
+                $script:AvailableClientUpdate = ""
+                if ($isManual) {
+                    Show-TrayNotice "mihomo-lite" "У вас последняя версия (v$curLocal)" "Info"
+                }
+            }
+        })
+        $wc.DownloadStringAsync([uri]"https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/VERSION")
+    } catch {
+        $script:UpdateCheckInFlight = $false
+        $script:ManualUpdateCheck = $false
+        if ($Manual) { Show-TrayNotice "mihomo-lite" "Не удалось проверить обновления" "Warning" }
+    }
+}
+
 function Update-TrayState {
     param([bool]$FetchProxies = $false)
     $proc = Get-Process -Name mihomo -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -117,7 +206,8 @@ function Update-TrayState {
         $script:State.Mode = "off"
         $script:State.Server = ""
         $script:State.Nodes = @()
-        $script:State.Proxies = $null
+        $script:State.Current = ""
+        $script:State.Delays = @{}
         $tray.Icon = $icons.off
         Set-TrayTooltip "mihomo-lite: Выключен"
         return
@@ -131,11 +221,18 @@ function Update-TrayState {
 
         if ($FetchProxies -or -not $script:State.Server) {
             $proxies = (Invoke-VpnApi -MihomoDir $MihomoDir -Path "/proxies" -TimeoutSec 2).proxies
-            $script:State.Proxies = $proxies
             $group = Resolve-VpnGroupName -Proxies $proxies
             $script:State.Group = $group
             $info = $proxies.$group
             $script:State.Nodes = if ($info -and $info.all) { @($info.all) } else { @() }
+            $script:State.Current = $info.now
+            $script:State.Delays = @{}
+            foreach ($node in $script:State.Nodes) {
+                $hist = $proxies.$node.history
+                if ($hist -and $hist[-1].delay -gt 0) {
+                    $script:State.Delays[$node] = $hist[-1].delay
+                }
+            }
 
             $cur = $group
             $visited = @{}
@@ -238,18 +335,12 @@ function Build-TrayMenu {
         $miSrv.DropDownItems.Add($miPing) | Out-Null
         $miSrv.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
 
-        $curNow = $script:State.Proxies.($script:State.Group).now
         foreach ($node in $script:State.Nodes) {
-            $label = $node
-            if ($script:State.Proxies.PSObject.Properties[$node] -and $script:State.Proxies.$node.history) {
-                $hist = $script:State.Proxies.$node.history
-                if ($hist.Count -gt 0 -and $hist[-1].delay -gt 0) {
-                    $label = "$node  ($($hist[-1].delay) ms)"
-                }
-            }
+            $delay = $script:State.Delays[$node]
+            $label = if ($delay) { "$node  ($delay ms)" } else { $node }
             $item = New-Object System.Windows.Forms.ToolStripMenuItem($label)
             $item.Tag = $node
-            if ($node -eq $curNow) { $item.Checked = $true }
+            if ($node -eq $script:State.Current) { $item.Checked = $true }
             $item.Add_Click({
                 param($sender, $e)
                 $chosen = $sender.Tag
@@ -317,6 +408,24 @@ function Build-TrayMenu {
     })
     $menu.Items.Add($miUpd) | Out-Null
 
+    if ($script:AvailableClientUpdate -and (Test-VpnVersionGreater -Remote $script:AvailableClientUpdate -Local (Get-VpnClientVersion))) {
+        $miUpgrade = New-Object System.Windows.Forms.ToolStripMenuItem("⬆ Обновить клиент (v$($script:AvailableClientUpdate))")
+        $miUpgrade.Add_Click({
+            $ok = Invoke-VpnUpgradeClient -MihomoDir $MihomoDir
+            if ($ok) {
+                $script:AvailableClientUpdate = ""
+                Show-TrayNotice "mihomo-lite" "Клиент mihomo-lite обновлён" "Info"
+            } else {
+                Show-TrayNotice "mihomo-lite" "Ошибка обновления клиента (выполните: vpn upgrade)" "Error"
+            }
+        })
+        $menu.Items.Add($miUpgrade) | Out-Null
+    } else {
+        $miCheckUpd = New-Object System.Windows.Forms.ToolStripMenuItem("Проверить обновления")
+        $miCheckUpd.Add_Click({ Invoke-ClientUpdateCheck -Manual })
+        $menu.Items.Add($miCheckUpd) | Out-Null
+    }
+
     $menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
 
     # 6. VPN Off & Close Tray
@@ -345,10 +454,14 @@ $tray.Add_DoubleClick({ Open-VpnUi })
 
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 5000
-$timer.Add_Tick({ Update-TrayState -FetchProxies $false })
+$timer.Add_Tick({
+    Update-TrayState -FetchProxies $false
+    Invoke-ClientUpdateCheck
+})
 $timer.Start()
 
 Update-TrayState -FetchProxies $true
+Invoke-ClientUpdateCheck
 
 try {
     [System.Windows.Forms.Application]::Run()

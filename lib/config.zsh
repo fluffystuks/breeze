@@ -64,8 +64,11 @@ _vpn_update_cfg() (
   fi
 
   echo "Скачиваю свежую подписку (пресет: $preset)..."
-  local tmp_raw
+  local tmp_raw curl_timeout connect_timeout curl_rc=0
   tmp_raw="$work_dir/sub.txt"
+  curl_timeout="${VPN_UPDATE_TIMEOUT:-20}"
+  connect_timeout="$curl_timeout"
+  [ "$connect_timeout" -gt 5 ] 2>/dev/null && connect_timeout=5
   local ok="0"
   if printf 'url = "%s"\n' "$curl_url" | curl -q -fsSL -K - --proto '=http,https' --proto-redir '=http,https' \
     -A "FlClashX/v0.5.0-pre.8 core/v1.19.34 Platform/macos" \
@@ -73,17 +76,29 @@ _vpn_update_cfg() (
     -H "x-device-os: $dev_os" \
     -H "x-ver-os: $ver_os" \
     -H "x-device-model: $model" \
-    --max-time 20 \
-    -o "$tmp_raw" && grep -qE '^(proxies|proxy-providers):' "$tmp_raw"; then
-    ok="1"
+    --connect-timeout "$connect_timeout" \
+    --max-time "$curl_timeout" \
+    -o "$tmp_raw"; then
+    if grep -qE '^(proxies|proxy-providers):' "$tmp_raw"; then
+      ok="1"
+    fi
   else
+    curl_rc=$?
+  fi
+  if [ "$ok" != "1" ] && [ "$curl_rc" -ne 6 ] && [ "$curl_rc" -ne 7 ] && [ "$curl_rc" -ne 28 ]; then
     for ua in "clash-verge/v2.0.0" "mihomo/1.19.35" "Happ/2.0" "v2rayN/6.60" "HiddifyNext/2.0.5"; do
-      if printf 'url = "%s"\n' "$curl_url" | curl -q -fsSL -K - --proto '=http,https' --proto-redir '=http,https' -A "$ua" --max-time 20 -o "$tmp_raw"; then
+      curl_rc=0
+      if printf 'url = "%s"\n' "$curl_url" | curl -q -fsSL -K - --proto '=http,https' --proto-redir '=http,https' -A "$ua" --connect-timeout "$connect_timeout" --max-time "$curl_timeout" -o "$tmp_raw"; then
         if grep -qE '^(proxies|proxy-providers):' "$tmp_raw"; then
           ok="1"
           break
         fi
         if grep -qE '^(vless|vmess|trojan|ss|ssr|hy2|hysteria2|tuic)://' "$tmp_raw" 2>/dev/null || base64 -d < "$tmp_raw" 2>/dev/null | grep -qE '^(vless|vmess|trojan|ss|ssr|hy2|hysteria2|tuic)://' || base64 -D < "$tmp_raw" 2>/dev/null | grep -qE '^(vless|vmess|trojan|ss|ssr|hy2|hysteria2|tuic)://'; then
+          break
+        fi
+      else
+        curl_rc=$?
+        if [ "$curl_rc" -eq 6 ] || [ "$curl_rc" -eq 7 ] || [ "$curl_rc" -eq 28 ]; then
           break
         fi
       fi

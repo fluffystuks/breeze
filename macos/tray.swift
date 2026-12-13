@@ -92,6 +92,22 @@ final class MihomoClient {
     }
 
     func isProcessRunning() -> Bool {
+        // Read process names in-process on each tick. Keep pgrep as a fallback
+        // if access is restricted or the process list outgrows the buffer.
+        var mib = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
+        var size = 0
+        if sysctl(&mib, 3, nil, &size, nil, 0) == 0 {
+            let stride = MemoryLayout<kinfo_proc>.stride
+            var processes = [kinfo_proc](repeating: kinfo_proc(), count: size / stride + 32)
+            size = processes.count * stride
+            if sysctl(&mib, 3, &processes, &size, nil, 0) == 0 {
+                return processes.prefix(size / stride).contains { process in
+                    var command = process.kp_proc.p_comm
+                    return withUnsafeBytes(of: &command) { strcmp($0.baseAddress!, "mihomo") == 0 }
+                }
+            }
+        }
+
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
         task.arguments = ["-x", "mihomo"]
@@ -240,6 +256,8 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var menu: NSMenu!
     var state = TrayState()
     var timer: Timer?
+    var updateCheckTimer: Timer?
+    var availableClientUpdate: String? = nil
 
     let iconActive = makeShieldIcon(fill: NSColor(red: 0.13, green: 0.77, blue: 0.37, alpha: 1.0))
     let iconPaused = makeShieldIcon(fill: NSColor(red: 0.96, green: 0.62, blue: 0.04, alpha: 1.0))
@@ -260,6 +278,12 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             self?.refreshAsync(includeProxies: false)
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+            self?.checkClientUpdateAsync()
+        }
+        updateCheckTimer = Timer.scheduledTimer(withTimeInterval: 3600.0, repeats: true) { [weak self] _ in
+            self?.checkClientUpdateAsync()
+        }
     }
 
     func refreshAsync(includeProxies: Bool = true, completion: (() -> Void)? = nil) {
@@ -268,8 +292,11 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self = self else { return }
             let newState = self.client.fetchState(includeProxies: includeProxies, previous: prev)
             DispatchQueue.main.async {
+                let iconChanged = self.statusItem.button?.image == nil ||
+                    self.state.mode != newState.mode || self.state.running != newState.running ||
+                    self.state.resolvedServer != newState.resolvedServer
                 self.state = newState
-                self.updateIcon()
+                if iconChanged { self.updateIcon() }
                 completion?()
             }
         }
@@ -393,6 +420,16 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updItem.target = self
         menu.addItem(updItem)
 
+        if let newVer = availableClientUpdate, isVersionGreater(newVer, than: readLocalVersion()) {
+            let upgradeItem = NSMenuItem(title: "⬆ Обновить клиент (v\(newVer))", action: #selector(handleUpgradeClient), keyEquivalent: "")
+            upgradeItem.target = self
+            menu.addItem(upgradeItem)
+        } else {
+            let checkItem = NSMenuItem(title: "Проверить обновления", action: #selector(handleCheckUpdates), keyEquivalent: "")
+            checkItem.target = self
+            menu.addItem(checkItem)
+        }
+
         menu.addItem(NSMenuItem.separator())
 
         // 6. VPN Off & Exit Tray
@@ -439,7 +476,134 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc func handleVpnOn() {
+    func readLocalVersion() -> String {
+        let repoDir = (config.scriptPath as NSString).deletingLastPathComponent
+        let vf = (repoDir as NSString).appendingPathComponent("VERSION")
+        if let v = try? String(contentsOfFile: vf, encoding: .utf8) {
+            let trimmed = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return "0.0.0"
+    }
+
+    func parseVersion(_ v: String) -> [Int]? {
+        let clean = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "^v", with: "", options: .regularExpression)
+        let parts = clean.split(separator: ".")
+        guard parts.count >= 2 && parts.count <= 3 else { return nil }
+        var nums: [Int] = []
+        for p in parts {
+            guard let n = Int(p) else { return nil }
+            nums.append(n)
+        }
+        while nums.count < 3 { nums.append(0) }
+        return nums
+    }
+
+    func isVersionGreater(_ remote: String, than local: String) -> Bool {
+        guard let r = parseVersion(remote), let l = parseVersion(local) else { return false }
+        for i in 0..<3 {
+            if r[i] != l[i] { return r[i] > l[i] }
+        }
+        return false
+    }
+
+    func readUpdateState() -> (checkedAt: Int, latest: String, notified: String) {
+        let sf = (config.cfgDir as NSString).appendingPathComponent("client-update.state")
+        guard let content = try? String(contentsOfFile: sf, encoding: .utf8) else {
+            return (0, "", "")
+        }
+        var checkedAt = 0
+        var latest = ""
+        var notified = ""
+        for line in content.components(separatedBy: .newlines) {
+            if line.hasPrefix("checked_at=") {
+                checkedAt = Int(line.dropFirst("checked_at=".count).trimmingCharacters(in: .whitespaces)) ?? 0
+            } else if line.hasPrefix("latest_version=") {
+                latest = String(line.dropFirst("latest_version=".count)).trimmingCharacters(in: .whitespaces)
+            } else if line.hasPrefix("notified_version=") {
+                notified = String(line.dropFirst("notified_version=".count)).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return (checkedAt, latest, notified)
+    }
+
+    func writeUpdateState(checkedAt: Int, latest: String, notified: String) {
+        let sf = (config.cfgDir as NSString).appendingPathComponent("client-update.state")
+        let body = "checked_at=\(checkedAt)\nlatest_version=\(latest)\nnotified_version=\(notified)\n"
+        try? body.write(toFile: sf, atomically: true, encoding: .utf8)
+    }
+
+    func checkClientUpdateAsync(manual: Bool = false) {
+        DispatchQueue.global(qos: manual ? .userInitiated : .background).async { [weak self] in
+            guard let self = self else { return }
+            let localVer = self.readLocalVersion()
+            let st = self.readUpdateState()
+            let now = Int(Date().timeIntervalSince1970)
+            let checkInterval = 12 * 3600
+
+            if !manual && (now - st.checkedAt) < checkInterval {
+                let avail = (!st.latest.isEmpty && self.isVersionGreater(st.latest, than: localVer)) ? st.latest : nil
+                DispatchQueue.main.async {
+                    self.availableClientUpdate = avail
+                }
+                return
+            }
+
+            guard let url = URL(string: "https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/VERSION") else { return }
+            var req = URLRequest(url: url, timeoutInterval: 5.0)
+            req.httpMethod = "GET"
+
+            let sem = DispatchSemaphore(value: 0)
+            var remoteVer = ""
+            let task = self.client.session.dataTask(with: req) { data, response, _ in
+                defer { sem.signal() }
+                if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                   let data = data, let text = String(data: data, encoding: .utf8) {
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if self.parseVersion(trimmed) != nil {
+                        remoteVer = trimmed
+                    }
+                }
+            }
+            task.resume()
+            _ = sem.wait(timeout: .now() + 5.5)
+
+            if remoteVer.isEmpty {
+                let avail = (!st.latest.isEmpty && self.isVersionGreater(st.latest, than: localVer)) ? st.latest : nil
+                DispatchQueue.main.async {
+                    self.availableClientUpdate = avail
+                    if manual {
+                        self.notify("Не удалось проверить обновления")
+                    }
+                }
+                return
+            }
+
+            let hasUpdate = self.isVersionGreater(remoteVer, than: localVer)
+            var notified = st.notified
+            let shouldNotify = hasUpdate && (manual || notified != remoteVer)
+            if shouldNotify {
+                notified = remoteVer
+            }
+            self.writeUpdateState(checkedAt: now, latest: remoteVer, notified: notified)
+
+            DispatchQueue.main.async {
+                self.availableClientUpdate = hasUpdate ? remoteVer : nil
+                if shouldNotify {
+                    self.notify("Доступно обновление mihomo-lite v\(remoteVer) (текущая v\(localVer))")
+                } else if manual {
+                    self.notify("У вас последняя версия mihomo-lite (v\(localVer))")
+                }
+            }
+        }
+    }
+
+    @objc func handleCheckUpdates() {
+        checkClientUpdateAsync(manual: true)
+    }
+
+    func startMihomoService() {
         let brew = FileManager.default.fileExists(atPath: "/opt/homebrew/bin/brew") ? "/opt/homebrew/bin/brew" : "/usr/local/bin/brew"
         let autostartOff = FileManager.default.fileExists(atPath: (config.cfgDir as NSString).appendingPathComponent("autostart.off"))
         let sub = autostartOff ? "run" : "start"
@@ -459,6 +623,70 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.refreshAsync()
                 DispatchQueue.main.async {
                     self.notify(ready ? "VPN включён" : "Не удалось подтвердить запуск TUN")
+                }
+            }
+        }
+    }
+
+    @objc func handleVpnOn() {
+        let subFile = (config.cfgDir as NSString).appendingPathComponent("subscription.url")
+        let cfgFile = (config.cfgDir as NSString).appendingPathComponent("config.yaml")
+        guard FileManager.default.fileExists(atPath: subFile) else {
+            startMihomoService()
+            return
+        }
+        let sp = config.scriptPath
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/bin/zsh")
+            task.arguments = ["-c", "source \"\(sp)\" && VPN_UPDATE_TIMEOUT=5 vpn update"]
+            task.standardOutput = Pipe()
+            task.standardError = Pipe()
+            var ok = false
+            do {
+                try task.run()
+                task.waitUntilExit()
+                ok = (task.terminationStatus == 0)
+            } catch {
+                ok = false
+            }
+            DispatchQueue.main.async {
+                if !ok {
+                    if FileManager.default.fileExists(atPath: cfgFile) {
+                        self.notify("Не удалось обновить подписку, запускаю со старым конфигом")
+                    } else {
+                        self.notify("Ошибка обновления подписки")
+                        return
+                    }
+                }
+                self.startMihomoService()
+            }
+        }
+    }
+
+    @objc func handleUpgradeClient() {
+        let sp = config.scriptPath
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/bin/zsh")
+            task.arguments = ["-c", "source \"\(sp)\" && vpn upgrade client"]
+            task.standardOutput = Pipe()
+            task.standardError = Pipe()
+            var ok = false
+            do {
+                try task.run()
+                task.waitUntilExit()
+                ok = (task.terminationStatus == 0)
+            } catch {
+                ok = false
+            }
+            DispatchQueue.main.async {
+                if ok {
+                    self?.availableClientUpdate = nil
+                    self?.notify("Клиент mihomo-lite обновлён")
+                } else {
+                    self?.notify("Ошибка обновления клиента (выполните: vpn upgrade)")
                 }
             }
         }

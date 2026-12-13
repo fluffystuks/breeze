@@ -33,7 +33,7 @@ function vpn {
     $CfgPath = Join-Path $MihomoDir "config.yaml"
 
     switch ($Action.ToLower()) {
-        "on"      { Invoke-VpnOn -MihomoDir $MihomoDir -MihomoBin $MihomoBin -CfgPath $CfgPath }
+        "on"      { Invoke-VpnOn -MihomoDir $MihomoDir -MihomoBin $MihomoBin -CfgPath $CfgPath -NoUpdate:($Arg -eq "--no-update") }
         "off"     { Invoke-VpnOff }
         "restart" { Invoke-VpnRestart -MihomoDir $MihomoDir -MihomoBin $MihomoBin -CfgPath $CfgPath }
         "status"  { Invoke-VpnStatus -MihomoDir $MihomoDir }
@@ -127,7 +127,7 @@ function vpn {
         "autostart"               { Invoke-VpnAutostart -Arg $Arg }
         "autoupdate"              { Invoke-VpnAutoupdate -MihomoDir $MihomoDir -Arg $Arg -Rest $Rest }
         "tray"                    { Invoke-VpnTray -MihomoDir $MihomoDir -Arg $Arg -Rest $Rest }
-        "upgrade"                 { Invoke-VpnUpgrade -MihomoDir $MihomoDir -MihomoBin $MihomoBin -CfgPath $CfgPath }
+        "upgrade"                 { Invoke-VpnUpgrade -MihomoDir $MihomoDir -MihomoBin $MihomoBin -CfgPath $CfgPath -Target $Arg }
         "uninstall"               { Invoke-VpnUninstall -MihomoDir $MihomoDir }
         { $_ -in @("help","-h","--help") } { Show-VpnHelp }
         default {
@@ -146,6 +146,7 @@ Register-ArgumentCompleter -CommandName vpn -ParameterName Action -ScriptBlock {
 Register-ArgumentCompleter -CommandName vpn -ParameterName Arg -ScriptBlock {
     param($cmd, $param, $wordToComplete, $ast, $fakeBound)
     $list = switch ($fakeBound["Action"]) {
+        "on"         { @("--no-update") }
         "preset"     { @("smart-ru","custom","provider") }
         "mode"       { @("rule","global","direct") }
         "rule"       { @("list","add","rm","edit","apply") }
@@ -153,6 +154,7 @@ Register-ArgumentCompleter -CommandName vpn -ParameterName Arg -ScriptBlock {
         "autostart"  { @("on","off","status") }
         "autoupdate" { @("on","off","status") }
         "tray"       { @("on","off","status","autostart") }
+        "upgrade"    { @("client","core") }
         default      { @() }
     }
     $list | Where-Object { $_ -like "$wordToComplete*" } |

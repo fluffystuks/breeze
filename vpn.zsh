@@ -39,7 +39,7 @@ vpn() {
   fi
 
   case "${1:-status}" in
-    on)         _vpn_cmd_on "$os" "$cfg_dir" ;;
+    on)         shift; _vpn_cmd_on "$os" "$cfg_dir" "$@" ;;
     off)        _vpn_cmd_off "$os" ;;
     restart)    _vpn_cmd_restart "$os" "$cfg_dir" ;;
     status)     _vpn_cmd_status "$cfg_dir" ;;
@@ -151,7 +151,7 @@ vpn() {
     autostart)  shift; _vpn_cmd_autostart "$os" "$cfg_dir" "$@" ;;
     autoupdate) shift; _vpn_cmd_autoupdate "$os" "$cfg_dir" "$@" ;;
     tray)       shift; _vpn_cmd_tray "$os" "$cfg_dir" "$@" ;;
-    upgrade)    _vpn_cmd_upgrade "$os" ;;
+    upgrade)    shift; _vpn_cmd_upgrade "$os" "$cfg_dir" "$@" ;;
     uninstall)  _vpn_cmd_uninstall "$os" "$cfg_dir" ;;
     help|-h|--help) _vpn_help ;;
     *)
@@ -174,11 +174,13 @@ if [ -n "${ZSH_VERSION:-}" ]; then
       compadd -a cmds
     elif (( CURRENT == 3 )); then
       case "${words[2]}" in
+        on) compadd -- --no-update ;;
         preset) compadd -a presets ;;
         mode) compadd -a modes ;;
         rule|rules) compadd -a rules ;;
         autostart|autoupdate) compadd -a toggles ;;
         tray) compadd on off status autostart ;;
+        upgrade) compadd client core ;;
       esac
     elif [ "$CURRENT" -eq 4 ] && { [ "${words[2]}" = "rule" ] || [ "${words[2]}" = "rules" ]; } && [ "${words[3]}" = "add" ]; then
       compadd direct vpn block ai yt tg ds games torrent
@@ -194,11 +196,13 @@ elif [ -n "${BASH_VERSION:-}" ]; then
       COMPREPLY=($(compgen -W "on off restart status add update ui ping use mode trace doctor preset rule autostart autoupdate tray upgrade uninstall help" -- "$cur"))
     elif [ "$COMP_CWORD" -eq 2 ]; then
       case "${COMP_WORDS[1]}" in
+        on) COMPREPLY=($(compgen -W "--no-update" -- "$cur")) ;;
         preset) COMPREPLY=($(compgen -W "smart-ru custom provider" -- "$cur")) ;;
         mode) COMPREPLY=($(compgen -W "rule global direct" -- "$cur")) ;;
         rule|rules) COMPREPLY=($(compgen -W "list add rm edit apply" -- "$cur")) ;;
         autostart|autoupdate) COMPREPLY=($(compgen -W "on off status" -- "$cur")) ;;
         tray) COMPREPLY=($(compgen -W "on off status autostart" -- "$cur")) ;;
+        upgrade) COMPREPLY=($(compgen -W "client core" -- "$cur")) ;;
       esac
     elif [ "$COMP_CWORD" -eq 3 ] && [ "${COMP_WORDS[2]}" = "add" ]; then
       COMPREPLY=($(compgen -W "direct vpn block ai yt tg ds games torrent" -- "$cur"))

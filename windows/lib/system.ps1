@@ -5,7 +5,7 @@ function Show-VpnHelp {
 Использование: vpn <команда>
 
 Основные команды:
-  on                          Запустить VPN (mihomo TUN)
+  on [--no-update]            Обновить подписку и запустить VPN (mihomo TUN)
   off                         Остановить VPN
   restart                     Перезапустить VPN (сброс памяти)
   status                      Статус, сервер, пинг, RAM/CPU (по умолчанию)
@@ -33,17 +33,67 @@ function Show-VpnHelp {
   autostart [on|off|status]            Автозапуск VPN при входе в Windows
   autoupdate [on [часы]|off|status]    Автообновление подписки (по умолч. раз в 2 ч.)
   tray [on|off|status|autostart]       Иконка в системном трее (статус, пауза, серверы)
-  upgrade                              Обновить бинарник ядра mihomo.exe
+  upgrade [client|core]                Обновить клиент mihomo-lite и ядро mihomo.exe
   uninstall                            Полное удаление задач, конфигов и профиля
   help                                 Показать эту справку
 "@ | Write-Host
 }
 
+function Get-VpnClientVersion {
+    $repoRoot = Split-Path -Parent $script:VpnBaseDir
+    $vf = Join-Path $repoRoot "VERSION"
+    if (Test-Path -LiteralPath $vf) {
+        return (Get-Content -LiteralPath $vf -Raw).Trim()
+    }
+    return "0.0.0"
+}
+
+function Test-VpnVersionGreater {
+    param([string]$Remote, [string]$Local)
+    if (-not $Remote -or -not $Local) { return $false }
+    try {
+        $rv = [version]($Remote.Trim().TrimStart("v"))
+        $lv = [version]($Local.Trim().TrimStart("v"))
+        return ($rv -gt $lv)
+    } catch {
+        return $false
+    }
+}
+
+function Show-VpnClientUpdateHint {
+    param([string]$MihomoDir)
+    $stateFile = Join-Path $MihomoDir "client-update.state"
+    if (-not (Test-Path -LiteralPath $stateFile)) { return }
+    $latest = ""
+    foreach ($line in (Get-Content -LiteralPath $stateFile -ErrorAction SilentlyContinue)) {
+        if ($line -match '^latest_version=(.+)$') {
+            $latest = $matches[1].Trim()
+            break
+        }
+    }
+    $cur = Get-VpnClientVersion
+    if ($latest -and (Test-VpnVersionGreater -Remote $latest -Local $cur)) {
+        Write-Host "Доступно обновление mihomo-lite: v$latest (текущая: v$cur) — выполните: vpn upgrade" -ForegroundColor Cyan
+    }
+}
+
 function Invoke-VpnOn {
-    param([string]$MihomoDir, [string]$MihomoBin, [string]$CfgPath)
+    param([string]$MihomoDir, [string]$MihomoBin, [string]$CfgPath, [switch]$NoUpdate)
     if (-not (Test-Path $MihomoBin)) {
         Write-Host "mihomo.exe не найден в $MihomoBin" -ForegroundColor Red
         return
+    }
+    $subFile = Join-Path $MihomoDir "subscription.url"
+    if (-not $NoUpdate -and (Test-Path $subFile)) {
+        $updOk = Update-MihomoConfig -MihomoDir $MihomoDir -MihomoBin $MihomoBin -TimeoutSec 5
+        if (-not $updOk) {
+            if (Test-Path $CfgPath) {
+                Write-Host "Предупреждение: не удалось обновить подписку, запускаю с текущим конфигом" -ForegroundColor Yellow
+            } else {
+                Write-Host "Ошибка: не удалось обновить подписку и локальный конфиг не найден ($CfgPath)" -ForegroundColor Red
+                return
+            }
+        }
     }
     if (-not (Test-Path $CfgPath)) {
         Write-Host "Ошибка: конфиг не найден ($CfgPath)" -ForegroundColor Red
@@ -69,6 +119,7 @@ function Invoke-VpnOn {
     if ($started) {
         & ipconfig.exe /flushdns *> $null
         Write-Host "VPN ON (mihomo TUN)" -ForegroundColor Green
+        Show-VpnClientUpdateHint -MihomoDir $MihomoDir
     } elseif ($apiReady) {
         Write-Host "Ошибка: TUN или автоматическая маршрутизация выключены. Выполните vpn update и vpn restart." -ForegroundColor Red
     } else {
@@ -188,6 +239,7 @@ function Invoke-VpnStatus {
     } catch {
         Write-Host "API недоступен (http://127.0.0.1:9090)"
     }
+    Show-VpnClientUpdateHint -MihomoDir $MihomoDir
 }
 
 function Get-VpnLauncher {
@@ -367,8 +419,59 @@ if (`$ok) {
     }
 }
 
+function Invoke-VpnUpgradeClient {
+    param([string]$MihomoDir)
+    $repoRoot = Split-Path -Parent $script:VpnBaseDir
+    if (-not (Test-Path (Join-Path $repoRoot ".git")) -or -not (Get-Command git -ErrorAction SilentlyContinue)) {
+        Write-Host "Пропуск обновления клиента: $repoRoot не является git-репозиторием" -ForegroundColor Yellow
+        return $false
+    }
+    $oldVer = Get-VpnClientVersion
+    $oldRev = (& git -C $repoRoot rev-parse HEAD 2>$null)
+    Write-Host "Обновляю клиент mihomo-lite (текущая: v$oldVer)..."
+    & git -C $repoRoot pull --ff-only
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Не удалось обновить клиент через git pull --ff-only (возможно, есть локальные изменения в $repoRoot)" -ForegroundColor Red
+        return $false
+    }
+    $newVer = Get-VpnClientVersion
+    $newRev = (& git -C $repoRoot rev-parse HEAD 2>$null)
+    if ($oldRev -ne $newRev) {
+        if ($oldVer -ne $newVer) {
+            Write-Host "Клиент mihomo-lite обновлён: v$oldVer -> v$newVer" -ForegroundColor Green
+        } else {
+            Write-Host "Клиент mihomo-lite обновлён (v$newVer)" -ForegroundColor Green
+        }
+        $trayProcs = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -like "*tray.ps1*" })
+        if ($trayProcs.Count -gt 0) {
+            $trayScript = Join-Path $script:VpnBaseDir "tray.ps1"
+            foreach ($p in $trayProcs) {
+                if ($p.ProcessId -ne $PID) {
+                    Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+                }
+            }
+            Start-Sleep -Milliseconds 300
+            Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$trayScript`" -MihomoDir `"$MihomoDir`"" -WindowStyle Hidden
+        }
+    } else {
+        Write-Host "У вас уже установлена последняя версия mihomo-lite (v$newVer)" -ForegroundColor Green
+    }
+    return $true
+}
+
 function Invoke-VpnUpgrade {
-    param([string]$MihomoDir, [string]$MihomoBin, [string]$CfgPath)
+    param([string]$MihomoDir, [string]$MihomoBin, [string]$CfgPath, [string]$Target = "")
+    $mode = if ($Target) { $Target.ToLower() } else { "all" }
+    if ($mode -notin @("all", "client", "core")) {
+        Write-Host "Использование: vpn upgrade [client|core]" -ForegroundColor Red
+        return
+    }
+    if ($mode -eq "all" -or $mode -eq "client") {
+        Invoke-VpnUpgradeClient -MihomoDir $MihomoDir | Out-Null
+    }
+    if ($mode -eq "client") { return }
+
     $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "amd64-compatible" }
     $effUrl = & curl.exe -fsSLI -o NUL -w "%{url_effective}" "https://github.com/MetaCubeX/mihomo/releases/latest" 2>$null
     $tag = ($effUrl -split "/")[-1].Trim()
