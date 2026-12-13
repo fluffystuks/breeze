@@ -175,17 +175,25 @@ pub fn last_delay(proxies: &serde_json::Map<String, Value>, node: &str) -> Optio
     if d > 0 { Some(d) } else { None }
 }
 
+pub fn wait_for_api(paths: &Paths) -> bool {
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(400));
+        if api_get(paths, "/version", 1).is_ok_and(|v| v["version"].is_string()) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn reload_mihomo(paths: &Paths, ram_mb: Option<f64>) -> bool {
     if let Some(mb) = ram_mb {
         if mb > 180.0
             && api_request(paths, "POST", "/restart", None, 5).is_ok()
         {
             std::thread::sleep(Duration::from_millis(500));
-            for _ in 0..6 {
-                if api_request(paths, "GET", "/version", None, 1).is_ok() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(400));
+            if !wait_for_api(paths) {
+                eprintln!("После перезапуска API mihomo не ответил");
+                return false;
             }
             println!("mihomo перезагружен (память очищена)");
             return true;

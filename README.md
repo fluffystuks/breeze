@@ -11,16 +11,16 @@
 
 ---
 
-## Установка из ветки `rust`
+## Установка стабильной версии
 
-Установщик скачивает готовый клиент с треем из [предварительной сборки rust-build](https://github.com/fluffystuks/mihomo-lite/releases/tag/rust-build) и проверяет SHA-256. На macOS и Windows он также устанавливает ядро mihomo v1.19.35, если его ещё нет. Rust, Git, Python и Homebrew устанавливать не нужно.
+Установщик скачивает готовый клиент с треем из [последнего стабильного релиза](https://github.com/fluffystuks/mihomo-lite/releases/latest) и проверяет SHA-256. На macOS и Windows он также устанавливает ядро mihomo v1.19.35, если его ещё нет. Rust, Git, Python и Homebrew устанавливать не нужно.
 
 ### macOS (Apple Silicon и Intel)
 
 В Терминале выполните одну команду и введите пароль администратора по запросу.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/rust/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/install.sh | bash
 ```
 
 Откройте новую вкладку терминала. Клиент установлен в `~/.local/bin/vpn`. На чистой системе ядром управляет `launchd`. Если mihomo уже установлен через Homebrew, клиент продолжит использовать `brew services`.
@@ -30,14 +30,14 @@ curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/rust/instal
 В обычном окне PowerShell 5.1 или новее выполните
 
 ```powershell
-(irm https://raw.githubusercontent.com/fluffystuks/mihomo-lite/rust/windows/install.ps1).TrimStart([char]0xFEFF) | iex
+(irm https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/windows/install.ps1).TrimStart([char]0xFEFF) | iex
 ```
 
 Команда `vpn` доступна сразу. Клиент находится в `%LOCALAPPDATA%\mihomo\bin`. При включении VPN подтвердите запрос прав администратора для TUN.
 
 ### Первый запуск
 
-Замените адрес в кавычках своей ссылкой на подписку. Выберите пресет по подсказке в терминале.
+Для подписки требуется HTTPS, включая перенаправления. Если раньше использовали HTTP, запросите у провайдера HTTPS-ссылку и заново выполните `vpn add`. Замените адрес в кавычках своей ссылкой на подписку. Выберите пресет по подсказке в терминале.
 
 ```sh
 vpn add 'https://example.com/subscription'
@@ -47,6 +47,8 @@ vpn tray on
 ```
 
 Для запуска иконки при входе в систему выполните `vpn tray autostart on`. Чтобы обновить клиент до свежей сборки ветки, повторите команду установки. Повторно вводить подписку не нужно.
+
+Для предварительной сборки задайте переменную окружения `MIHOMO_LITE_CHANNEL=rust` перед установкой и используйте ветку `rust` вместо `main` в URL установщика. Сборки из `rust` получают обновления из `rust-build`, стабильные версии — из релизов `vX.Y.Z`.
 
 ### Linux
 

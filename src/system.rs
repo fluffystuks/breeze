@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::api::{api_get, get_secret, last_delay, resolve_active_chain, resolve_group_name, API_BASE};
 use crate::config::update_cfg;
-use crate::paths::{read_trimmed, write_utf8_file, Paths, GITHUB_REPO, REMOTE_VERSION_URL, VERSION};
+use crate::paths::{read_trimmed, write_utf8_file, Paths, GITHUB_REPO, RELEASE_CHANNEL, VERSION};
 use crate::presets::{get_mode, get_preset};
 
 pub fn show_help() {
@@ -19,7 +19,7 @@ pub fn show_help() {
   off                         Остановить VPN
   restart                     Перезапустить VPN (сброс памяти)
   status                      Статус, сервер, пинг, RAM/CPU (по умолчанию)
-  add <URL>                   Добавить или заменить ссылку подписки
+  add <URL>                   Добавить или заменить HTTPS-ссылку подписки
   update                      Обновить подписку и перезагрузить конфиг
   ui                          Открыть веб-панель (с автоподстановкой токена)
 
@@ -126,14 +126,14 @@ pub fn fetch_remote_version(timeout_secs: u64) -> Option<String> {
         .timeout_read(Duration::from_secs(timeout_secs))
         .build();
     let text = agent
-        .get(REMOTE_VERSION_URL)
+        .get(&format!("https://github.com/{GITHUB_REPO}/releases/{RELEASE_CHANNEL}/VERSION"))
         .set("User-Agent", "mihomo-lite")
         .call()
         .ok()?
         .into_string()
         .ok()?;
     let trimmed = text.trim();
-    if trimmed
+    if trimmed.split('.').count() == 3 && trimmed
         .split('.')
         .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
     {
@@ -364,9 +364,11 @@ pub fn cmd_off(_paths: &Paths) -> i32 {
 
     #[cfg(target_os = "linux")]
     {
-        let _ = Command::new("sudo")
-            .args(["systemctl", "stop", "mihomo"])
-            .status();
+        if !Command::new("sudo").args(["systemctl", "stop", "mihomo"])
+            .status().is_ok_and(|s| s.success()) {
+            eprintln!("Не удалось остановить службу mihomo");
+            return 1;
+        }
         println!("VPN выключен");
         0
     }
@@ -1091,6 +1093,41 @@ fn release_asset_name() -> &'static str {
     { "mihomo-lite-windows-arm64.exe" }
 }
 
+fn verify_sha256(data: &[u8], expected: &str) -> Result<(), String> {
+    let digest = ring::digest::digest(&ring::digest::SHA256, data);
+    let actual: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    if data.is_empty() || !actual.eq_ignore_ascii_case(expected) {
+        return Err("Ошибка SHA-256, обновление отменено".into());
+    }
+    Ok(())
+}
+
+fn client_hash<'a>(manifest: &'a str, asset: &str) -> Result<&'a str, String> {
+    let mut matches = manifest.lines().filter_map(|line| {
+        let mut fields = line.split_whitespace();
+        let hash = fields.next()?;
+        (fields.next()? == asset && fields.next().is_none()).then_some(hash)
+    });
+    match (matches.next(), matches.next()) {
+        (Some(hash), None) => Ok(hash),
+        _ => Err(format!("Нет однозначной SHA-256 для {asset}")),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn replace_client(current: &std::path::Path, new: &std::path::Path) -> Result<(), String> {
+    let old = current.with_extension("old");
+    fs::rename(current, &old).map_err(|e| format!("Не удалось сохранить клиент: {e}"))?;
+    if let Err(e) = fs::rename(new, current) {
+        fs::rename(&old, current).map_err(|err| {
+            format!("Ошибка установки: {e}. Ошибка отката: {err}. Копия: {}", old.display())
+        })?;
+        return Err(format!("Ошибка установки: {e}. Прежний клиент восстановлен"));
+    }
+    let _ = fs::remove_file(old);
+    Ok(())
+}
+
 pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
     let remote = fetch_remote_version(5)
         .ok_or_else(|| "Не удалось проверить последнюю версию на GitHub".to_string())?;
@@ -1100,13 +1137,20 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
     }
 
     let asset = release_asset_name();
-    let url = format!("https://github.com/{GITHUB_REPO}/releases/download/rust-build/{asset}");
+    let tag = if cfg!(feature = "preview") { "rust-build".to_owned() } else { format!("v{remote}") };
+    let base = format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}");
+    let url = format!("{base}/{asset}");
     println!("Скачиваю mihomo-lite v{remote} ({asset})...");
 
     let agent = ureq::AgentBuilder::new()
+        .https_only(true)
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(60))
         .build();
+    let sums = agent.get(&format!("{base}/SHA256SUMS.txt")).call()
+        .map_err(|e| format!("Ошибка загрузки SHA256SUMS: {e}"))?
+        .into_string().map_err(|e| e.to_string())?;
+    let expected = client_hash(&sums, asset)?;
     let resp = agent
         .get(&url)
         .set("User-Agent", "mihomo-lite")
@@ -1118,14 +1162,22 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Ошибка чтения бинарника: {e}"))?;
 
+    verify_sha256(&bytes, expected)?;
     let current_exe = env::current_exe().map_err(|e| format!("Не удалось определить путь exe: {e}"))?;
-    let tmp_exe = current_exe.with_extension("new");
+    let parent = current_exe.parent().ok_or("Не найден каталог клиента")?;
+    #[cfg(target_os = "linux")]
+    let system_install = current_exe == std::path::Path::new("/usr/local/bin/vpn");
+    #[cfg(not(target_os = "linux"))]
+    let system_install = false;
+    let staging = if system_install { env::temp_dir() } else { parent.to_owned() };
+    let work = crate::paths::PrivateDir::new(&staging).map_err(|e| e.to_string())?;
+    let tmp_exe = work.0.join(asset);
     fs::write(&tmp_exe, &bytes).map_err(|e| format!("Ошибка записи {}: {e}", tmp_exe.display()))?;
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_exe, fs::Permissions::from_mode(0o755));
+        fs::set_permissions(&tmp_exe, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
     }
 
     let tray_was_running = is_tray_running();
@@ -1134,20 +1186,19 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
         std::thread::sleep(Duration::from_millis(300));
     }
 
-    // Replace binary (keep tray autostart intact per AGENTS.md rule 4)
     #[cfg(windows)]
-    {
-        let old_exe = current_exe.with_extension("old");
-        let _ = fs::remove_file(&old_exe);
-        fs::rename(&current_exe, &old_exe)
-            .map_err(|e| format!("Не удалось переименовать текущий exe: {e}"))?;
-        fs::rename(&tmp_exe, &current_exe)
-            .map_err(|e| format!("Не удалось установить новый exe: {e}"))?;
-    }
+    let replaced = replace_client(&current_exe, &tmp_exe);
     #[cfg(unix)]
-    {
-        fs::rename(&tmp_exe, &current_exe)
-            .map_err(|e| format!("Не удалось заменить бинарник: {e}"))?;
+    let replaced = if system_install {
+        install_binary(&tmp_exe, &current_exe)
+    } else {
+        fs::rename(&tmp_exe, &current_exe).map_err(|e| format!("Не удалось заменить бинарник: {e}"))
+    };
+    if let Err(e) = replaced {
+        if tray_was_running {
+            let _ = spawn_tray_detached();
+        }
+        return Err(e);
     }
 
     write_update_state(
@@ -1166,6 +1217,63 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
     Ok(true)
 }
 
+fn install_binary(src: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+    #[cfg(unix)]
+    if !Command::new("sudo").args(["install", "-m", "755"]).arg(src).arg(dest)
+        .status().is_ok_and(|s| s.success()) {
+        return Err(format!("Не удалось установить {}", dest.display()));
+    }
+    #[cfg(windows)]
+    fs::copy(src, dest).map_err(|e| format!("Не удалось установить {}: {e}", dest.display()))?;
+    Ok(())
+}
+
+fn stop_for_upgrade(paths: &Paths) -> bool {
+    if cmd_off(paths) != 0 {
+        return false;
+    }
+    for _ in 0..20 {
+        if !is_mihomo_running() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    false
+}
+
+fn switch_core(paths: &Paths, candidate: &std::path::Path, work: crate::paths::PrivateDir) -> Result<(), String> {
+    let dest = &paths.mihomo_bin;
+    let backup = work.0.join("previous-core");
+    let had_core = dest.try_exists().map_err(|e| e.to_string())?;
+    if had_core {
+        fs::copy(dest, &backup).map_err(|e| format!("Не удалось сохранить ядро: {e}"))?;
+    }
+    let running = is_mihomo_running();
+    if running && (!had_core || !stop_for_upgrade(paths)) {
+        return Err("Не удалось безопасно остановить ядро".into());
+    }
+    let result = install_binary(candidate, dest).and_then(|_| {
+        if running && (cmd_on(paths, true) != 0 || !crate::api::wait_for_api(paths)) {
+            return Err("Новое ядро не запустилось или API недоступен".into());
+        }
+        Ok(())
+    });
+    if let Err(e) = result {
+        if !had_core {
+            return Err(e);
+        }
+        if (is_mihomo_running() && !stop_for_upgrade(paths)) || install_binary(&backup, dest).is_err() {
+            std::mem::forget(work);
+            return Err(format!("{e}. Не удалось вернуть ядро. Копия: {}", backup.display()));
+        }
+        if running && (cmd_on(paths, true) != 0 || !crate::api::wait_for_api(paths)) {
+            return Err(format!("{e}. Прежнее ядро возвращено, запуск не подтверждён"));
+        }
+        return Err(format!("{e}. Прежнее ядро восстановлено"));
+    }
+    Ok(())
+}
+
 pub fn upgrade_core(paths: &Paths) -> i32 {
     #[cfg(target_os = "macos")]
     {
@@ -1177,6 +1285,7 @@ pub fn upgrade_core(paths: &Paths) -> i32 {
 
     {
         let agent = ureq::AgentBuilder::new()
+            .https_only(true)
             .timeout_connect(Duration::from_secs(10))
             .timeout_read(Duration::from_secs(60))
             .build();
@@ -1243,7 +1352,11 @@ pub fn upgrade_core(paths: &Paths) -> i32 {
             });
 
         println!("Скачиваю mihomo {tag} ({asset_name})...");
-        let tmp_archive = env::temp_dir().join(&asset_name);
+        let Some(expected) = asset_obj.and_then(|a| a["digest"].as_str())
+            .and_then(|d| d.strip_prefix("sha256:")) else {
+            eprintln!("Нет SHA-256 для {asset_name}");
+            return 1;
+        };
         let resp = match agent.get(&dl_url).set("User-Agent", "mihomo-lite").call() {
             Ok(r) => r,
             Err(e) => {
@@ -1256,24 +1369,37 @@ pub fn upgrade_core(paths: &Paths) -> i32 {
             eprintln!("Ошибка чтения архива: {e}");
             return 1;
         }
+        if let Err(e) = verify_sha256(&bytes, expected) {
+            eprintln!("{asset_name}: {e}");
+            return 1;
+        }
+        let work = match crate::paths::PrivateDir::new(&env::temp_dir()) {
+            Ok(dir) => dir,
+            Err(e) => {
+                eprintln!("Ошибка временного каталога: {e}");
+                return 1;
+            }
+        };
+        let tmp_archive = work.0.join(if cfg!(windows) { "core.zip" } else { "core.gz" });
         if let Err(e) = fs::write(&tmp_archive, &bytes) {
             eprintln!("Ошибка сохранения архива: {e}");
             return 1;
         }
 
-        let was_running = is_mihomo_running();
-        if was_running {
-            cmd_off(paths);
-            std::thread::sleep(Duration::from_millis(500));
-        }
-
         #[cfg(unix)]
-        {
-            let tmp_bin = env::temp_dir().join("mihomo.new");
+        let candidate = {
+            let tmp_bin = work.0.join("mihomo.new");
+            let output = match fs::File::create(&tmp_bin) {
+                Ok(file) => file,
+                Err(e) => {
+                    eprintln!("Не удалось создать файл ядра: {e}");
+                    return 1;
+                }
+            };
             let gz_ok = Command::new("gzip")
                 .args(["-dc"])
                 .arg(&tmp_archive)
-                .stdout(fs::File::create(&tmp_bin).unwrap())
+                .stdout(output)
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false);
@@ -1296,19 +1422,12 @@ pub fn upgrade_core(paths: &Paths) -> i32 {
                 let _ = fs::remove_file(&tmp_bin);
                 return 1;
             }
-            let installed = Command::new("sudo")
-                .args(["install", "-m", "755"])
-                .arg(&tmp_bin)
-                .arg(&paths.mihomo_bin)
-                .status();
-            let _ = fs::remove_file(&tmp_bin);
-            if !installed.is_ok_and(|s| s.success()) { return 1; }
-        }
+            tmp_bin
+        };
 
         #[cfg(target_os = "windows")]
-        {
-            let tmp_dir = env::temp_dir().join("mihomo_upgrade");
-            let _ = fs::remove_dir_all(&tmp_dir);
+        let candidate = {
+            let tmp_dir = work.0.join("unpacked");
             let ps_extract = format!(
                 "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
                 tmp_archive.to_string_lossy().replace('\'', "''"),
@@ -1349,21 +1468,14 @@ pub fn upgrade_core(paths: &Paths) -> i32 {
                 let _ = fs::remove_dir_all(&tmp_dir);
                 return 1;
             }
-            if let Some(parent) = paths.mihomo_bin.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if let Err(e) = fs::copy(&exe_src, &paths.mihomo_bin) {
-                eprintln!("Не удалось обновить {}: {e}", paths.mihomo_bin.display());
-                let _ = fs::remove_dir_all(&tmp_dir);
-                return 1;
-            }
-            let _ = fs::remove_dir_all(&tmp_dir);
-        }
+            exe_src
+        };
 
-        println!("mihomo обновлён до {tag}");
-        if was_running {
-            cmd_on(paths, true);
+        if let Err(e) = switch_core(paths, &candidate, work) {
+            eprintln!("{e}");
+            return 1;
         }
+        println!("mihomo обновлён до {tag}");
         0
     }
 }
@@ -1496,6 +1608,26 @@ pub fn cmd_uninstall(paths: &Paths) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_client_install_restores_original() {
+        let work = crate::paths::PrivateDir::new(&env::temp_dir()).unwrap();
+        let exe = work.0.join("vpn.exe");
+        fs::write(&exe, b"old").unwrap();
+        assert!(replace_client(&exe, &work.0.join("missing")).is_err());
+        assert_eq!(fs::read(&exe).unwrap(), b"old");
+    }
+
+    #[test]
+    fn checksums_require_exact_asset_and_intact_bytes() {
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let sums = format!("bad  vpn.exe\n{hash}  vpn\n");
+        assert!(verify_sha256(b"abc", client_hash(&sums, "vpn").unwrap()).is_ok());
+        assert!(verify_sha256(b"abd", hash).is_err());
+        assert!(verify_sha256(b"abc", "").is_err());
+        assert!(client_hash(&sums, "other").is_err());
+        assert!(client_hash(&sums.repeat(2), "vpn").is_err());
+    }
 
     #[test]
     fn hidden_tray_startup_quotes_path() {

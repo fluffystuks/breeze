@@ -1,7 +1,8 @@
 use std::env;
 use std::fs;
 use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+use std::path::PathBuf;
 
 use base64::Engine;
 
@@ -112,7 +113,11 @@ fn detect_device_headers() -> (String, &'static str, String, &'static str) {
 }
 
 fn fetch_subscription(url: &str, timeout_secs: u64) -> Result<(String, bool), String> {
+    let start = Instant::now();
+    let remaining = || Duration::from_secs(timeout_secs).checked_sub(start.elapsed())
+        .filter(|t| !t.is_zero()).ok_or("Истекло время загрузки подписки");
     let agent = ureq::AgentBuilder::new()
+        .https_only(true)
         .timeout_connect(Duration::from_secs(timeout_secs.min(5)))
         .timeout_read(Duration::from_secs(timeout_secs))
         .timeout_write(Duration::from_secs(timeout_secs))
@@ -121,6 +126,7 @@ fn fetch_subscription(url: &str, timeout_secs: u64) -> Result<(String, bool), St
     let (hwid, dev_os, ver_os, model) = detect_device_headers();
     let first = agent
         .get(url)
+        .timeout(remaining()?)
         .set(
             "User-Agent",
             "FlClashX/v0.5.0-pre.8 core/v1.19.34 Platform/macos",
@@ -147,7 +153,7 @@ fn fetch_subscription(url: &str, timeout_secs: u64) -> Result<(String, bool), St
     }
 
     for ua in FALLBACK_UAS {
-        match agent.get(url).set("User-Agent", ua).call() {
+        match agent.get(url).timeout(remaining()?).set("User-Agent", ua).call() {
             Ok(resp) => {
                 if let Ok(body) = resp.into_string() {
                     if is_clash_yaml(&body) {
@@ -535,6 +541,42 @@ pub fn inject_custom_rules(yaml: &str, custom_rules_text: &str) -> String {
     out
 }
 
+fn save_config(paths: &Paths, files: Vec<(PathBuf, String)>) -> Result<(), String> {
+    let dir = crate::paths::PrivateDir::new(&paths.cfg_dir).map_err(|e| e.to_string())?;
+    let mut staged = Vec::new();
+    for (i, (dest, body)) in files.into_iter().enumerate() {
+        let new = dir.0.join(format!("new-{i}"));
+        let old = dir.0.join(format!("old-{i}"));
+        write_utf8_file(&new, &body).map_err(|e| format!("{}: {e}", dest.display()))?;
+        let backup = if dest.try_exists().map_err(|e| e.to_string())? {
+            fs::copy(&dest, &old).map_err(|e| format!("{}: {e}", dest.display()))?;
+            Some(old)
+        } else {
+            None
+        };
+        staged.push((dest, new, backup));
+    }
+    for (i, (dest, new, _)) in staged.iter().enumerate() {
+        if let Err(e) = fs::rename(new, dest) {
+            let mut failed = false;
+            for (path, _, backup) in staged[..i].iter().rev() {
+                let result = match backup {
+                    Some(old) => fs::rename(old, path),
+                    None => fs::remove_file(path),
+                };
+                failed |= result.is_err();
+            }
+            if failed {
+                let location = dir.0.display().to_string();
+                std::mem::forget(dir);
+                return Err(format!("Ошибка записи: {e}. Копии для восстановления: {location}"));
+            }
+            return Err(format!("Ошибка записи {}: {e}", dest.display()));
+        }
+    }
+    Ok(())
+}
+
 pub fn update_cfg(
     paths: &Paths,
     new_url: Option<&str>,
@@ -564,17 +606,32 @@ pub fn update_cfg(
     if url.contains('\n') || url.contains('\r') {
         return Err("Ошибка: ссылка должна занимать одну строку".into());
     }
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return Err("Ошибка: укажите корректную ссылку http:// или https://".into());
+    if !url.starts_with("https://") {
+        return Err("Ошибка: подписка требует HTTPS. Укажите HTTPS-ссылку через vpn add".into());
     }
 
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(paths.cfg_dir.join("update.lock")).map_err(|e| e.to_string())?;
+    lock.try_lock().map_err(|e| format!("Не удалось заблокировать обновление: {e}"))?;
     let api_secret = ensure_secret(paths).map_err(|e| format!("Ошибка секрета API: {e}"))?;
     let timeout = timeout_override
         .or_else(|| env::var("VPN_UPDATE_TIMEOUT").ok().and_then(|v| v.parse().ok()))
         .unwrap_or(20);
 
     println!("Скачиваю свежую подписку (пресет: {preset})...");
-    let (raw_body, is_clash) = fetch_subscription(&url, timeout)?;
+    let started = Instant::now();
+    let (raw_body, is_clash) = if timeout_override.is_some() {
+        // DNS and device discovery can outlive an HTTP timeout. Only the caller writes files.
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let source = url.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(fetch_subscription(&source, timeout));
+        });
+        rx.recv_timeout(Duration::from_secs(timeout))
+            .map_err(|_| "Истекло время загрузки подписки")??
+    } else {
+        fetch_subscription(&url, timeout)?
+    };
 
     let mut cfg_yaml = if is_clash {
         transform_clash_yaml(&raw_body, &saved_mode, &api_secret, &preset)?
@@ -588,13 +645,9 @@ pub fn update_cfg(
     }
 
     // Validate via mihomo -t in temp directory
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let work_dir = env::temp_dir().join(format!("mihomo_update_{}_{}", std::process::id(), ts));
-    fs::create_dir_all(&work_dir).map_err(|e| format!("Ошибка создания temp dir: {e}"))?;
-
+    let work = crate::paths::PrivateDir::new(&env::temp_dir())
+        .map_err(|e| format!("Ошибка создания temp dir: {e}"))?;
+    let work_dir = &work.0;
     let tmp_cfg = work_dir.join("config.yaml");
     let tmp_sub = work_dir.join("sub.txt");
     let test_cfg = if !is_clash {
@@ -631,33 +684,44 @@ pub fn update_cfg(
         cmd.env("SAFE_PATHS", combined);
     }
 
-    let status = cmd
-        .status()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("Не удалось запустить {} -t: {e}", paths.mihomo_bin.display()))?;
-    let _ = fs::remove_dir_all(&work_dir);
+    let status = if let Some(limit) = timeout_override {
+        loop {
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                break status;
+            }
+            if started.elapsed() >= Duration::from_secs(limit) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Истекло время проверки подписки".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    } else {
+        child.wait().map_err(|e| e.to_string())?
+    };
+    drop(work);
 
     if !status.success() {
         return Err("Проверка не прошла! Старый конфиг и ссылка сохранены.".into());
     }
 
-    // Backup existing config.yaml
-    if paths.config_yaml().exists() {
-        let bak = paths.cfg_dir.join("config.yaml.bak");
-        let _ = fs::copy(paths.config_yaml(), bak);
+    let mut files = Vec::new();
+    if paths.config_yaml().try_exists().map_err(|e| e.to_string())? {
+        let old = fs::read_to_string(paths.config_yaml()).map_err(|e| e.to_string())?;
+        files.push((paths.cfg_dir.join("config.yaml.bak"), old));
     }
-
     if !is_clash {
-        write_utf8_file(&paths.sub_txt(), &raw_body)
-            .map_err(|e| format!("Ошибка сохранения sub.txt: {e}"))?;
+        files.push((paths.sub_txt(), raw_body));
     }
-    write_utf8_file(&paths.subscription_url(), &format!("{url}\n"))
-        .map_err(|e| format!("Ошибка сохранения subscription.url: {e}"))?;
+    files.push((paths.subscription_url(), format!("{url}\n")));
     if let Some(p) = new_preset.filter(|s| !s.is_empty()) {
-        write_utf8_file(&paths.preset_txt(), &format!("{p}\n"))
-            .map_err(|e| format!("Ошибка сохранения preset.txt: {e}"))?;
+        files.push((paths.preset_txt(), format!("{p}\n")));
     }
-    write_utf8_file(&paths.config_yaml(), &cfg_yaml)
-        .map_err(|e| format!("Ошибка сохранения config.yaml: {e}"))?;
+    files.push((paths.config_yaml(), cfg_yaml));
+    save_config(paths, files)?;
 
     if new_url.is_some() {
         println!(
@@ -678,8 +742,8 @@ pub fn update_and_reload(
         eprintln!("{e}");
         return 1;
     }
-    if is_mihomo_running() {
-        reload_mihomo(paths, mihomo_ram_mb());
+    if is_mihomo_running() && !reload_mihomo(paths, mihomo_ram_mb()) {
+        return 1;
     }
     0
 }
@@ -687,6 +751,25 @@ pub fn update_and_reload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_commit_restores_subscription() {
+        let work = crate::paths::PrivateDir::new(&env::temp_dir()).unwrap();
+        let paths = Paths { cfg_dir: work.0.clone(), mihomo_bin: work.0.join("missing") };
+        let url = paths.subscription_url();
+        fs::write(&url, "old").unwrap();
+        let files = vec![
+            (url.clone(), "new".into()),
+            (paths.sub_txt(), "data".into()),
+            (work.0.join("missing/config.yaml"), "cfg".into()),
+        ];
+        assert!(save_config(&paths, files).is_err());
+        assert_eq!(fs::read_to_string(url).unwrap(), "old");
+        assert!(!paths.sub_txt().exists());
+        assert!(update_cfg(&paths, Some("http://example.org"), None, None)
+            .unwrap_err().contains("HTTPS"));
+        assert!(!paths.api_secret().exists());
+    }
 
     #[test]
     fn test_transform_clash_yaml_injects_tun_and_secret() {

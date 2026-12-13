@@ -4,8 +4,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const REMOTE_VERSION_URL: &str =
-    "https://raw.githubusercontent.com/fluffystuks/mihomo-lite/rust/VERSION";
+pub const RELEASE_CHANNEL: &str = if cfg!(feature = "preview") {
+    "download/rust-build"
+} else {
+    "latest/download"
+};
 pub const GITHUB_REPO: &str = "fluffystuks/mihomo-lite";
 
 #[derive(Debug, Clone)]
@@ -17,6 +20,21 @@ pub struct Paths {
 impl Paths {
     pub fn detect() -> Self {
         let cfg_dir = detect_cfg_dir();
+        #[cfg(unix)]
+        for name in ["config.yaml", "config.yaml.bak", "subscription.url", "sub.txt", "api.secret"] {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+            if let Ok(file) = fs::OpenOptions::new().read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(cfg_dir.join(name))
+            {
+                if let Ok(meta) = file.metadata() {
+                    if meta.is_file() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 != 0 {
+                        if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                            eprintln!("Не удалось закрыть доступ к {name}: {e}");
+                        }
+                    }
+                }
+            }
+        }
         let mihomo_bin = detect_mihomo_bin(&cfg_dir);
         Self {
             cfg_dir,
@@ -151,10 +169,45 @@ pub fn find_in_path(program: &str) -> Option<PathBuf> {
     None
 }
 
+pub struct PrivateDir(pub PathBuf);
+
+impl PrivateDir {
+    pub fn new(parent: &Path) -> io::Result<Self> {
+        let mut id = [0; 16];
+        getrandom::getrandom(&mut id).map_err(|e| io::Error::other(e.to_string()))?;
+        let path = parent.join(format!(".mihomo-{:032x}", u128::from_le_bytes(id)));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 pub fn write_utf8_file(path: &Path, content: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = PrivateDir::new(path.parent().unwrap_or(Path::new(".")))?;
+        let tmp = dir.0.join("data");
+        let mut file = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        fs::rename(tmp, path)
+    }
+    #[cfg(not(unix))]
     fs::write(path, content.as_bytes())
 }
 
@@ -165,5 +218,26 @@ pub fn read_trimmed(path: &Path) -> Option<String> {
         None
     } else {
         Some(trimmed.to_string())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn private_files_and_cleanup() {
+        let work = PrivateDir::new(&env::temp_dir()).unwrap();
+        let path = work.0.join("config.yaml");
+        assert_eq!(fs::metadata(&work.0).unwrap().permissions().mode() & 0o777, 0o700);
+        for body in ["old", "new"] {
+            write_utf8_file(&path, body).unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::read_to_string(&path).unwrap(), body);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        drop(work);
+        assert!(!path.exists());
     }
 }

@@ -248,8 +248,8 @@ pub fn cmd_rule(paths: &Paths, args: &[String]) -> i32 {
                 return 1;
             }
             println!("Правило добавлено: {resolved}");
-            if is_mihomo_running() {
-                reload_mihomo(paths, mihomo_ram_mb());
+            if is_mihomo_running() && !reload_mihomo(paths, mihomo_ram_mb()) {
+                return 1;
             }
             0
         }
@@ -295,8 +295,8 @@ pub fn cmd_rule(paths: &Paths, args: &[String]) -> i32 {
                 eprintln!("{e}");
                 return 1;
             }
-            if is_mihomo_running() {
-                reload_mihomo(paths, mihomo_ram_mb());
+            if is_mihomo_running() && !reload_mihomo(paths, mihomo_ram_mb()) {
+                return 1;
             }
             0
         }
@@ -319,8 +319,8 @@ pub fn cmd_rule(paths: &Paths, args: &[String]) -> i32 {
                     eprintln!("{e}");
                     return 1;
                 }
-                if is_mihomo_running() {
-                    reload_mihomo(paths, mihomo_ram_mb());
+                if is_mihomo_running() && !reload_mihomo(paths, mihomo_ram_mb()) {
+                    return 1;
                 }
             }
             0
@@ -330,8 +330,8 @@ pub fn cmd_rule(paths: &Paths, args: &[String]) -> i32 {
                 eprintln!("{e}");
                 return 1;
             }
-            if is_mihomo_running() {
-                reload_mihomo(paths, mihomo_ram_mb());
+            if is_mihomo_running() && !reload_mihomo(paths, mihomo_ram_mb()) {
+                return 1;
             }
             0
         }

@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - rust
+      - main
     tags:
       - "v*"
   workflow_dispatch:
@@ -13,6 +14,8 @@ permissions:
 
 jobs:
   build:
+    env:
+      CHANNEL_FLAGS: ${{ github.ref == 'refs/heads/rust' && '--features preview' || '' }}
     name: Build ${{ matrix.asset }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -54,7 +57,7 @@ jobs:
 
       - name: Run tests
         if: matrix.target != 'x86_64-apple-darwin'
-        run: cargo test --locked || cargo test
+        run: cargo test --locked ${{ env.CHANNEL_FLAGS }}
 
       - name: Check Windows installer
         if: runner.os == 'Windows'
@@ -67,7 +70,7 @@ jobs:
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
           CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo build --locked --release --target ${{ matrix.target }}
+        run: cargo build --locked ${{ env.CHANNEL_FLAGS }} --release --target ${{ matrix.target }}
 
       - name: Prepare artifact
         shell: bash
@@ -84,9 +87,24 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build
-    if: github.ref == 'refs/heads/rust' || startsWith(github.ref, 'refs/tags/v')
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/rust' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - name: Select release tag
+        id: channel
+        run: |
+          version=$(cat VERSION)
+          [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          grep -Fx "version = \"$version\"" Cargo.toml
+          tag="v$version"
+          if [[ "$GITHUB_REF" == refs/heads/rust ]]; then
+            tag=rust-build
+          elif [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -95,6 +113,7 @@ jobs:
 
       - name: Generate SHA256SUMS
         run: |
+          cp VERSION dist/
           cd dist
           sha256sum mihomo-lite-* > SHA256SUMS.txt
 
@@ -102,7 +121,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
-          tag_name: ${{ github.ref_name == 'rust' && 'rust-build' || github.ref_name }}
+          tag_name: ${{ steps.channel.outputs.tag }}
+          overwrite_files: ${{ github.ref_name == 'rust' }}
           target_commitish: ${{ github.sha }}
           prerelease: ${{ github.ref_name == 'rust' }}
           generate_release_notes: ${{ github.ref_name != 'rust' }}

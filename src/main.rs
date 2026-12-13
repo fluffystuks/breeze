@@ -42,7 +42,7 @@ fn main() {
         "status" => cmd_status(&paths),
         "add" => {
             let Some(url) = args.get(1) else {
-                eprintln!("Использование: vpn add <URL-подписки>");
+                eprintln!("Использование: vpn add <HTTPS-ссылка-подписки>");
                 process::exit(1);
             };
             let selected_preset = if !paths.preset_txt().exists()

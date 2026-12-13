@@ -7,6 +7,16 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 GITHUB_REPO="fluffystuks/mihomo-lite"
 
+check_sha() {
+  local actual
+  if command -v sha256sum >/dev/null; then
+    actual="$(sha256sum "$1")"
+  else
+    actual="$(shasum -a 256 "$1")"
+  fi
+  [ "${actual%% *}" = "$2" ] || { echo "Ошибка SHA-256: $1" >&2; exit 1; }
+}
+
 case "$OS:$ARCH" in
   Darwin:arm64|Darwin:aarch64) ASSET="mihomo-lite-darwin-arm64" ;;
   Darwin:x86_64)               ASSET="mihomo-lite-darwin-amd64" ;;
@@ -43,31 +53,22 @@ elif [ "$OS" = "Linux" ]; then
     ASSET_NAME="mihomo-${ASSET_ARCH}-${TAG}.gz"
     DL_URL="https://github.com/MetaCubeX/mihomo/releases/download/${TAG}/${ASSET_NAME}"
 
-    TMP_GZ="$(mktemp /tmp/mihomo.XXXXXX.gz)"
+    TMP_GZ="$TMP_DIR/mihomo.gz"
     curl -fsSL "$DL_URL" -o "$TMP_GZ"
     EXPECTED_SHA="$(curl -fsSL -H "User-Agent: mihomo-lite" "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/${TAG}" 2>/dev/null | awk -v asset="$ASSET_NAME" '
-      index($0, "\"name\": \"" asset "\"") > 0 { found = 1; next }
-      found && /"name"[[:space:]]*:/ { found = 0 }
-      found && /"digest"[[:space:]]*:[[:space:]]*"sha256:[0-9a-fA-F]{64}"/ {
-        sub(/^.*sha256:/, "")
-        sub(/".*$/, "")
-        print tolower($0)
-        exit
+      BEGIN { RS = "," }
+      {
+        gsub(/[[:space:]]/, "")
+        if (index($0, "\"name\":")) found = index($0, "\"name\":\"" asset "\"")
+        if (found && match($0, /"digest":"sha256:[0-9a-fA-F]+"/)) {
+          hash = substr($0, RSTART, RLENGTH)
+          sub(/^.*sha256:/, "", hash)
+          sub(/"$/, "", hash)
+          print tolower(hash)
+        }
       }
-    ' || true)"
-    if [ -n "$EXPECTED_SHA" ]; then
-      ACTUAL_SHA=""
-      if command -v sha256sum >/dev/null 2>&1; then
-        ACTUAL_SHA="$(sha256sum "$TMP_GZ" | awk '{print tolower($1)}')"
-      elif command -v shasum >/dev/null 2>&1; then
-        ACTUAL_SHA="$(shasum -a 256 "$TMP_GZ" | awk '{print tolower($1)}')"
-      fi
-      if [ -n "$ACTUAL_SHA" ] && [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-        echo "Ошибка: не совпала контрольная сумма SHA-256 для $ASSET_NAME!"
-        rm -f "$TMP_GZ"
-        exit 1
-      fi
-    fi
+    ')"
+    check_sha "$TMP_GZ" "$EXPECTED_SHA"
     gzip -t "$TMP_GZ" || { echo "Ошибка: скачанный архив повреждён ($DL_URL)"; rm -f "$TMP_GZ"; exit 1; }
     gzip -d "$TMP_GZ"
     chmod +x "${TMP_GZ%.gz}"
@@ -78,7 +79,12 @@ elif [ "$OS" = "Linux" ]; then
   fi
 
   MIHOMO_BIN="$(command -v mihomo)"
-  sudo mkdir -p "$MIHOMO_DIR"
+  if [ ! -e "$MIHOMO_DIR" ]; then
+    sudo install -d -m 700 -o "$(id -u)" "$MIHOMO_DIR"
+  elif [ ! -w "$MIHOMO_DIR" ]; then
+    echo "Нет прав на запись в $MIHOMO_DIR. Проверьте владельца существующей конфигурации." >&2
+    exit 1
+  fi
 
   sudo tee /etc/systemd/system/mihomo.service >/dev/null <<EOF
 [Unit]
@@ -101,19 +107,12 @@ fi
 
 # Install mihomo-lite binary (vpn)
 TMP_VPN="$TMP_DIR/vpn"
-BASE="https://github.com/$GITHUB_REPO/releases/download/rust-build"
+CHANNEL=latest/download
+if [ "${MIHOMO_LITE_CHANNEL:-}" = rust ]; then CHANNEL=download/rust-build; fi
+BASE="https://github.com/$GITHUB_REPO/releases/$CHANNEL"
 curl -fsSL --retry 2 "$BASE/$ASSET" -o "$TMP_VPN"
 curl -fsSL --retry 2 "$BASE/SHA256SUMS.txt" -o "$TMP_DIR/sums"
 EXPECTED_SHA="$(awk -v a="$ASSET" '$2 == a {print $1}' "$TMP_DIR/sums")"
-check_sha() {
-  local actual
-  if command -v sha256sum >/dev/null; then
-    actual="$(sha256sum "$1")"
-  else
-    actual="$(shasum -a 256 "$1")"
-  fi
-  [ "${actual%% *}" = "$2" ] || { echo "Ошибка SHA-256: $1" >&2; exit 1; }
-}
 check_sha "$TMP_VPN" "$EXPECTED_SHA"
 
 if [ "$OS" = Darwin ]; then
@@ -141,8 +140,7 @@ EOF
     sudo install -o root -g wheel -m 755 "$TMP_DIR/mihomo" "$HELPER/mihomo"
   fi
   if [ ! -d "$MIHOMO_DIR" ]; then
-    sudo mkdir -p "$MIHOMO_DIR"
-    sudo chown "$(id -u)" "$MIHOMO_DIR"
+    sudo install -d -m 700 -o "$(id -u)" "$MIHOMO_DIR"
   fi
 fi
 
