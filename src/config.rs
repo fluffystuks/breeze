@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+#[cfg(not(windows))]
 use std::process::Command;
 use std::time::{Duration, Instant};
 use std::path::PathBuf;
@@ -668,6 +669,9 @@ pub fn update_cfg(
     };
 
     println!("Проверяю конфиг через mihomo -t...");
+    #[cfg(windows)]
+    let mut cmd = crate::windows::hidden(&paths.mihomo_bin);
+    #[cfg(not(windows))]
     let mut cmd = Command::new(&paths.mihomo_bin);
     cmd.args(["-t", "-f"])
         .arg(&test_cfg)

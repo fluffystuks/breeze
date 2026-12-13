@@ -53,6 +53,14 @@ try {
     }
     foreach ($process in $tray) { Stop-Process -Id $process.ProcessId -Force }
     Copy-Item -LiteralPath "$tmp\vpn.exe" -Destination $vpnExe -Force
+    $previousSync = $env:MIHOMO_SYNC_LAUNCHER
+    try {
+        $env:MIHOMO_SYNC_LAUNCHER = '1'
+        & $vpnExe
+        if ($LASTEXITCODE -ne 0) { Write-Warning 'Launcher setup failed. Retry with vpn status.' }
+    } finally {
+        $env:MIHOMO_SYNC_LAUNCHER = $previousSync
+    }
     if ($tray) { & $vpnExe tray on }
 } finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force

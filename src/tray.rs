@@ -8,6 +8,22 @@ pub fn run_tray(_paths: &Paths) -> i32 {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn run_tray(paths: &Paths) -> i32 {
+    // Older Run entries launch "vpn.exe tray run" directly in a console.
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn FreeConsole() -> i32;
+        }
+        // SAFETY: no arguments, affects only this process. A background
+        // launch may already have no console attached.
+        unsafe {
+            FreeConsole();
+        }
+        if let Err(e) = crate::windows::sync_launcher(paths, false) {
+            eprintln!("Не удалось настроить лаунчер: {e}");
+        }
+    }
     native::run(paths.clone())
 }
 
@@ -35,7 +51,7 @@ mod native {
     use crate::presets::save_mode;
     use crate::system::{
         cmd_off, cmd_on, fetch_remote_version, is_mihomo_running, is_update_check_enabled,
-        is_version_greater, now_unix_secs, open_web_ui, read_update_state, upgrade_client,
+        is_version_greater, now_unix_secs, open_web_ui, read_update_state,
         write_update_state, UpdateState,
     };
 
@@ -531,7 +547,13 @@ mod native {
                                 let _ = act_proxy.send_event(UserEvent::StateUpdated(fresh));
                                 return;
                             } else if action_id == "upgrade_client" {
-                                let _ = upgrade_client(&act_paths);
+                                #[cfg(windows)]
+                                if let Ok(exe) = std::env::current_exe() {
+                                    // The updater stops the tray before replacing vpn.exe.
+                                    let _ = crate::windows::hidden(exe).args(["upgrade", "client"]).spawn();
+                                }
+                                #[cfg(not(windows))]
+                                let _ = crate::system::upgrade_client(&act_paths);
                                 return;
                             }
 

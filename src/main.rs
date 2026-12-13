@@ -6,6 +6,8 @@ mod presets;
 mod rules;
 mod system;
 mod tray;
+#[cfg(windows)]
+mod windows;
 
 use std::env;
 use std::io::{self, Write};
@@ -28,6 +30,23 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let paths = Paths::detect();
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("status");
+
+    #[cfg(windows)]
+    {
+        let force = args.is_empty() && env::var("MIHOMO_SYNC_LAUNCHER").as_deref() == Ok("1");
+        // Clients predating the launcher cannot run a post-upgrade hook.
+        if force || matches!(cmd, "status" | "on") {
+            if let Err(e) = windows::sync_launcher(&paths, force) {
+                eprintln!("Не удалось настроить лаунчер: {e}");
+                if force {
+                    process::exit(1);
+                }
+            }
+            if force {
+                return;
+            }
+        }
+    }
 
     let code = match cmd {
         "on" => {

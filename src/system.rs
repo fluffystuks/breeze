@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use crate::windows::{hidden, install_launcher};
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -157,10 +159,7 @@ pub fn is_mihomo_running() -> bool {
 
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        Command::new("tasklist")
-            .creation_flags(CREATE_NO_WINDOW)
+        hidden("tasklist")
             .args(["/FI", "IMAGENAME eq mihomo.exe", "/NH"])
             .output()
             .ok()
@@ -190,7 +189,7 @@ pub fn mihomo_ram_mb() -> Option<f64> {
 
     #[cfg(windows)]
     {
-        let out = Command::new("tasklist")
+        let out = hidden("tasklist")
             .args(["/FI", "IMAGENAME eq mihomo.exe", "/FO", "CSV", "/NH"])
             .output()
             .ok()?;
@@ -234,7 +233,7 @@ pub fn open_web_ui(paths: &Paths) -> i32 {
     #[cfg(target_os = "windows")]
     {
         let script = format!("$ErrorActionPreference = 'Stop'; Start-Process -FilePath '{url}'");
-        let result = Command::new("powershell.exe")
+        let result = hidden("powershell.exe")
             .args(["-NoProfile", "-Command", &script])
             .status();
         if !result.is_ok_and(|s| s.success()) {
@@ -335,7 +334,7 @@ pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
         let ps_cmd = format!(
             "$ErrorActionPreference = 'Stop'; Start-Process -FilePath '{bin}' -ArgumentList '-d \"{dir}\"' -Verb RunAs -WindowStyle Hidden"
         );
-        let status = Command::new("powershell.exe")
+        let status = hidden("powershell.exe")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cmd])
             .status();
         match status {
@@ -376,7 +375,7 @@ pub fn cmd_off(_paths: &Paths) -> i32 {
     #[cfg(target_os = "windows")]
     {
         if is_mihomo_running() {
-            let result = Command::new("powershell.exe")
+            let result = hidden("powershell.exe")
                 .args([
                     "-NoProfile",
                     "-ExecutionPolicy",
@@ -587,9 +586,8 @@ pub fn cmd_update_check(paths: &Paths, arg: &str) -> i32 {
 }
 
 #[cfg(any(windows, test))]
-fn tray_startup_command(exe: &str) -> String {
-    let exe = exe.replace('\'', "''");
-    format!(r#"powershell.exe -NoProfile -WindowStyle Hidden -Command "& '{exe}' tray on""#)
+fn tray_startup_command(launcher: &str, exe: &str) -> String {
+    format!(r#""{launcher}" tray "{exe}""#)
 }
 
 #[cfg_attr(target_os = "linux", allow(unused_variables))]
@@ -682,13 +680,16 @@ pub fn cmd_autostart(paths: &Paths, arg: &str) -> i32 {
 
                 let bin = paths.mihomo_bin.to_string_lossy().replace('\'', "''");
                 let dir = paths.cfg_dir.to_string_lossy().replace('\'', "''");
-                // Keep the task alive for the lifetime of the core in a hidden console.
-                let launch = format!("& '{bin}' -d '{dir}'; exit $LASTEXITCODE");
-                let launch = base64::engine::general_purpose::STANDARD
-                    .encode(launch.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+                let launcher = match install_launcher(paths) {
+                    Ok(path) => path.to_string_lossy().replace('\'', "''"),
+                    Err(e) => {
+                        eprintln!("Не удалось установить vpn-launcher.exe: {e}");
+                        return 1;
+                    }
+                };
                 let ps = format!(
                     "$ErrorActionPreference = 'Stop'; \
-                     $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -WindowStyle Hidden -EncodedCommand {launch}' -WorkingDirectory '{dir}'; \
+                     $a = New-ScheduledTaskAction -Execute '{launcher}' -Argument 'core \"{bin}\"' -WorkingDirectory '{dir}'; \
                      $t = New-ScheduledTaskTrigger -AtLogOn; $t.Delay = 'PT5S'; \
                      $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero); \
                      $p = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Highest; \
@@ -702,7 +703,7 @@ pub fn cmd_autostart(paths: &Paths, arg: &str) -> i32 {
                      -ArgumentList '-NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}'; \
                      exit $p.ExitCode"
                 );
-                let result = Command::new("powershell.exe")
+                let result = hidden("powershell.exe")
                     .args(["-NoProfile", "-Command", &elevate])
                     .status();
                 if !result.is_ok_and(|s| s.success()) {
@@ -714,7 +715,7 @@ pub fn cmd_autostart(paths: &Paths, arg: &str) -> i32 {
             }
             "off" => {
                 if windows_task_exists(task) {
-                    let result = Command::new("powershell.exe")
+                    let result = hidden("powershell.exe")
                         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &format!("$ErrorActionPreference = 'Stop'; $p = Start-Process schtasks.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '/Delete /TN \"{task}\" /F'; exit $p.ExitCode")])
                         .status();
                     if !result.is_ok_and(|s| s.success()) {
@@ -858,13 +859,14 @@ fn disable_subscription_updates() -> io::Result<()> {
 }
 
 #[cfg(target_os = "windows")]
-fn enable_subscription_updates(_paths: &Paths, exe: &std::path::Path, hours: u64) -> io::Result<()> {
+fn enable_subscription_updates(paths: &Paths, exe: &std::path::Path, hours: u64) -> io::Result<()> {
     if hours > 23 {
         return Err(io::Error::other("Планировщик Windows поддерживает почасовой интервал от 1 до 23 часов"));
     }
+    let launcher = install_launcher(paths)?;
     update_scheduler_command(Command::new("schtasks.exe").args([
         "/Create", "/F", "/SC", "HOURLY", "/MO", &hours.to_string(),
-        "/TN", "mihomo-lite-autoupdate", "/TR", &format!("\"{}\" update", exe.display()),
+        "/TN", "mihomo-lite-autoupdate", "/TR", &format!(r#""{}" update "{}""#, launcher.display(), exe.display()),
     ]))
 }
 
@@ -972,7 +974,7 @@ pub fn is_tray_running() -> bool {
 
     #[cfg(windows)]
     {
-        Command::new("powershell.exe")
+        hidden("powershell.exe")
             .args([
                 "-NoProfile",
                 "-Command",
@@ -998,7 +1000,7 @@ pub fn stop_tray() {
 
     #[cfg(windows)]
     {
-        let _ = Command::new("powershell.exe")
+        let _ = hidden("powershell.exe")
             .args([
                 "-NoProfile",
                 "-Command",
@@ -1012,19 +1014,14 @@ pub fn stop_tray() {
 
 pub fn spawn_tray_detached() -> io::Result<()> {
     let exe = env::current_exe()?;
+    #[cfg(windows)]
+    let mut cmd = hidden(exe);
+    #[cfg(not(windows))]
     let mut cmd = Command::new(exe);
     cmd.args(["tray", "run"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x00000008;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
-    }
 
     cmd.spawn()?;
     Ok(())
@@ -1123,7 +1120,14 @@ pub fn cmd_tray(paths: &Paths, args: &[String]) -> i32 {
                 let reg_name = "mihomo-lite-tray";
                 match as_sub {
                     "on" => {
-                        let val = tray_startup_command(&exe.to_string_lossy());
+                        let launcher = match install_launcher(paths) {
+                            Ok(path) => path,
+                            Err(e) => {
+                                eprintln!("Не удалось установить vpn-launcher.exe: {e}");
+                                return 1;
+                            }
+                        };
+                        let val = tray_startup_command(&launcher.to_string_lossy(), &exe.to_string_lossy());
                         let result = Command::new("reg")
                             .args(["add", reg_key, "/v", reg_name, "/t", "REG_SZ", "/d", &val, "/f"])
                             .status();
@@ -1304,6 +1308,15 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
             let _ = spawn_tray_detached();
         }
         return Err(e);
+    }
+
+    #[cfg(windows)]
+    {
+        // Only the replacement binary contains the new launcher and migration code.
+        let sync = hidden(&current_exe).env("MIHOMO_SYNC_LAUNCHER", "1").status();
+        if !sync.is_ok_and(|status| status.success()) {
+            eprintln!("Не удалось обновить лаунчер. Повторите настройку через vpn status.");
+        }
     }
 
     write_update_state(
@@ -1538,7 +1551,7 @@ pub fn upgrade_core(paths: &Paths) -> i32 {
                 tmp_archive.to_string_lossy().replace('\'', "''"),
                 tmp_dir.to_string_lossy().replace('\'', "''")
             );
-            let ok_zip = Command::new("powershell.exe")
+            let ok_zip = hidden("powershell.exe")
                 .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_extract])
                 .status()
                 .map(|s| s.success())
@@ -1685,7 +1698,7 @@ pub fn cmd_uninstall(paths: &Paths) -> i32 {
                 exit 1
             }
         "#;
-        if let Err(e) = Command::new("powershell.exe")
+        if let Err(e) = hidden("powershell.exe")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
             .current_dir(env::temp_dir())
             .env("MIHOMO_UNINSTALL_DIR", dir)
@@ -1736,9 +1749,20 @@ mod tests {
 
     #[test]
     fn hidden_tray_startup_quotes_path() {
-        let cmd = tray_startup_command(r"C:\O'Brien & Co\vpn.exe");
-        assert!(cmd.contains("-WindowStyle Hidden"));
-        assert!(cmd.contains(r"& 'C:\O''Brien & Co\vpn.exe' tray on"));
+        let cmd = tray_startup_command(r"C:\Мой VPN\vpn-launcher.exe", r"C:\O'Brien & Co\vpn.exe");
+        assert_eq!(cmd, r#""C:\Мой VPN\vpn-launcher.exe" tray "C:\O'Brien & Co\vpn.exe""#);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn embedded_launcher_uses_gui_subsystem() {
+        let temp = crate::paths::PrivateDir::new(&env::temp_dir()).unwrap();
+        let paths = Paths { cfg_dir: temp.0.clone(), mihomo_bin: PathBuf::new() };
+        let launcher = install_launcher(&paths).unwrap();
+        let pe = fs::read(&launcher).unwrap();
+        let header = u32::from_le_bytes(pe[60..64].try_into().unwrap()) as usize;
+        assert_eq!(&pe[header + 92..header + 94], &2u16.to_le_bytes());
+        assert!(!Command::new(launcher).status().unwrap().success());
     }
 
     #[test]
