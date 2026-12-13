@@ -1,6 +1,6 @@
 [package]
 name = "mihomo-lite"
-version = "1.0.7"
+version = "1.0.8"
 edition = "2021"
 description = "Lightweight cross-platform mihomo VPN (TUN) client with built-in system tray"
 license = "MIT"
@@ -8,9 +8,6 @@ license = "MIT"
 [[bin]]
 name = "vpn"
 path = "src/main.rs"
-
-[features]
-preview = []
 
 [dependencies]
 ring = "0.17"

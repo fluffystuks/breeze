@@ -58,13 +58,13 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPReq
     url = f"http://127.0.0.1:{server.server_port}/dist"
     if windows:
         source = Path("windows/install.ps1").read_text(encoding="utf-8-sig")
-        source = source.replace("https://github.com/fluffystuks/mihomo-lite/releases/$channel", url)
+        source = source.replace("https://github.com/fluffystuks/mihomo-lite/releases/latest/download", url)
         script = Path(os.environ["RUNNER_TEMP"]) / "setup.ps1"
         script.write_text(source, encoding="utf-8-sig")
         install = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script]
     else:
         source = Path("install.sh").read_text()
-        source = source.replace("https://github.com/$GITHUB_REPO/releases/$CHANNEL", url)
+        source = source.replace("https://github.com/$GITHUB_REPO/releases/latest/download", url)
         install = ["bash", "-c", source]
     run(*install)
     assert hashlib.sha256(vpn.read_bytes()).hexdigest() == digest
@@ -76,8 +76,8 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPReq
     if not windows:
         config += "tun:\n  enable: true\n  auto-route: true\n  route-address: [192.0.2.0/24]\n"
     (cfg / "config.yaml").write_text(config)
-    if os.environ.get("GITHUB_REF_TYPE") == "tag":
-        # Exercise the actual upgrade path against the published preview channel.
+    if os.environ.get("GITHUB_REF_TYPE") == "tag" or os.environ.get("GITHUB_REF") == "refs/heads/main":
+        # Exercise the actual upgrade path against the published stable channel.
         # Build a lower version without touching release metadata or artifacts.
         old = Path(os.environ["RUNNER_TEMP"]) / "upgrade-client"
         old.mkdir()
@@ -89,7 +89,7 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPReq
         manifest = Path("Cargo.toml").read_text().replace(f'version = "{version}"', 'version = "0.0.0"', 1)
         (old / "Cargo.toml").write_text(manifest)
         target = Path("target").resolve()
-        run("cargo", "build", "--offline", "--features", "preview", "--target-dir", target, cwd=old)
+        run("cargo", "build", "--offline", "--target-dir", target, cwd=old)
         previous = target / "debug" / vpn.name
         if not mac and not windows:
             run("sudo", "install", "-m", "755", previous, vpn)

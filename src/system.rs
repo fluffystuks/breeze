@@ -1260,7 +1260,7 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
     }
 
     let asset = release_asset_name();
-    let tag = if cfg!(feature = "preview") { "rust-build".to_owned() } else { format!("v{remote}") };
+    let tag = format!("v{remote}");
     let base = format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}");
     let url = format!("{base}/{asset}");
     println!("Скачиваю mihomo-lite v{remote} ({asset})...");

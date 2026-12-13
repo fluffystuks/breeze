@@ -22,7 +22,7 @@
 В Терминале выполните одну команду и введите пароль администратора по запросу.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/v1.0.7/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/install.sh | bash
 ```
 
 Откройте новую вкладку терминала. Клиент установлен в `~/.local/bin/vpn`. На чистой системе ядром управляет `launchd`. Если mihomo уже установлен через Homebrew, клиент продолжит использовать `brew services`.
@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/v1.0.7/inst
 В обычном окне PowerShell 5.1 или новее выполните
 
 ```powershell
-(irm https://raw.githubusercontent.com/fluffystuks/mihomo-lite/v1.0.7/windows/install.ps1).TrimStart([char]0xFEFF) | iex
+(irm https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/windows/install.ps1).TrimStart([char]0xFEFF) | iex
 ```
 
 Команда `vpn` доступна сразу. Клиент находится в `%LOCALAPPDATA%\mihomo\bin`. При включении VPN подтвердите запрос прав администратора для TUN.
@@ -52,9 +52,9 @@ vpn tray on
 
 При установке и обновлении клиент переводит существующие записи на лаунчер, сохраняя расписание. Для изменения задания VPN Windows может запросить права администратора. После обновления со старой версии миграция также выполняется при первом запуске трея, `vpn on` или `vpn status`.
 
-Чтобы обновить клиент до свежей сборки ветки, повторите команду установки. Повторно вводить подписку не нужно.
+Для обновления стабильной версии выполните `vpn upgrade client`.
 
-Для предварительной сборки задайте переменную окружения `MIHOMO_LITE_CHANNEL=rust` перед установкой и используйте ветку `rust` вместо тега версии в URL установщика. Сборки из `rust` получают обновления из `rust-build`, стабильные версии — из релизов `vX.Y.Z`.
+Если вы использовали предварительную сборку, один раз повторите команду установки из `main`. Подписка и пользовательские правила сохранятся.
 
 ### Linux
 

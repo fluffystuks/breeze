@@ -27,8 +27,7 @@ function Get-VerifiedFile($url, $path, $hash) {
     }
 }
 
-$channel = if ($env:MIHOMO_LITE_CHANNEL -eq "rust") { "download/rust-build" } else { "latest/download" }
-$base = "https://github.com/fluffystuks/mihomo-lite/releases/$channel"
+$base = "https://github.com/fluffystuks/mihomo-lite/releases/latest/download"
 $asset = "mihomo-lite-windows-$arch.exe"
 $tmp = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path $tmp | Out-Null

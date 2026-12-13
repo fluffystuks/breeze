@@ -4,11 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const RELEASE_CHANNEL: &str = if cfg!(feature = "preview") {
-    "download/rust-build"
-} else {
-    "latest/download"
-};
+pub const RELEASE_CHANNEL: &str = "latest/download";
 pub const GITHUB_REPO: &str = "fluffystuks/mihomo-lite";
 
 #[derive(Debug, Clone)]

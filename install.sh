@@ -93,9 +93,7 @@ fi
 
 # Install mihomo-lite binary (vpn)
 TMP_VPN="$TMP_DIR/vpn"
-CHANNEL=latest/download
-if [ "${MIHOMO_LITE_CHANNEL:-}" = rust ]; then CHANNEL=download/rust-build; fi
-BASE="https://github.com/$GITHUB_REPO/releases/$CHANNEL"
+BASE="https://github.com/$GITHUB_REPO/releases/latest/download"
 curl -fsSL --retry 2 "$BASE/$ASSET" -o "$TMP_VPN"
 curl -fsSL --retry 2 "$BASE/SHA256SUMS.txt" -o "$TMP_DIR/sums"
 EXPECTED_SHA="$(awk -v a="$ASSET" '$2 == a {print $1}' "$TMP_DIR/sums")"
