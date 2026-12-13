@@ -584,6 +584,12 @@ pub fn cmd_update_check(paths: &Paths, arg: &str) -> i32 {
     }
 }
 
+#[cfg(any(windows, test))]
+fn tray_startup_command(exe: &str) -> String {
+    let exe = exe.replace('\'', "''");
+    format!(r#"powershell.exe -NoProfile -WindowStyle Hidden -Command "& '{exe}' tray on""#)
+}
+
 #[cfg_attr(target_os = "linux", allow(unused_variables))]
 pub fn cmd_autostart(paths: &Paths, arg: &str) -> i32 {
     let sub = if arg.is_empty() { "status" } else { arg };
@@ -674,9 +680,13 @@ pub fn cmd_autostart(paths: &Paths, arg: &str) -> i32 {
 
                 let bin = paths.mihomo_bin.to_string_lossy().replace('\'', "''");
                 let dir = paths.cfg_dir.to_string_lossy().replace('\'', "''");
+                // Keep the task alive for the lifetime of the core in a hidden console.
+                let launch = format!("& '{bin}' -d '{dir}'; exit $LASTEXITCODE");
+                let launch = base64::engine::general_purpose::STANDARD
+                    .encode(launch.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
                 let ps = format!(
                     "$ErrorActionPreference = 'Stop'; \
-                     $a = New-ScheduledTaskAction -Execute '{bin}' -Argument '-d \"{dir}\"' -WorkingDirectory '{dir}'; \
+                     $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -WindowStyle Hidden -EncodedCommand {launch}' -WorkingDirectory '{dir}'; \
                      $t = New-ScheduledTaskTrigger -AtLogOn; $t.Delay = 'PT5S'; \
                      $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero); \
                      $p = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Highest; \
@@ -1006,10 +1016,14 @@ pub fn cmd_tray(paths: &Paths, args: &[String]) -> i32 {
                 let reg_name = "mihomo-lite-tray";
                 match as_sub {
                     "on" => {
-                        let val = format!("\"{}\" tray run", exe.display());
-                        let _ = Command::new("reg")
+                        let val = tray_startup_command(&exe.to_string_lossy());
+                        let result = Command::new("reg")
                             .args(["add", reg_key, "/v", reg_name, "/t", "REG_SZ", "/d", &val, "/f"])
                             .status();
+                        if !result.is_ok_and(|s| s.success()) {
+                            eprintln!("Не удалось включить автозапуск иконки в трее");
+                            return 1;
+                        }
                         println!("Автозапуск иконки в трее включён");
                         0
                     }
@@ -1482,6 +1496,13 @@ pub fn cmd_uninstall(paths: &Paths) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_tray_startup_quotes_path() {
+        let cmd = tray_startup_command(r"C:\O'Brien & Co\vpn.exe");
+        assert!(cmd.contains("-WindowStyle Hidden"));
+        assert!(cmd.contains(r"& 'C:\O''Brien & Co\vpn.exe' tray on"));
+    }
 
     #[test]
     fn test_version_compare() {
