@@ -551,6 +551,7 @@ pub fn cmd_update_check(paths: &Paths, arg: &str) -> i32 {
     }
 }
 
+#[cfg_attr(target_os = "linux", allow(unused_variables))]
 pub fn cmd_autostart(paths: &Paths, arg: &str) -> i32 {
     let sub = if arg.is_empty() { "status" } else { arg };
     #[cfg(target_os = "macos")]
@@ -674,6 +675,7 @@ pub fn cmd_autoupdate(paths: &Paths, args: &[String]) -> i32 {
     match sub {
         "on" | _ if sub.chars().all(|c| c.is_ascii_digit()) => {
             let _ = write_utf8_file(&paths.autoupdate_hours(), &format!("{hours}\n"));
+            #[cfg(not(target_os = "linux"))]
             let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("vpn"));
             #[cfg(target_os = "macos")]
             {
@@ -871,7 +873,9 @@ pub fn cmd_tray(paths: &Paths, args: &[String]) -> i32 {
             0
         }
         "autostart" => {
+            #[cfg(not(target_os = "linux"))]
             let as_sub = args.get(1).map(|s| s.as_str()).unwrap_or("status");
+            #[cfg(not(target_os = "linux"))]
             let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("vpn"));
             #[cfg(target_os = "macos")]
             {

@@ -91,8 +91,8 @@ fn detect_device_headers() -> (String, &'static str, String, &'static str) {
 
     #[cfg(target_os = "linux")]
     {
-        let hwid = read_trimmed(Path::new("/etc/machine-id"))
-            .or_else(|| read_trimmed(Path::new("/var/lib/dbus/machine-id")))
+        let hwid = read_trimmed(std::path::Path::new("/etc/machine-id"))
+            .or_else(|| read_trimmed(std::path::Path::new("/var/lib/dbus/machine-id")))
             .unwrap_or_default();
         let ver = Command::new("uname")
             .arg("-r")

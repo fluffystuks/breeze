@@ -19,11 +19,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             asset: mihomo-lite-darwin-arm64
             bin: vpn
-          - os: macos-13
+          - os: macos-latest
             target: x86_64-apple-darwin
             asset: mihomo-lite-darwin-amd64
             bin: vpn
@@ -53,6 +53,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Run tests
+        if: matrix.target != 'x86_64-apple-darwin'
         run: cargo test --locked || cargo test
 
       - name: Build release binary

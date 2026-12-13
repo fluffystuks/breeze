@@ -4,59 +4,51 @@
 
 ## Архитектура проекта
 
-`mihomo-lite` — лёгкий кроссплатформенный VPN-клиент (режим `TUN`) на базе ядра `mihomo` без внешних зависимостей. Кодовая база имеет зеркальную модульную структуру для Unix и Windows:
+`mihomo-lite` — лёгкий кроссплатформенный VPN-клиент (режим `TUN`) на базе ядра `mihomo`, реализованный в виде единого нативного бинарника на **Rust** (`vpn` / `vpn.exe`) со встроенным системным треем.
 
-| Назначение | macOS / Linux | Windows |
-| --- | --- | --- |
-| Точка входа CLI + автодополнение | `vpn.zsh` | `windows/vpn.ps1` |
-| API ядра (`127.0.0.1:9090`), пинг, смена нод | `lib/api.zsh` | `windows/lib/api.ps1` |
-| Загрузка подписки и генерация `config.yaml` | `lib/config.zsh` | `windows/lib/config.ps1` |
-| Пресеты маршрутизации (`smart-ru`, `custom`, `provider`) | `lib/presets.zsh` | `windows/lib/presets.ps1` |
-| Пользовательские правила (`custom-rules.txt`) | `lib/rules.zsh` | `windows/lib/rules.ps1` |
-| Жизненный цикл (`on/off/status/doctor/autostart/autoupdate/tray/upgrade`) | `lib/system.zsh` | `windows/lib/system.ps1` |
-| Системный трей / Menu Bar | `macos/tray.swift` | `windows/Tray.cs` + `windows/Launcher.cs` |
-| Установщик | `install.sh` | `windows/install.ps1` |
-| Версия клиента (semver) | `VERSION` | `VERSION` |
+| Назначение | Файл |
+| --- | --- |
+| Точка входа CLI и маршрутизация команд | `src/main.rs` |
+| Определение путей (`cfg_dir`, `mihomo`) | `src/paths.rs` |
+| API ядра (`127.0.0.1:9090`), пинг, смена нод, trace | `src/api.rs` |
+| Загрузка подписки и генерация `config.yaml` | `src/config.rs` |
+| Пресеты маршрутизации (`smart-ru`, `smart-ru-lite`, `custom`, `provider`) | `src/presets.rs` |
+| Пользовательские правила (`custom-rules.txt`) и IDN | `src/rules.rs` |
+| Жизненный цикл (`on/off/status/doctor/autostart/autoupdate/upgrade`) | `src/system.rs` |
+| Системный трей / Menu Bar (macOS, Windows) | `src/tray.rs` |
+| Автодополнение (`zsh`, `bash`, `powershell`) | `src/completions.rs` |
+| Установщики | `install.sh`, `windows/install.ps1` |
+| Сборка релизов (CI/CD) | `.github/workflows/release.yml` |
+| Версия клиента (semver) | `Cargo.toml`, `VERSION` |
 
 ## Обязательные правила
 
 1. **Кроссплатформенный паритет:**
-   - Любую новую команду, флаг, автодополнение, настройку или пункт трея добавляйте симметрично в Unix (`vpn.zsh`, `lib/*.zsh`, `macos/tray.swift`) и Windows (`windows/vpn.ps1`, `windows/lib/*.ps1`, `windows/Tray.cs`).
-   - При изменении CLI-команд или флагов обновляйте справку (`_vpn_help` / `Show-VpnHelp`) и `README.md`.
+   - При изменении CLI-команд, пресетов или флагов обновляйте `src/main.rs`, `src/completions.rs`, `show_help()` в `src/system.rs` и `README.md`.
+   - Сохраняйте совместимость кода со всеми целевыми платформами (`macos`, `linux`, `windows`) и проверяйте `#[cfg(target_os = ...)]` импорты/переменные.
 
-2. **Совместимость оболочек и zero dependencies:**
-   - `vpn.zsh` и все `lib/*.zsh` должны оставаться совместимыми одновременно с **zsh** и **bash** (не используйте zsh-специфичный синтаксис без проверки `ZSH_VERSION`).
-   - Не добавляйте внешние пакетные зависимости: только штатные утилиты ОС (`curl`, `awk`, `sed`, `git`, опционально `python3` на Unix, `swiftc` на macOS; PowerShell 5.1+ и системный `csc.exe` на Windows).
-   - **Кодировки в PowerShell 5.1:** исходники `windows/**/*.ps1` храните в **UTF-8 с BOM** (иначе Windows PowerShell 5.1 ломает кириллицу и эмодзи), а пользовательские/генерируемые файлы (`config.yaml`, `custom-rules.txt`, `api.secret`, `mode.txt` и т.д.) читайте и пишите в **UTF-8 без BOM** через `[System.IO.File]` (избегайте `Add-Content`/`Get-Content` без явного UTF-8).
-
-3. **Хранение данных пользователя:**
+2. **Хранение данных пользователя:**
    - Все конфиги и runtime-файлы лежат в `cfg_dir` (`/opt/homebrew/etc/mihomo`, `/usr/local/etc/mihomo`, `/etc/mihomo` или `%LOCALAPPDATA%\mihomo`), а не в корне репозитория:
-     `subscription.url`, `config.yaml`, `sub.txt`, `api.secret`, `preset.txt`, `mode.txt`, `custom-rules.txt`, `autostart.off`, `autoupdate.log`, `autoupdate.hours`, `client-update.state`, `mihomo-tray`, `mihomo-tray.exe`, `mihomo-lite-launcher.exe`.
+     `subscription.url`, `config.yaml`, `sub.txt`, `api.secret`, `preset.txt`, `mode.txt`, `custom-rules.txt`, `autostart.off`, `autoupdate.log`, `autoupdate.hours`, `client-update.state`.
+
+3. **Кодировка Windows-установщика:**
+   - `windows/install.ps1` храните в **UTF-8 с BOM** (для корректной работы кириллицы в Windows PowerShell 5.1).
 
 4. **Поведение при запуске VPN (`vpn on`) и обновлении:**
-   - Подписка обновляется **до** старта `mihomo` (до поднятия TUN) с коротким таймаутом (`VPN_UPDATE_TIMEOUT=5` / `-TimeoutSec 5`).
-   - При недоступности сервера подписки и наличии существующего `config.yaml` запуск VPN **не должен блокироваться** — выводится предупреждение и стартует текущий конфиг.
-   - При перезапуске трея во время `vpn upgrade` **нельзя удалять автозапуск трея** (`~/Library/LaunchAgents/com.mihomo-lite.tray.plist` на macOS и ключ реестра `HKCU:\Software\Microsoft\Windows\CurrentVersion\Run\mihomo-lite-tray` на Windows).
+   - Подписка обновляется **до** старта `mihomo` (до поднятия TUN) с коротким таймаутом (`timeout_override = Some(5)`).
+   - При недоступности сервера подписки и наличии существующего `config.yaml` запуск VPN не блокируется — выводится предупреждение и стартует текущий конфиг.
+   - При обновлении клиента (`vpn upgrade client`) автозапуск трея сохраняется.
 
-5. **Версионирование (`VERSION`):**
-   - Трей на macOS и Windows раз в 12 часов проверяет `https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/VERSION` и один раз уведомляет о новой версии.
-   - Не поднимайте `VERSION` на обычные коммиты без запроса пользователя — только при выпуске релиза.
+5. **Версионирование (`VERSION` и `Cargo.toml`):**
+   - Поднимайте `VERSION` и `version` в `Cargo.toml` синхронно только при выпуске релиза.
 
 6. **Работа с ветками Git:**
-   - Все изменения сначала коммитьте и пушьте в ветку `develop`.
-   - Мерджить `develop` в `main` можно **только по явной просьбе пользователя**.
+   - Мерджить в `main` можно **только по явной просьбе пользователя**.
 
 ## Проверка перед коммитом
 
-После изменений обязательно запускайте проверки:
-
 ```bash
-# Синтаксис zsh и bash
-zsh -n vpn.zsh lib/*.zsh
-bash -n vpn.zsh lib/*.zsh install.sh
-
-# Сборка macOS tray (если менялся macos/tray.swift)
-swiftc -O -framework Cocoa macos/tray.swift -o /tmp/mihomo-tray-test && rm -f /tmp/mihomo-tray-test
+cargo test --offline
+cargo build --release --offline
+bash -n install.sh
 ```
-
-> В изолированной песочнице для `swiftc` может потребоваться `-module-cache-path /tmp/swift-module-cache`.
