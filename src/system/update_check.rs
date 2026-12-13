@@ -1,4 +1,4 @@
-use std::fs;
+use std::{fs, io};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::paths::{write_utf8_file, Paths, GITHUB_REPO, RELEASE_CHANNEL, VERSION};
@@ -33,8 +33,27 @@ pub fn is_version_greater(remote: &str, local: &str) -> bool {
     r > l
 }
 
-pub fn is_update_check_enabled(paths: &Paths) -> bool {
-    !paths.update_check_off().exists()
+pub fn is_update_check_enabled(paths: &Paths) -> io::Result<bool> {
+    match fs::symlink_metadata(paths.update_check_off()) {
+        Ok(meta) if meta.is_file() => Ok(false),
+        Ok(_) => Err(io::Error::other("update-check.off должен быть обычным файлом")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn set_update_check_enabled(paths: &Paths, enabled: bool) -> io::Result<()> {
+    let flag = paths.update_check_off();
+    if enabled {
+        match fs::remove_file(flag) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    } else if is_update_check_enabled(paths)? {
+        write_utf8_file(&flag, "")
+    } else {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -95,7 +114,7 @@ pub fn fetch_remote_version(timeout_secs: u64) -> Option<String> {
 }
 
 pub(super) fn show_update_hint(paths: &Paths) {
-    if !is_update_check_enabled(paths) {
+    if !matches!(is_update_check_enabled(paths), Ok(true)) {
         return;
     }
     let st = read_update_state(paths);
@@ -108,27 +127,25 @@ pub(super) fn show_update_hint(paths: &Paths) {
 }
 
 pub fn cmd_update_check(paths: &Paths, arg: &str) -> i32 {
-    match arg {
-        "on" => {
-            let _ = fs::remove_file(paths.update_check_off());
-            println!("Автопроверка обновлений клиента включена");
-            0
+    let result = match arg {
+        "on" | "off" => {
+            let enabled = arg == "on";
+            set_update_check_enabled(paths, enabled).map(|()| enabled)
         }
-        "off" => {
-            let _ = write_utf8_file(&paths.update_check_off(), "");
-            println!("Автопроверка обновлений клиента выключена");
-            0
-        }
-        "" | "status" => {
-            if is_update_check_enabled(paths) {
-                println!("Автопроверка обновлений клиента: включена");
-            } else {
-                println!("Автопроверка обновлений клиента: выключена");
-            }
-            0
-        }
+        "" | "status" => is_update_check_enabled(paths),
         _ => {
-            eprintln!("Использование: vpn update-check <on|off|status>");
+            eprintln!("Использование: vpn update-check [on|off|status]");
+            return 1;
+        }
+    };
+    match result {
+        Ok(enabled) => {
+            let state = if enabled { "включена" } else { "выключена" };
+            println!("Автопроверка обновлений клиента: {state}");
+            0
+        }
+        Err(e) => {
+            eprintln!("Ошибка автопроверки обновлений клиента ({}): {e}", paths.update_check_off().display());
             1
         }
     }

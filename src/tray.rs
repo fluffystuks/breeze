@@ -30,7 +30,6 @@ pub fn run_tray(paths: &Paths) -> i32 {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod native {
     use std::collections::HashMap;
-    use std::fs;
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Duration;
@@ -47,12 +46,12 @@ mod native {
         api_get, api_request, last_delay, percent_encode, resolve_active_chain, resolve_group_name, tray_get,
     };
     use crate::config::update_and_reload;
-    use crate::paths::{write_utf8_file, Paths, VERSION};
+    use crate::paths::{Paths, VERSION};
     use crate::presets::save_mode;
     use crate::system::{
         cmd_off, cmd_on, fetch_remote_version, is_mihomo_running, is_update_check_enabled,
         is_version_greater, now_unix_secs, open_web_ui, read_update_state,
-        write_update_state, UpdateState,
+        set_update_check_enabled, write_update_state, UpdateState,
     };
 
     #[derive(Debug, Clone, PartialEq)]
@@ -314,7 +313,7 @@ mod native {
     }
 
     fn check_update_if_due(paths: &Paths, manual: bool) -> String {
-        if !manual && !is_update_check_enabled(paths) {
+        if !manual && !matches!(is_update_check_enabled(paths), Ok(true)) {
             return String::new();
         }
         let st = read_update_state(paths);
@@ -347,7 +346,7 @@ mod native {
         String::new()
     }
 
-    fn build_menu(paths: &Paths, st: &TrayState) -> Menu {
+    fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool) -> Menu {
         let menu = Menu::new();
 
         let status_label = if !st.running {
@@ -429,12 +428,16 @@ mod native {
             ));
         }
 
+        let setting = is_update_check_enabled(paths);
+        let label = if setting.is_err() {
+            "Автопроверка недоступна — проверьте update-check.off"
+        } else if toggle_failed {
+            "Автопроверка обновлений — не удалось сохранить"
+        } else {
+            "Автопроверка обновлений"
+        };
         let _ = menu.append(&CheckMenuItem::with_id(
-            "toggle_autocheck",
-            "Автопроверка обновлений",
-            true,
-            is_update_check_enabled(paths),
-            None,
+            "toggle_autocheck", label, setting.is_ok(), setting.unwrap_or(false), None,
         ));
 
         let _ = menu.append(&PredefinedMenuItem::separator());
@@ -470,7 +473,7 @@ mod native {
         };
         let initial_state = Arc::new(fetch_state(&paths, ""));
         let (icon, tooltip) = presentation(&initial_state);
-        let initial_menu = build_menu(&paths, &initial_state);
+        let initial_menu = build_menu(&paths, &initial_state, false);
 
         let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(initial_menu))
@@ -531,7 +534,7 @@ mod native {
                         let (icon, tooltip) = presentation(&st);
                         let _ = tray_icon.set_icon(Some(icon));
                         let _ = tray_icon.set_tooltip(Some(tooltip));
-                        let new_menu = build_menu(&paths, &st);
+                        let new_menu = build_menu(&paths, &st, false);
                         tray_icon.set_menu(Some(Box::new(new_menu)));
                         last_state = Arc::new(st);
                         *shared_state.lock().unwrap() = last_state.clone();
@@ -547,12 +550,12 @@ mod native {
                             return;
                         }
                         if id_str == "toggle_autocheck" {
-                            if is_update_check_enabled(&paths) {
-                                let _ = write_utf8_file(&paths.update_check_off(), "");
-                            } else {
-                                let _ = fs::remove_file(paths.update_check_off());
+                            let result = is_update_check_enabled(&paths)
+                                .and_then(|enabled| set_update_check_enabled(&paths, !enabled));
+                            if let Err(e) = &result {
+                                eprintln!("Не удалось изменить автопроверку обновлений: {e}");
                             }
-                            let new_menu = build_menu(&paths, &last_state);
+                            let new_menu = build_menu(&paths, &last_state, result.is_err());
                             tray_icon.set_menu(Some(Box::new(new_menu)));
                             return;
                         }

@@ -12,7 +12,7 @@ use update_check::show_update_hint;
 #[cfg(any(target_os = "macos", windows))]
 pub use update_check::{
     fetch_remote_version, is_update_check_enabled, is_version_greater, now_unix_secs,
-    read_update_state, write_update_state, UpdateState,
+    read_update_state, set_update_check_enabled, write_update_state, UpdateState,
 };
 pub use upgrade::cmd_upgrade;
 #[cfg(any(target_os = "macos", windows))]
@@ -66,14 +66,16 @@ pub fn show_help() {
 
 Система:
   autostart [on|off|status]            Автозапуск VPN при входе в систему
-  autoupdate [on [часы]|off|status]    Автообновление подписки (по умолч. раз в 2 ч.)
-  update-check [on|off|status]         Автопроверка обновлений клиента
+  autoupdate [on [часы]|часы|off|status]
+                                      Обновлять подписку каждые 1–{max_hours} ч. (по умолчанию 2 ч.)
+  update-check [on|off|status]         Автопроверка обновлений клиента в трее
   tray [on|off|status|autostart]       Иконка в системном трее / Menu Bar
   upgrade [client|core]                Обновить клиент mihomo-lite и ядро mihomo
   uninstall                            Удалить задачи, конфиги и автозапуск
   completions <zsh|bash|powershell>    Вывести скрипт автодополнения
   version                              Показать версию клиента
-  help                                 Показать эту справку"#
+  help                                 Показать эту справку"#,
+        max_hours = autoupdate::MAX_HOURS
     );
 }
 

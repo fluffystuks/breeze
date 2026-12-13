@@ -12,8 +12,9 @@ fn offline_start_and_service_failures() {
     };
     stub("pgrep", "exit 1");
     stub("sudo", "echo \"$*\" >> \"$HOME/calls\"");
-    stub("launchctl", "exit 0");
-    stub("systemctl", "exit 0");
+    for scheduler in ["launchctl", "systemctl"] {
+        stub(scheduler, r#"echo "$*" >> "$HOME/scheduler-calls""#);
+    }
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_vpn"))
             .env_clear()
@@ -39,6 +40,17 @@ fn offline_start_and_service_failures() {
     }
     assert!(run(&["autoupdate", "on", "3"]).status.success());
     assert_eq!(fs::read_to_string(dir.join("autoupdate.hours")).unwrap().trim(), "3");
+    let calls = fs::read(dir.join("scheduler-calls")).unwrap();
+    for args in [
+        &["on", "abc"][..], &["on", "0"], &["on", "-1"], &["on", "169"],
+        &["on", "2", "3"], &["4", "6"], &["off", "6"], &["status", "6"],
+    ] {
+        let result = run(&[&["autoupdate"][..], args].concat());
+        assert_eq!(result.status.code(), Some(1), "{args:?}");
+        assert!(!result.stderr.is_empty());
+    }
+    assert_eq!(fs::read(dir.join("scheduler-calls")).unwrap(), calls);
+    assert_eq!(fs::read_to_string(dir.join("autoupdate.hours")).unwrap(), "3\n");
     assert!(run(&["autoupdate", "off"]).status.success());
     assert!(!dir.join("autoupdate.hours").exists());
     stub("sudo", "exit 1");

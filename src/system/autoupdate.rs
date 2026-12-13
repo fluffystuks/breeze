@@ -9,21 +9,50 @@ use crate::paths::{read_trimmed, write_utf8_file, Paths};
 #[cfg(windows)]
 use crate::windows::install_launcher;
 
+pub(super) const MAX_HOURS: u64 = if cfg!(windows) { 23 } else { 168 };
+
+#[derive(Debug, PartialEq)]
+enum AutoUpdate {
+    On(u64),
+    Off,
+    Status,
+}
+
+fn parse_autoupdate(args: &[String]) -> Result<AutoUpdate, String> {
+    let value = match args {
+        [] => return Ok(AutoUpdate::Status),
+        [sub] if sub == "status" => return Ok(AutoUpdate::Status),
+        [sub] if sub == "off" => return Ok(AutoUpdate::Off),
+        [sub] if sub == "on" => return Ok(AutoUpdate::On(2)),
+        [sub, value] if sub == "on" => value,
+        [value] => value,
+        _ => return Err("Использование: vpn autoupdate [on [часы]|часы|off|status]".into()),
+    };
+    value.parse::<u64>().ok()
+        .filter(|hours| value.bytes().all(|b| b.is_ascii_digit()) && (1..=MAX_HOURS).contains(hours))
+        .map(AutoUpdate::On)
+        .ok_or_else(|| format!("Интервал автообновления должен быть целым числом от 1 до {MAX_HOURS} часов"))
+}
+
 pub fn cmd_autoupdate(paths: &Paths, args: &[String]) -> i32 {
-    let sub = args.first().map(String::as_str).unwrap_or("status");
-    let result = match sub {
-        _ if sub == "on" || (!sub.is_empty() && sub.bytes().all(|c| c.is_ascii_digit())) => {
-            let hours = args.get(1).and_then(|value| value.parse::<u64>().ok())
-                .or_else(|| sub.parse().ok()).unwrap_or(2).clamp(1, 168);
+    let command = match parse_autoupdate(args) {
+        Ok(command) => command,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let result = match command {
+        AutoUpdate::On(hours) => {
             env::current_exe()
                 .and_then(|exe| enable_subscription_updates(paths, &exe, hours))
                 .and_then(|()| write_utf8_file(&paths.autoupdate_hours(), &format!("{hours}\n")))
                 .map(|()| println!("Автообновление подписки включено (каждые {hours} ч.)"))
         }
-        "off" => disable_subscription_updates()
+        AutoUpdate::Off => disable_subscription_updates()
             .and_then(|()| remove_update_file(&paths.autoupdate_hours()))
             .map(|()| println!("Автообновление подписки выключено")),
-        "status" => subscription_updates_registered().map(|enabled| {
+        AutoUpdate::Status => subscription_updates_registered().map(|enabled| {
             if enabled {
                 let interval = read_trimmed(&paths.autoupdate_hours())
                     .map(|hours| format!(" (каждые {hours} ч.)")).unwrap_or_default();
@@ -32,10 +61,6 @@ pub fn cmd_autoupdate(paths: &Paths, args: &[String]) -> i32 {
                 println!("Автообновление подписки: выключено");
             }
         }),
-        _ => {
-            eprintln!("Использование: vpn autoupdate <on [часы]|off|status>");
-            return 1;
-        }
     };
     if let Err(e) = result {
         eprintln!("Ошибка автообновления подписки: {e}");
@@ -120,9 +145,6 @@ fn disable_subscription_updates() -> io::Result<()> {
 
 #[cfg(target_os = "windows")]
 fn enable_subscription_updates(paths: &Paths, exe: &std::path::Path, hours: u64) -> io::Result<()> {
-    if hours > 23 {
-        return Err(io::Error::other("Планировщик Windows поддерживает почасовой интервал от 1 до 23 часов"));
-    }
     let launcher = install_launcher(paths)?;
     update_scheduler_command(Command::new("schtasks.exe").args([
         "/Create", "/F", "/SC", "HOURLY", "/MO", &hours.to_string(),
@@ -209,4 +231,47 @@ fn disable_subscription_updates() -> io::Result<()> {
         update_scheduler_command(Command::new("systemctl").args(["--user", "daemon-reload"]))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<AutoUpdate, String> {
+        let args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
+        parse_autoupdate(&args)
+    }
+
+    #[test]
+    fn accepts_default_explicit_and_short_intervals() {
+        assert_eq!(parse(&[]), Ok(AutoUpdate::Status));
+        assert_eq!(parse(&["status"]), Ok(AutoUpdate::Status));
+        assert_eq!(parse(&["off"]), Ok(AutoUpdate::Off));
+        assert_eq!(parse(&["on"]), Ok(AutoUpdate::On(2)));
+        assert_eq!(parse(&["on", "6"]), Ok(AutoUpdate::On(6)));
+        assert_eq!(parse(&["4"]), Ok(AutoUpdate::On(4)));
+    }
+
+    #[test]
+    fn enforces_platform_limits_in_both_forms() {
+        let max = if cfg!(windows) { 23 } else { 168 };
+        for hours in [1, max] {
+            let text = hours.to_string();
+            assert_eq!(parse(&[&text]), Ok(AutoUpdate::On(hours)));
+            assert_eq!(parse(&["on", &text]), Ok(AutoUpdate::On(hours)));
+        }
+        let above = (max + 1).to_string();
+        for bad in ["", "abc", "-1", "+1", "0", "1.5", " 6", "18446744073709551616", &above] {
+            assert!(parse(&[bad]).is_err(), "{bad:?}");
+            assert!(parse(&["on", bad]).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_extra_arguments() {
+        assert!(parse(&["on", "2", "3"]).is_err());
+        for sub in ["4", "off", "status"] {
+            assert!(parse(&[sub, "6"]).is_err());
+        }
+    }
 }
