@@ -35,6 +35,27 @@ if (-not $MihomoCmd -and -not (Test-Path $MihomoExe)) {
         Write-Host "Ошибка скачивания $dlUrl" -ForegroundColor Red
         exit 1
     }
+    $expectedSha = ""
+    try {
+        $relJson = & curl.exe -fsSL -H "User-Agent: mihomo-lite" "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/$tag" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $relJson) {
+            $relObj = ($relJson -join "`n") | ConvertFrom-Json
+            $asset = $relObj.assets | Where-Object { $_.name -eq $zipName } | Select-Object -First 1
+            if ($asset -and $asset.digest -match "^sha256:([0-9a-fA-F]{64})$") {
+                $expectedSha = $Matches[1].ToLowerInvariant()
+            }
+        }
+    } catch {}
+    if ($expectedSha) {
+        $actualSha = (Get-FileHash -LiteralPath $tmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualSha -ne $expectedSha) {
+            Write-Host "Ошибка: не совпала контрольная сумма SHA-256 для $zipName!" -ForegroundColor Red
+            Remove-Item $tmpZip -Force -ErrorAction SilentlyContinue
+            exit 1
+        }
+    } else {
+        Write-Host "Предупреждение: не удалось получить SHA-256 из GitHub API, пропускаю проверку хеша" -ForegroundColor Yellow
+    }
     if (Test-Path $tmpDir) { Remove-Item $tmpDir -Recurse -Force }
     Expand-Archive -Path $tmpZip -DestinationPath $tmpDir -Force
     $exeFile = Get-ChildItem -Path $tmpDir -Filter "*.exe" | Select-Object -First 1

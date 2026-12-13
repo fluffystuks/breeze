@@ -181,10 +181,10 @@ _vpn_cmd_rule() {
       fi
       if [ "$os" = "Linux" ]; then
         sudo install -m 644 "$tmp_rf" "$rf"
-        rm -f "$tmp_rf"
       else
-        mv "$tmp_rf" "$rf"
+        install -m 644 "$tmp_rf" "$rf"
       fi
+      rm -f "$tmp_rf"
       echo "Правило удалено"
       _vpn_update_cfg "$cfg_dir" || return 1
       pgrep -x mihomo >/dev/null 2>&1 && _vpn_reload "$cfg_dir"

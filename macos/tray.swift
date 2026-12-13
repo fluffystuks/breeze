@@ -87,7 +87,7 @@ final class MihomoClient {
     }
 
     func saveMode(_ mode: String) {
-        let mf = (cfgDir as NSString).appendingPathComponent("mode")
+        let mf = (cfgDir as NSString).appendingPathComponent("mode.txt")
         try? (mode + "\n").write(toFile: mf, atomically: true, encoding: .utf8)
     }
 
@@ -447,7 +447,9 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Actions
 
     func notify(_ text: String) {
-        let escaped = text.replacingOccurrences(of: "\"", with: "\\\"")
+        let escaped = text
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         task.arguments = ["-e", "display notification \"\(escaped)\" with title \"mihomo-lite\""]
@@ -640,7 +642,7 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self = self else { return }
             let task = Process()
             task.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            task.arguments = ["-c", "source \"\(sp)\" && VPN_UPDATE_TIMEOUT=5 vpn update"]
+            task.arguments = ["-c", "source \"$1\" && VPN_UPDATE_TIMEOUT=5 vpn update", "_", sp]
             task.standardOutput = Pipe()
             task.standardError = Pipe()
             var ok = false
@@ -670,7 +672,7 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let task = Process()
             task.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            task.arguments = ["-c", "source \"\(sp)\" && vpn upgrade client"]
+            task.arguments = ["-c", "source \"$1\" && vpn upgrade client", "_", sp]
             task.standardOutput = Pipe()
             task.standardError = Pipe()
             var ok = false
@@ -769,7 +771,7 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let task = Process()
             task.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            task.arguments = ["-c", "source \"\(sp)\" && vpn update"]
+            task.arguments = ["-c", "source \"$1\" && vpn update", "_", sp]
             task.standardOutput = Pipe()
             task.standardError = Pipe()
             var ok = false

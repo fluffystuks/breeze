@@ -35,10 +35,36 @@ elif [ "$OS" = "Linux" ]; then
       echo "Не удалось получить версию mihomo. Скачайте вручную: https://github.com/MetaCubeX/mihomo/releases"
       exit 1
     fi
-    DL_URL="https://github.com/MetaCubeX/mihomo/releases/download/${TAG}/mihomo-${ASSET_ARCH}-${TAG}.gz"
+    ASSET_NAME="mihomo-${ASSET_ARCH}-${TAG}.gz"
+    DL_URL="https://github.com/MetaCubeX/mihomo/releases/download/${TAG}/${ASSET_NAME}"
 
     TMP_GZ="$(mktemp /tmp/mihomo.XXXXXX.gz)"
     curl -fsSL "$DL_URL" -o "$TMP_GZ"
+    EXPECTED_SHA="$(curl -fsSL -H "User-Agent: mihomo-lite" "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/${TAG}" 2>/dev/null | awk -v asset="$ASSET_NAME" '
+      index($0, "\"name\": \"" asset "\"") > 0 { found = 1; next }
+      found && /"name"[[:space:]]*:/ { found = 0 }
+      found && /"digest"[[:space:]]*:[[:space:]]*"sha256:[0-9a-fA-F]{64}"/ {
+        sub(/^.*sha256:/, "")
+        sub(/".*$/, "")
+        print tolower($0)
+        exit
+      }
+    ' || true)"
+    if [ -n "$EXPECTED_SHA" ]; then
+      ACTUAL_SHA=""
+      if command -v sha256sum >/dev/null 2>&1; then
+        ACTUAL_SHA="$(sha256sum "$TMP_GZ" | awk '{print tolower($1)}')"
+      elif command -v shasum >/dev/null 2>&1; then
+        ACTUAL_SHA="$(shasum -a 256 "$TMP_GZ" | awk '{print tolower($1)}')"
+      fi
+      if [ -n "$ACTUAL_SHA" ] && [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+        echo "Ошибка: не совпала контрольная сумма SHA-256 для $ASSET_NAME!"
+        rm -f "$TMP_GZ"
+        exit 1
+      fi
+    else
+      echo "Предупреждение: не удалось получить SHA-256 из GitHub API, пропускаю проверку хеша"
+    fi
     gzip -t "$TMP_GZ" || { echo "Ошибка: скачанный архив повреждён ($DL_URL)"; rm -f "$TMP_GZ"; exit 1; }
     gzip -d "$TMP_GZ"
     chmod +x "${TMP_GZ%.gz}"

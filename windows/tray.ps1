@@ -411,10 +411,16 @@ function Build-TrayMenu {
     if ($script:AvailableClientUpdate -and (Test-VpnVersionGreater -Remote $script:AvailableClientUpdate -Local (Get-VpnClientVersion))) {
         $miUpgrade = New-Object System.Windows.Forms.ToolStripMenuItem("⬆ Обновить клиент (v$($script:AvailableClientUpdate))")
         $miUpgrade.Add_Click({
-            $ok = Invoke-VpnUpgradeClient -MihomoDir $MihomoDir
+            $ok = Invoke-VpnUpgradeClient -MihomoDir $MihomoDir -FromTray
             if ($ok) {
                 $script:AvailableClientUpdate = ""
-                Show-TrayNotice "mihomo-lite" "Клиент mihomo-lite обновлён" "Info"
+                Show-TrayNotice "mihomo-lite" "Клиент mihomo-lite обновлён, перезапускаю трей..." "Info"
+                $timer.Stop()
+                $tray.Visible = $false
+                try { $mutex.ReleaseMutex() } catch {}
+                try { $mutex.Dispose() } catch {}
+                Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -MihomoDir `"$MihomoDir`"" -WindowStyle Hidden
+                [System.Windows.Forms.Application]::Exit()
             } else {
                 Show-TrayNotice "mihomo-lite" "Ошибка обновления клиента (выполните: vpn upgrade)" "Error"
             }
@@ -470,6 +476,6 @@ try {
     $tray.Visible = $false
     $tray.Dispose()
     foreach ($ic in $icons.Values) { $ic.Dispose() }
-    $mutex.ReleaseMutex()
-    $mutex.Dispose()
+    try { $mutex.ReleaseMutex() } catch {}
+    try { $mutex.Dispose() } catch {}
 }

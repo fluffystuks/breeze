@@ -26,7 +26,13 @@ _vpn_doctor() {
   fi
 
   if [ -f "$cfg_dir/config.yaml" ]; then
-    if "$mihomo_bin" -t -d "$cfg_dir" >/dev/null 2>&1; then
+    local cfg_ok=0
+    if [ -r "$cfg_dir/config.yaml" ]; then
+      "$mihomo_bin" -t -f "$cfg_dir/config.yaml" -d "$cfg_dir" >/dev/null 2>&1 && cfg_ok=1
+    else
+      sudo "$mihomo_bin" -t -f "$cfg_dir/config.yaml" -d "$cfg_dir" >/dev/null 2>&1 && cfg_ok=1
+    fi
+    if [ "$cfg_ok" -eq 1 ]; then
       echo "[OK] Конфиг валиден ($cfg_dir/config.yaml | пресет: $preset)"
     else
       echo "[FAIL] Ошибка в конфиге: $cfg_dir/config.yaml"
@@ -403,7 +409,10 @@ _vpn_cmd_autoupdate() {
     fi
     hours="$hours_arg"
   fi
-  local script_path="${_VPN_SCRIPT_PATH:-$HOME/Developments/mihomo-lite/vpn.zsh}"
+  _vpn_xml_escape() {
+    printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
+  }
+  local script_path="${_VPN_SCRIPT_PATH:-$_VPN_BASE_DIR/vpn.zsh}"
   local log_file="$cfg_dir/autoupdate.log"
   local hours_file="$cfg_dir/autoupdate.hours"
   local cur_h="2"
@@ -413,6 +422,9 @@ _vpn_cmd_autoupdate() {
     case "$sub" in
       on)
         local sec_interval=$((hours * 3600))
+        local xml_script_path xml_log_file
+        xml_script_path="$(_vpn_xml_escape "$script_path")"
+        xml_log_file="$(_vpn_xml_escape "$log_file")"
         mkdir -p "$HOME/Library/LaunchAgents" "$cfg_dir"
         printf '%s\n' "$hours" > "$hours_file"
         cat > "$agent" <<EOF
@@ -425,7 +437,10 @@ _vpn_cmd_autoupdate() {
   <array>
     <string>/bin/zsh</string>
     <string>-c</string>
-    <string>source "$script_path" &amp;&amp; if vpn update >> "$log_file" 2>&amp;1; then echo "[OK] \$(date '+%Y-%m-%d %H:%M:%S')" >> "$log_file"; else echo "[ERROR] \$(date '+%Y-%m-%d %H:%M:%S') update failed" >> "$log_file"; fi</string>
+    <string>source "\$1" &amp;&amp; if vpn update &gt;&gt; "\$2" 2&gt;&amp;1; then echo "[OK] \$(date '+%Y-%m-%d %H:%M:%S')" &gt;&gt; "\$2"; else echo "[ERROR] \$(date '+%Y-%m-%d %H:%M:%S') update failed" &gt;&gt; "\$2"; fi</string>
+    <string>_</string>
+    <string>$xml_script_path</string>
+    <string>$xml_log_file</string>
   </array>
   <key>StartInterval</key><integer>$sec_interval</integer>
   <key>RunAtLoad</key><false/>
@@ -582,6 +597,10 @@ _vpn_cmd_tray() {
         on)
           _vpn_tray_build || return 1
           mkdir -p "$HOME/Library/LaunchAgents"
+          local xml_bin xml_cfg_dir xml_script_path
+          xml_bin="$(printf '%s' "$bin" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g')"
+          xml_cfg_dir="$(printf '%s' "$cfg_dir" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g')"
+          xml_script_path="$(printf '%s' "$script_path" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g')"
           cat > "$agent" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -590,11 +609,11 @@ _vpn_cmd_tray() {
   <key>Label</key><string>com.mihomo-lite.tray</string>
   <key>ProgramArguments</key>
   <array>
-    <string>$bin</string>
+    <string>$xml_bin</string>
     <string>--cfg-dir</string>
-    <string>$cfg_dir</string>
+    <string>$xml_cfg_dir</string>
     <string>--script</string>
-    <string>$script_path</string>
+    <string>$xml_script_path</string>
   </array>
   <key>LimitLoadToSessionType</key><string>Aqua</string>
   <key>RunAtLoad</key><true/>
@@ -647,6 +666,15 @@ _vpn_upgrade_client() {
       echo "Клиент mihomo-lite обновлён: v$old_ver -> v$new_ver"
     else
       echo "Клиент mihomo-lite обновлён (v$new_ver)"
+    fi
+    if [ "$os" = "Linux" ] && [ -d "/etc/mihomo-lite" ]; then
+      echo "Обновляю системную копию скриптов в /etc/mihomo-lite..."
+      sudo install -d -o root -g root -m 755 /etc/mihomo-lite /etc/mihomo-lite/lib || true
+      sudo install -o root -g root -m 644 "$_VPN_BASE_DIR/vpn.zsh" /etc/mihomo-lite/vpn.zsh || true
+      local module
+      for module in api presets config rules system; do
+        sudo install -o root -g root -m 644 "$_VPN_BASE_DIR/lib/$module.zsh" "/etc/mihomo-lite/lib/$module.zsh" || true
+      done
     fi
     if [ "$os" = "Darwin" ] && pgrep -x mihomo-tray >/dev/null 2>&1; then
       local src="$_VPN_BASE_DIR/macos/tray.swift"
@@ -710,10 +738,36 @@ _vpn_cmd_upgrade() {
       echo "У вас уже установлена последняя версия mihomo ($tag)"
       return $rc
     fi
-    dl_url="https://github.com/MetaCubeX/mihomo/releases/download/${tag}/mihomo-${asset_arch}-${tag}.gz"
+    local asset_name="mihomo-${asset_arch}-${tag}.gz"
+    dl_url="https://github.com/MetaCubeX/mihomo/releases/download/${tag}/${asset_name}"
     tmp_gz="$(mktemp /tmp/mihomo.XXXXXX.gz)"
     echo "Скачиваю mihomo $tag..."
     curl -fsSL "$dl_url" -o "$tmp_gz" || { rm -f "$tmp_gz"; return 1; }
+    local expected_sha="" actual_sha=""
+    expected_sha="$(curl -fsSL -H "User-Agent: mihomo-lite" "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/${tag}" 2>/dev/null | awk -v asset="$asset_name" '
+      index($0, "\"name\": \"" asset "\"") > 0 { found = 1; next }
+      found && /"name"[[:space:]]*:/ { found = 0 }
+      found && /"digest"[[:space:]]*:[[:space:]]*"sha256:[0-9a-fA-F]{64}"/ {
+        sub(/^.*sha256:/, "")
+        sub(/".*$/, "")
+        print tolower($0)
+        exit
+      }
+    ' || true)"
+    if [ -n "$expected_sha" ]; then
+      if command -v sha256sum >/dev/null 2>&1; then
+        actual_sha="$(sha256sum "$tmp_gz" | awk '{print tolower($1)}')"
+      elif command -v shasum >/dev/null 2>&1; then
+        actual_sha="$(shasum -a 256 "$tmp_gz" | awk '{print tolower($1)}')"
+      fi
+      if [ -n "$actual_sha" ] && [ "$actual_sha" != "$expected_sha" ]; then
+        echo "Ошибка: не совпала контрольная сумма SHA-256 для $asset_name!"
+        rm -f "$tmp_gz"
+        return 1
+      fi
+    else
+      echo "Предупреждение: не удалось получить SHA-256 из GitHub API, пропускаю проверку хеша"
+    fi
     gzip -t "$tmp_gz" || { echo "Ошибка: архив повреждён"; rm -f "$tmp_gz"; return 1; }
     gzip -d "$tmp_gz"
     chmod +x "${tmp_gz%.gz}"

@@ -140,11 +140,13 @@ function Invoke-VpnOff {
 
 function Invoke-VpnRestart {
     param([string]$MihomoDir, [string]$MihomoBin, [string]$CfgPath)
-    Invoke-VpnTray -MihomoDir $MihomoDir -Arg "off" | Out-Null
-    Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "mihomo-lite-tray" -ErrorAction SilentlyContinue
-    vpn off
+    if (-not (Test-Path $CfgPath)) {
+        Write-Host "Ошибка: конфиг не найден ($CfgPath)" -ForegroundColor Red
+        return
+    }
+    Invoke-VpnOff
     Start-Sleep -Milliseconds 500
-    vpn on
+    Invoke-VpnOn -MihomoDir $MihomoDir -MihomoBin $MihomoBin -CfgPath $CfgPath -NoUpdate
 }
 
 function Invoke-VpnDoctor {
@@ -420,7 +422,7 @@ if (`$ok) {
 }
 
 function Invoke-VpnUpgradeClient {
-    param([string]$MihomoDir)
+    param([string]$MihomoDir, [switch]$FromTray)
     $repoRoot = Split-Path -Parent $script:VpnBaseDir
     if (-not (Test-Path (Join-Path $repoRoot ".git")) -or -not (Get-Command git -ErrorAction SilentlyContinue)) {
         Write-Host "Пропуск обновления клиента: $repoRoot не является git-репозиторием" -ForegroundColor Yellow
@@ -442,17 +444,19 @@ function Invoke-VpnUpgradeClient {
         } else {
             Write-Host "Клиент mihomo-lite обновлён (v$newVer)" -ForegroundColor Green
         }
-        $trayProcs = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -like "*tray.ps1*" })
-        if ($trayProcs.Count -gt 0) {
-            $trayScript = Join-Path $script:VpnBaseDir "tray.ps1"
-            foreach ($p in $trayProcs) {
-                if ($p.ProcessId -ne $PID) {
-                    Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+        if (-not $FromTray) {
+            $trayProcs = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.CommandLine -like "*tray.ps1*" })
+            if ($trayProcs.Count -gt 0) {
+                $trayScript = Join-Path $script:VpnBaseDir "tray.ps1"
+                foreach ($p in $trayProcs) {
+                    if ($p.ProcessId -ne $PID) {
+                        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+                    }
                 }
+                Start-Sleep -Milliseconds 300
+                Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$trayScript`" -MihomoDir `"$MihomoDir`"" -WindowStyle Hidden
             }
-            Start-Sleep -Milliseconds 300
-            Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$trayScript`" -MihomoDir `"$MihomoDir`"" -WindowStyle Hidden
         }
     } else {
         Write-Host "У вас уже установлена последняя версия mihomo-lite (v$newVer)" -ForegroundColor Green
@@ -495,6 +499,27 @@ function Invoke-VpnUpgrade {
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $tmpZip)) {
         Write-Host "Ошибка скачивания $dlUrl" -ForegroundColor Red
         return
+    }
+    $expectedSha = ""
+    try {
+        $relJson = & curl.exe -fsSL -H "User-Agent: mihomo-lite" "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/$tag" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $relJson) {
+            $relObj = ($relJson -join "`n") | ConvertFrom-Json
+            $asset = $relObj.assets | Where-Object { $_.name -eq $zipName } | Select-Object -First 1
+            if ($asset -and $asset.digest -match "^sha256:([0-9a-fA-F]{64})$") {
+                $expectedSha = $Matches[1].ToLowerInvariant()
+            }
+        }
+    } catch {}
+    if ($expectedSha) {
+        $actualSha = (Get-FileHash -LiteralPath $tmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualSha -ne $expectedSha) {
+            Write-Host "Ошибка: не совпала контрольная сумма SHA-256 для $zipName!" -ForegroundColor Red
+            Remove-Item $tmpZip -Force -ErrorAction SilentlyContinue
+            return
+        }
+    } else {
+        Write-Host "Предупреждение: не удалось получить SHA-256 из GitHub API, пропускаю проверку хеша" -ForegroundColor Yellow
     }
     if (Test-Path $tmpDir) { Remove-Item $tmpDir -Recurse -Force }
     Expand-Archive -Path $tmpZip -DestinationPath $tmpDir -Force

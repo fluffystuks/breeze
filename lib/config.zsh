@@ -21,13 +21,39 @@ _vpn_update_cfg() (
 
   _vpn_config_fs mkdir -p -m 755 "$cfg_dir" || return 1
   local lock_dir="$cfg_dir/.update.lock"
-  if ! _vpn_config_fs mkdir -m 700 "$lock_dir"; then
-    echo "Не удалось получить блокировку обновления: $lock_dir" >&2
-    return 1
+  if ! _vpn_config_fs mkdir -m 700 "$lock_dir" 2>/dev/null; then
+    local stale=0 lock_pid=""
+    lock_pid="$(_vpn_config_fs cat "$lock_dir/pid" 2>/dev/null || true)"
+    case "$lock_pid" in
+      ''|*[!0-9]*)
+        if [ -n "$(find "$lock_dir" -maxdepth 0 -mmin +2 2>/dev/null)" ]; then
+          stale=1
+        fi
+        ;;
+      *)
+        if ! kill -0 "$lock_pid" 2>/dev/null; then
+          stale=1
+        fi
+        ;;
+    esac
+    if [ "$stale" -eq 1 ]; then
+      _vpn_config_fs rm -rf "$lock_dir" 2>/dev/null || true
+    fi
+    if [ "$stale" -ne 1 ] || ! _vpn_config_fs mkdir -m 700 "$lock_dir" 2>/dev/null; then
+      echo "Не удалось получить блокировку обновления: $lock_dir" >&2
+      return 1
+    fi
   fi
   local work_dir="" keep_lock=0
   trap 'if [ -n "$work_dir" ]; then rm -rf "$work_dir"; fi; if [ "$keep_lock" -eq 0 ]; then _vpn_config_fs rm -rf "$lock_dir"; fi' EXIT
   trap 'exit 1' HUP INT TERM
+  local self_pid
+  self_pid="$(sh -c 'echo $PPID')"
+  if [ "$os" = "Linux" ] && [ "$(id -u)" -ne 0 ]; then
+    printf '%s\n' "$self_pid" | sudo tee "$lock_dir/pid" >/dev/null 2>&1 || true
+  else
+    printf '%s\n' "$self_pid" > "$lock_dir/pid" 2>/dev/null || true
+  fi
   work_dir="$(mktemp -d /tmp/mihomo_update.XXXXXX)" || return 1
   preset="${new_preset:-$(_vpn_get_preset "$cfg_dir")}"
   saved_mode="$(_vpn_get_mode "$cfg_dir")"
