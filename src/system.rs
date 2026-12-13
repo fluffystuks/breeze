@@ -157,12 +157,14 @@ pub fn is_mihomo_running() -> bool {
 
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
         Command::new("tasklist")
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["/FI", "IMAGENAME eq mihomo.exe", "/NH"])
             .output()
             .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| s.to_lowercase().contains("mihomo.exe"))
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("mihomo.exe"))
             .unwrap_or(false)
     }
 }

@@ -68,6 +68,41 @@ mod native {
         }
     }
 
+    #[derive(Debug, PartialEq)]
+    enum Indicator {
+        Off,
+        Paused,
+        Active,
+    }
+
+    impl TrayState {
+        fn indicator(&self) -> (Indicator, String) {
+            if !self.running {
+                (Indicator::Off, "mihomo-lite: Выключен".into())
+            } else if !self.api_ok {
+                (Indicator::Paused, "mihomo-lite: API недоступен".into())
+            } else if self.mode == "direct" {
+                (Indicator::Paused, "mihomo-lite: Пауза (Direct)".into())
+            } else {
+                (Indicator::Active, format!("mihomo-lite: {}", self.server))
+            }
+        }
+    }
+
+    #[test]
+    fn tray_indicator_tracks_startup_and_mode() {
+        let mut state = TrayState::default();
+        assert_eq!(state.indicator().0, Indicator::Off);
+        state.running = true;
+        assert_eq!(state.indicator().0, Indicator::Paused);
+        state.api_ok = true;
+        state.mode = "rule".into();
+        state.server = "Test".into();
+        assert_eq!(state.indicator(), (Indicator::Active, "mihomo-lite: Test".into()));
+        state.mode = "direct".into();
+        assert_eq!(state.indicator().0, Indicator::Paused);
+    }
+
     enum UserEvent {
         StateUpdated(TrayState),
         MenuClicked(MenuId),
@@ -158,13 +193,9 @@ mod native {
             ..TrayState::default()
         };
 
-        if !is_mihomo_running() {
-            return st;
-        }
-        st.running = true;
-
         match api_get(paths, "/configs", 2) {
             Ok(cfg) => {
+                st.running = true;
                 st.api_ok = true;
                 st.mode = cfg
                     .get("mode")
@@ -173,7 +204,7 @@ mod native {
                     .to_lowercase();
             }
             Err(_) => {
-                st.api_ok = false;
+                st.running = is_mihomo_running();
                 return st;
             }
         }
@@ -357,17 +388,27 @@ mod native {
         let icon_paused = make_shield_icon(0xF5, 0x9E, 0x0B);
         let icon_off = make_shield_icon(0x6B, 0x72, 0x80);
 
+        let presentation = move |st: &TrayState| {
+            let (indicator, tooltip) = st.indicator();
+            let icon = match indicator {
+                Indicator::Off => &icon_off,
+                Indicator::Paused => &icon_paused,
+                Indicator::Active => &icon_active,
+            };
+            (icon.clone(), tooltip)
+        };
         let initial_state = fetch_state(&paths, "");
+        let (icon, tooltip) = presentation(&initial_state);
         let initial_menu = build_menu(&paths, &initial_state);
 
         let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(initial_menu))
-            .with_tooltip("mihomo-lite")
-            .with_icon(icon_off.clone())
+            .with_tooltip(&tooltip)
+            .with_icon(icon)
             .build()
             .expect("failed to build tray icon");
 
-        let shared_state = Arc::new(Mutex::new(initial_state));
+        let shared_state = Arc::new(Mutex::new(initial_state.clone()));
 
         // Forward menu click events into event loop
         let menu_proxy = proxy.clone();
@@ -409,30 +450,15 @@ mod native {
             }
         });
 
-        let mut last_state = TrayState::default();
+        let mut last_state = initial_state;
         event_loop.run(move |event, _, control_flow| {
             *control_flow = ControlFlow::Wait;
 
             if let Event::UserEvent(user_ev) = event {
                 match user_ev {
                     UserEvent::StateUpdated(st) => {
-                        let icon = if !st.running {
-                            &icon_off
-                        } else if !st.api_ok || st.mode == "direct" {
-                            &icon_paused
-                        } else {
-                            &icon_active
-                        };
-                        let tooltip = if !st.running {
-                            "mihomo-lite: Выключен".to_string()
-                        } else if !st.api_ok {
-                            "mihomo-lite: API недоступен".to_string()
-                        } else if st.mode == "direct" {
-                            "mihomo-lite: Пауза (Direct)".to_string()
-                        } else {
-                            format!("mihomo-lite: {}", st.server)
-                        };
-                        let _ = tray_icon.set_icon(Some(icon.clone()));
+                        let (icon, tooltip) = presentation(&st);
+                        let _ = tray_icon.set_icon(Some(icon));
                         let _ = tray_icon.set_tooltip(Some(tooltip));
                         let new_menu = build_menu(&paths, &st);
                         tray_icon.set_menu(Some(Box::new(new_menu)));
