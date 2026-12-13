@@ -194,6 +194,8 @@ if [ -n "${ZSH_VERSION:-}" ]; then
       esac
     elif [ "$CURRENT" -eq 4 ] && { [ "${words[2]}" = "rule" ] || [ "${words[2]}" = "rules" ]; } && [ "${words[3]}" = "add" ]; then
       compadd direct vpn block ai yt tg ds games torrent
+    elif [ "$CURRENT" -eq 4 ] && [ "${words[2]}" = "tray" ] && [ "${words[3]}" = "autostart" ]; then
+      compadd -a toggles
     fi
   }
   if command -v compdef >/dev/null 2>&1; then
@@ -216,6 +218,8 @@ elif [ -n "${BASH_VERSION:-}" ]; then
       esac
     elif [ "$COMP_CWORD" -eq 3 ] && [ "${COMP_WORDS[2]}" = "add" ]; then
       COMPREPLY=($(compgen -W "direct vpn block ai yt tg ds games torrent" -- "$cur"))
+    elif [ "$COMP_CWORD" -eq 3 ] && [ "${COMP_WORDS[1]}" = "tray" ] && [ "${COMP_WORDS[2]}" = "autostart" ]; then
+      COMPREPLY=($(compgen -W "on off status" -- "$cur"))
     fi
   }
   complete -F _vpn_bash_complete vpn

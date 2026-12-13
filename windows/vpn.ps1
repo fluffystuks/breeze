@@ -160,3 +160,13 @@ Register-ArgumentCompleter -CommandName vpn -ParameterName Arg -ScriptBlock {
     $list | Where-Object { $_ -like "$wordToComplete*" } |
         ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
 }
+Register-ArgumentCompleter -CommandName vpn -ParameterName Rest -ScriptBlock {
+    param($cmd, $param, $wordToComplete, $ast, $fakeBound)
+    $list = if ($fakeBound["Action"] -eq "tray" -and $fakeBound["Arg"] -eq "autostart") {
+        @("on","off","status")
+    } else {
+        @()
+    }
+    $list | Where-Object { $_ -like "$wordToComplete*" } |
+        ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
+}

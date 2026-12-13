@@ -603,7 +603,7 @@ function Invoke-VpnTray {
             }
         }
         "autostart" {
-            $asSub = if ($Rest.Count -gt 0) { $Rest[0].ToLower() } else { "on" }
+            $asSub = if ($Rest.Count -gt 0) { $Rest[0].ToLower() } else { "status" }
             switch ($asSub) {
                 "on" {
                     $launcher = Get-VpnLauncher -MihomoDir $MihomoDir
@@ -617,10 +617,18 @@ function Invoke-VpnTray {
                     Remove-Item (Join-Path $MihomoDir "tray-launch.vbs") -Force -ErrorAction SilentlyContinue
                     Write-Host "Автозапуск иконки в трее выключен"
                 }
-                default { Write-Host "Использование: vpn tray autostart <on|off>" -ForegroundColor Red }
+                "status" {
+                    $autoVal = (Get-ItemProperty -Path $runKey -Name $runName -ErrorAction SilentlyContinue).$runName
+                    if ($autoVal) {
+                        Write-Host "Автозапуск трея: включён" -ForegroundColor Green
+                    } else {
+                        Write-Host "Автозапуск трея: выключен (включить: vpn tray autostart on)"
+                    }
+                }
+                default { Write-Host "Использование: vpn tray autostart <on|off|status>" -ForegroundColor Red }
             }
         }
-        default { Write-Host "Использование: vpn tray <on|off|status|autostart [on|off]>" -ForegroundColor Red }
+        default { Write-Host "Использование: vpn tray <on|off|status|autostart [on|off|status]>" -ForegroundColor Red }
     }
 }
 

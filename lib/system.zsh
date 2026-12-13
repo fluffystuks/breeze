@@ -595,7 +595,7 @@ _vpn_cmd_tray() {
       fi
       ;;
     autostart)
-      local as_sub="${2:-on}"
+      local as_sub="${2:-status}"
       case "$as_sub" in
         on)
           _vpn_tray_build || return 1
@@ -633,14 +633,21 @@ EOF
           rm -f "$agent"
           echo "Автозапуск иконки Menu Bar выключен"
           ;;
+        status)
+          if [ -f "$agent" ]; then
+            echo "Автозапуск иконки: включён"
+          else
+            echo "Автозапуск иконки: выключен (включить: vpn tray autostart on)"
+          fi
+          ;;
         *)
-          echo "Использование: vpn tray autostart <on|off>"
+          echo "Использование: vpn tray autostart <on|off|status>"
           return 1
           ;;
       esac
       ;;
     *)
-      echo "Использование: vpn tray <on|off|status|autostart [on|off]>"
+      echo "Использование: vpn tray <on|off|status|autostart [on|off|status]>"
       return 1
       ;;
   esac
