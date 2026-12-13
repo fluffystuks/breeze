@@ -127,15 +127,17 @@ function Invoke-VpnRuleCommand {
                 Write-Host "Примеры: vpn rule add direct sberbank.ru | vpn rule add vpn 1.2.3.4"
                 return
             }
+            $utf8 = [System.Text.UTF8Encoding]::new($false)
             New-Item -ItemType Directory -Force -Path $MihomoDir | Out-Null
             $hadFile = Test-Path $RulesFile
-            $oldContent = if ($hadFile) { [System.IO.File]::ReadAllText($RulesFile) } else { "" }
-            Add-Content -Path $RulesFile -Value $resolved
+            $oldContent = if ($hadFile) { [System.IO.File]::ReadAllText($RulesFile, $utf8) } else { "" }
+            $prefix = if ($oldContent.Length -gt 0 -and -not $oldContent.EndsWith("`n")) { "`n" } else { "" }
+            [System.IO.File]::AppendAllText($RulesFile, "$prefix$resolved`n", $utf8)
             Write-Host "Проверяю правило: $resolved"
             $ok = Update-MihomoConfig -MihomoDir $MihomoDir -MihomoBin $MihomoBin
             if (-not $ok) {
                 if ($hadFile) {
-                    [System.IO.File]::WriteAllText($RulesFile, $oldContent, [System.Text.UTF8Encoding]::new($false))
+                    [System.IO.File]::WriteAllText($RulesFile, $oldContent, $utf8)
                 } else {
                     Remove-Item $RulesFile -Force -ErrorAction SilentlyContinue
                 }
@@ -156,7 +158,8 @@ function Invoke-VpnRuleCommand {
                 Write-Host "Кастомных правил нет ($RulesFile)"
                 return
             }
-            $lines = @(Get-Content -Path $RulesFile)
+            $utf8 = [System.Text.UTF8Encoding]::new($false)
+            $lines = @([System.IO.File]::ReadAllLines($RulesFile, $utf8))
             $newLines = @()
             if ($RuleArg1 -match "^\d+$") {
                 $idx = [int]$RuleArg1
@@ -178,10 +181,12 @@ function Invoke-VpnRuleCommand {
             }
         }
         "edit" {
-            if (-not (Test-Path $RulesFile)) { New-Item -ItemType File -Force -Path $RulesFile | Out-Null }
-            $before = [System.IO.File]::ReadAllText($RulesFile)
+            $utf8 = [System.Text.UTF8Encoding]::new($false)
+            New-Item -ItemType Directory -Force -Path $MihomoDir | Out-Null
+            if (-not (Test-Path $RulesFile)) { [System.IO.File]::WriteAllText($RulesFile, "", $utf8) }
+            $before = [System.IO.File]::ReadAllText($RulesFile, $utf8)
             Start-Process notepad.exe $RulesFile -Wait
-            $after = [System.IO.File]::ReadAllText($RulesFile)
+            $after = [System.IO.File]::ReadAllText($RulesFile, $utf8)
             if ($before -ne $after) {
                 Write-Host "Применяю изменения из $RulesFile..."
                 $ok = Update-MihomoConfig -MihomoDir $MihomoDir -MihomoBin $MihomoBin
@@ -198,8 +203,9 @@ function Invoke-VpnRuleCommand {
         }
         "list" {
             if (Test-Path $RulesFile) {
+                $utf8 = [System.Text.UTF8Encoding]::new($false)
                 $i = 1
-                Get-Content $RulesFile | ForEach-Object { Write-Host ("{0,4}  {1}" -f $i, $_); $i++ }
+                [System.IO.File]::ReadAllLines($RulesFile, $utf8) | ForEach-Object { Write-Host ("{0,4}  {1}" -f $i, $_); $i++ }
             } else {
                 Write-Host "Кастомных правил пока нет ($RulesFile)"
             }

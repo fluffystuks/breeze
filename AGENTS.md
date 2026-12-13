@@ -26,11 +26,12 @@
 
 2. **Совместимость оболочек и zero dependencies:**
    - `vpn.zsh` и все `lib/*.zsh` должны оставаться совместимыми одновременно с **zsh** и **bash** (не используйте zsh-специфичный синтаксис без проверки `ZSH_VERSION`).
-   - Не добавляйте внешние пакетные зависимости: только штатные утилиты ОС (`curl`, `awk`, `sed`, `git`, `swiftc` на macOS; PowerShell 5.1+ и системный `csc.exe` на Windows).
+   - Не добавляйте внешние пакетные зависимости: только штатные утилиты ОС (`curl`, `awk`, `sed`, `git`, опционально `python3` на Unix, `swiftc` на macOS; PowerShell 5.1+ и системный `csc.exe` на Windows).
+   - **Кодировки в PowerShell 5.1:** исходники `windows/**/*.ps1` храните в **UTF-8 с BOM** (иначе Windows PowerShell 5.1 ломает кириллицу и эмодзи), а пользовательские/генерируемые файлы (`config.yaml`, `custom-rules.txt`, `api.secret`, `mode.txt` и т.д.) читайте и пишите в **UTF-8 без BOM** через `[System.IO.File]` (избегайте `Add-Content`/`Get-Content` без явного UTF-8).
 
 3. **Хранение данных пользователя:**
    - Все конфиги и runtime-файлы лежат в `cfg_dir` (`/opt/homebrew/etc/mihomo`, `/usr/local/etc/mihomo`, `/etc/mihomo` или `%LOCALAPPDATA%\mihomo`), а не в корне репозитория:
-     `subscription.url`, `config.yaml`, `api.secret`, `preset.txt`, `mode`, `custom-rules.txt`, `autostart.off`, `client-update.state`.
+     `subscription.url`, `config.yaml`, `sub.txt`, `api.secret`, `preset.txt`, `mode.txt`, `custom-rules.txt`, `autostart.off`, `autoupdate.log`, `autoupdate.hours`, `client-update.state`, `mihomo-tray`, `mihomo-lite-launcher.exe`.
 
 4. **Поведение при запуске VPN (`vpn on`) и обновлении:**
    - Подписка обновляется **до** старта `mihomo` (до поднятия TUN) с коротким таймаутом (`VPN_UPDATE_TIMEOUT=5` / `-TimeoutSec 5`).
@@ -48,7 +49,7 @@
 ```bash
 # Синтаксис zsh и bash
 zsh -n vpn.zsh lib/*.zsh
-bash -n vpn.zsh lib/*.zsh
+bash -n vpn.zsh lib/*.zsh install.sh
 
 # Сборка macOS tray (если менялся macos/tray.swift)
 swiftc -O -framework Cocoa macos/tray.swift -o /tmp/mihomo-tray-test && rm -f /tmp/mihomo-tray-test

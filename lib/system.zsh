@@ -11,7 +11,7 @@ _vpn_macos_plist() {
 _vpn_doctor() {
   local cfg_dir="$1"
   local mihomo_bin
-  mihomo_bin="$(command -v mihomo 2>/dev/null || echo "/opt/homebrew/bin/mihomo")"
+  mihomo_bin="$(_vpn_mihomo_bin)"
   local preset sec
   preset="$(_vpn_get_preset "$cfg_dir")"
   sec="$(_vpn_get_secret "$cfg_dir")"
@@ -685,7 +685,12 @@ _vpn_upgrade_client() {
         if swiftc -O -framework Cocoa "$src" -o "$bin.new"; then
           mv "$bin.new" "$bin"
           pkill -x mihomo-tray 2>/dev/null || true
-          sleep 0.3
+          # Wait for the old instance to release its single-instance lock
+          local w=0
+          while pgrep -x mihomo-tray >/dev/null 2>&1 && [ $w -lt 30 ]; do
+            sleep 0.1
+            w=$((w + 1))
+          done
           (nohup "$bin" --cfg-dir "$cfg_dir" --script "$script_path" >/dev/null 2>&1 &)
         else
           rm -f "$bin.new"
@@ -769,10 +774,14 @@ _vpn_cmd_upgrade() {
       echo "Предупреждение: не удалось получить SHA-256 из GitHub API, пропускаю проверку хеша"
     fi
     gzip -t "$tmp_gz" || { echo "Ошибка: архив повреждён"; rm -f "$tmp_gz"; return 1; }
-    gzip -d "$tmp_gz"
+    gzip -d "$tmp_gz" || { echo "Ошибка: не удалось распаковать архив"; rm -f "$tmp_gz" "${tmp_gz%.gz}"; return 1; }
     chmod +x "${tmp_gz%.gz}"
     "${tmp_gz%.gz}" -v >/dev/null 2>&1 || { echo "Ошибка: бинарник не запускается"; rm -f "${tmp_gz%.gz}"; return 1; }
-    sudo install -m 755 "${tmp_gz%.gz}" /usr/local/bin/mihomo
+    if ! sudo install -m 755 "${tmp_gz%.gz}" /usr/local/bin/mihomo; then
+      echo "Ошибка: не удалось установить /usr/local/bin/mihomo"
+      rm -f "${tmp_gz%.gz}"
+      return 1
+    fi
     rm -f "${tmp_gz%.gz}"
     echo "mihomo обновлён до $tag"
     pgrep -x mihomo >/dev/null 2>&1 && sudo systemctl restart mihomo
@@ -809,11 +818,11 @@ _vpn_cmd_uninstall() {
   fi
   local rc
   for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do
-    if [ -f "$rc" ] && grep -q "mihomo-lite/vpn.zsh" "$rc"; then
+    if [ -f "$rc" ] && grep -qF -e "mihomo-lite/vpn.zsh" -e "$_VPN_BASE_DIR/vpn.zsh" "$rc"; then
       local tmp_rc
       tmp_rc="$(mktemp /tmp/mihomo_rc.XXXXXX)"
-      grep -v "mihomo-lite/vpn.zsh" "$rc" > "$tmp_rc"
-      mv "$tmp_rc" "$rc"
+      grep -vF -e "mihomo-lite/vpn.zsh" -e "$_VPN_BASE_DIR/vpn.zsh" "$rc" > "$tmp_rc"
+      cat "$tmp_rc" > "$rc" && rm -f "$tmp_rc"
       echo "Удалена строка подключения из $rc"
     fi
   done

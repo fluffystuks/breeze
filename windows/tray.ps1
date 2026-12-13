@@ -4,6 +4,7 @@ param(
 )
 
 $ErrorActionPreference = "SilentlyContinue"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 # Single instance guard
 $createdNew = $false

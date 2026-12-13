@@ -732,7 +732,8 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let group = state.group
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            let enc = group.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? group
+            let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+            let enc = group.addingPercentEncoding(withAllowedCharacters: allowed) ?? group
             _ = self.client.requestJSON(path: "/proxies/\(enc)", method: "PUT", body: ["name": node], timeout: 3.0)
             _ = self.client.requestJSON(path: "/connections", method: "DELETE", timeout: 2.0)
             self.refreshAsync(includeProxies: true)
@@ -744,7 +745,8 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let group = state.group
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            let enc = group.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? group
+            let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+            let enc = group.addingPercentEncoding(withAllowedCharacters: allowed) ?? group
             let ok = self.client.requestJSON(
                 path: "/group/\(enc)/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=3000",
                 timeout: 8.0

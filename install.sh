@@ -104,7 +104,7 @@ case "${SHELL:-}" in
   *) SHELL_RC="$HOME/.bashrc" ;;
 esac
 
-if ! grep -q "mihomo-lite/vpn.zsh" "$SHELL_RC" 2>/dev/null; then
+if ! grep -qF "$REPO_DIR/vpn.zsh" "$SHELL_RC" 2>/dev/null; then
   printf '\nsource "%s/vpn.zsh"\n' "$REPO_DIR" >> "$SHELL_RC"
   echo "Добавлен source в $SHELL_RC"
 fi

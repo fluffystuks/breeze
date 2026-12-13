@@ -176,9 +176,12 @@ function Invoke-VpnDoctor {
         $cfg = Invoke-VpnApi -MihomoDir $MihomoDir -Path "/configs" -TimeoutSec 2
         $authStr = if ($sec) { "защищён токеном" } else { "без токена — выполните vpn update" }
         Write-Host "[OK] API 127.0.0.1:9090 отвечает (mihomo $ver, $authStr)" -ForegroundColor Green
-        $tunState = if ($cfg.tun.enable) { "включён" } else { "выключен" }
+        $tunOn = [bool]$cfg.tun.enable
+        $tunState = if ($tunOn) { "включён" } else { "выключен" }
         $sniffState = if ($cfg.sniffing) { "включён" } else { "выключен" }
-        Write-Host "[OK] TUN: $tunState | Sniffer: $sniffState | Режим: $($cfg.mode)" -ForegroundColor Green
+        $tunTag = if ($tunOn) { "[OK]" } else { "[FAIL]" }
+        $tunColor = if ($tunOn) { "Green" } else { "Red" }
+        Write-Host "$tunTag TUN: $tunState | Sniffer: $sniffState | Режим: $($cfg.mode)" -ForegroundColor $tunColor
     } catch {
         Write-Host "[FAIL] API 127.0.0.1:9090 недоступен (или неверный api.secret)" -ForegroundColor Red
     }
@@ -271,7 +274,7 @@ function Get-VpnLauncher {
 }
 
 function Invoke-VpnAutostart {
-    param([string]$Arg = "")
+    param([string]$MihomoDir, [string]$MihomoBin, [string]$Arg = "")
     $sub = if ($Arg) { $Arg.ToLower() } else { "status" }
     $taskName = "mihomo-lite-autostart"
     switch ($sub) {
@@ -319,7 +322,7 @@ Register-ScheduledTask -TaskName '$taskName' -Action `$action -Trigger `$trigger
 }
 
 function Invoke-VpnAutoupdate {
-    param([string]$MihomoDir, [string]$Arg = "", [string[]]$Rest = @())
+    param([string]$MihomoDir, [string]$MihomoBin, [string]$Arg = "", [string[]]$Rest = @())
     $sub = if ($Arg) { $Arg.ToLower() } else { "status" }
     $hoursArg = if ($Rest.Count -gt 0) { $Rest[0] } else { "" }
     $hours = 2
@@ -531,12 +534,12 @@ function Invoke-VpnUpgrade {
         return
     }
     $wasRunning = [bool](Get-Process -Name mihomo -ErrorAction SilentlyContinue)
-    if ($wasRunning) { vpn off; Start-Sleep -Milliseconds 500 }
+    if ($wasRunning) { Invoke-VpnOff; Start-Sleep -Milliseconds 500 }
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $MihomoBin) | Out-Null
     Move-Item -Path $exeFile.FullName -Destination $MihomoBin -Force
     Remove-Item $tmpZip, $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
     Write-Host "mihomo обновлён до $tag" -ForegroundColor Green
-    if ($wasRunning) { vpn on }
+    if ($wasRunning) { Invoke-VpnOn -MihomoDir $MihomoDir -MihomoBin $MihomoBin -CfgPath $CfgPath -NoUpdate }
 }
 
 
@@ -629,14 +632,18 @@ function Invoke-VpnUninstall {
         Write-Host "Отменено."
         return
     }
-    vpn off
+    Invoke-VpnOff
+    Invoke-VpnTray -MihomoDir $MihomoDir -Arg "off" | Out-Null
     Start-Process -FilePath "schtasks.exe" -ArgumentList "/Delete /TN `"mihomo-lite-autostart`" /F" -Verb RunAs -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
     & schtasks.exe /Delete /TN "mihomo-lite-autoupdate" /F *> $null
     if (Test-Path $MihomoDir) {
         Remove-Item -Path $MihomoDir -Recurse -Force -ErrorAction SilentlyContinue
     }
     if (Test-Path $PROFILE) {
-        $pLines = @(Get-Content -Path $PROFILE | Where-Object { $_ -notlike "*mihomo-lite*vpn.ps1*" })
+        $spPattern = if ($script:VpnScriptPath) { $script:VpnScriptPath } else { "windows\vpn.ps1" }
+        $pLines = @(Get-Content -Path $PROFILE | Where-Object {
+            $_ -notlike "*mihomo-lite*vpn.ps1*" -and $_ -notlike "*windows\vpn.ps1*" -and $_ -notlike "*$spPattern*"
+        })
         [System.IO.File]::WriteAllLines($PROFILE, [string[]]$pLines, [System.Text.UTF8Encoding]::new($true))
         Write-Host "Удалена строка подключения из $PROFILE"
     }

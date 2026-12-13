@@ -327,7 +327,7 @@ $presetBlock
 
     $CustomRulesFile = Join-Path $MihomoDir "custom-rules.txt"
     if (Test-Path $CustomRulesFile) {
-        $customLines = Get-Content -Path $CustomRulesFile | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith("#") }
+        $customLines = @([System.IO.File]::ReadAllLines($CustomRulesFile, $utf8) | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith("#") })
         if ($customLines.Count -gt 0) {
             $formatted = ($customLines | ForEach-Object {
                 if ($_.StartsWith("- ")) { "  $_" } else { "  - $_" }

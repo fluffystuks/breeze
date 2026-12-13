@@ -33,7 +33,7 @@ function vpn {
     $CfgPath = Join-Path $MihomoDir "config.yaml"
 
     switch ($Action.ToLower()) {
-        "on"      { Invoke-VpnOn -MihomoDir $MihomoDir -MihomoBin $MihomoBin -CfgPath $CfgPath -NoUpdate:($Arg -eq "--no-update") }
+        "on"      { Invoke-VpnOn -MihomoDir $MihomoDir -MihomoBin $MihomoBin -CfgPath $CfgPath -NoUpdate:($Arg -in @("--no-update", "-n")) }
         "off"     { Invoke-VpnOff }
         "restart" { Invoke-VpnRestart -MihomoDir $MihomoDir -MihomoBin $MihomoBin -CfgPath $CfgPath }
         "status"  { Invoke-VpnStatus -MihomoDir $MihomoDir }
@@ -124,8 +124,8 @@ function vpn {
             Start-Process $uiUrl
         }
         { $_ -in @("rule","rules") } { Invoke-VpnRuleCommand -MihomoDir $MihomoDir -MihomoBin $MihomoBin -Arg $Arg -Rest $Rest }
-        "autostart"               { Invoke-VpnAutostart -Arg $Arg }
-        "autoupdate"              { Invoke-VpnAutoupdate -MihomoDir $MihomoDir -Arg $Arg -Rest $Rest }
+        "autostart"               { Invoke-VpnAutostart -MihomoDir $MihomoDir -MihomoBin $MihomoBin -Arg $Arg }
+        "autoupdate"              { Invoke-VpnAutoupdate -MihomoDir $MihomoDir -MihomoBin $MihomoBin -Arg $Arg -Rest $Rest }
         "tray"                    { Invoke-VpnTray -MihomoDir $MihomoDir -Arg $Arg -Rest $Rest }
         "upgrade"                 { Invoke-VpnUpgrade -MihomoDir $MihomoDir -MihomoBin $MihomoBin -CfgPath $CfgPath -Target $Arg }
         "uninstall"               { Invoke-VpnUninstall -MihomoDir $MihomoDir }

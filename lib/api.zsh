@@ -1,5 +1,23 @@
 # mihomo-lite: API auth, reload, ping, node selection, live trace
 
+# launchd agents and the tray run with a minimal PATH (/usr/bin:/bin:...), so
+# fall back to the well-known Homebrew/Linux locations instead of one hardcoded path.
+_vpn_mihomo_bin() {
+  local p
+  p="$(command -v mihomo 2>/dev/null || true)"
+  if [ -n "$p" ]; then
+    printf '%s\n' "$p"
+    return 0
+  fi
+  for p in /opt/homebrew/bin/mihomo /usr/local/bin/mihomo /usr/bin/mihomo; do
+    if [ -x "$p" ]; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+  done
+  echo "mihomo"
+}
+
 _vpn_get_secret() {
   local cfg_dir="$1"
   local sf="$cfg_dir/api.secret"
@@ -262,9 +280,13 @@ if not pick:
         hist = proxies.get(n, {}).get("history") or []
         d_str = f"{hist[-1].get('delay'):4d} ms" if hist and hist[-1].get("delay") else "      —"
         print(f"{mark} {idx:2d}. {d_str}  {n}")
+    # stdin is occupied by this heredoc script, so read the answer from the terminal
     try:
-        pick = input("Выберите номер или имя (Enter — отмена): ").strip()
-    except EOFError:
+        with open("/dev/tty", "r+") as tty:
+            tty.write("Выберите номер или имя (Enter — отмена): ")
+            tty.flush()
+            pick = tty.readline().strip()
+    except (OSError, EOFError):
         raise SystemExit(0)
     if not pick:
         raise SystemExit(0)
@@ -286,7 +308,11 @@ if not chosen:
     raise SystemExit(1)
 
 q = urllib.parse.quote(group, safe="")
-put(f"/proxies/{q}", {"name": chosen})
+try:
+    put(f"/proxies/{q}", {"name": chosen})
+except Exception as e:
+    print(f"Не удалось переключить сервер: {e}")
+    raise SystemExit(1)
 print(f"Сервер ({group}) переключён на: {chosen}")
 PY
 }

@@ -7,6 +7,8 @@ fi
 
 if [ -n "${_VPN_SCRIPT_PATH:-}" ]; then
   _VPN_BASE_DIR="$(cd "$(dirname "$_VPN_SCRIPT_PATH")" 2>/dev/null && pwd)"
+  # Absolute path: it is embedded into launchd agents and passed to the tray
+  _VPN_SCRIPT_PATH="$_VPN_BASE_DIR/$(basename "$_VPN_SCRIPT_PATH")"
 else
   _VPN_BASE_DIR="$HOME/Developments/mihomo-lite"
 fi
@@ -108,22 +110,30 @@ vpn() {
       fi
       case "$m" in
         rule|global|direct)
-          local sec
-          sec="$(_vpn_get_secret "$cfg_dir")"
-          if [ -z "$sec" ]; then
-            echo "Ошибка: не найден API-секрет в $cfg_dir. Выполните vpn update."
-            return 1
+          if pgrep -x mihomo >/dev/null 2>&1; then
+            local sec
+            sec="$(_vpn_get_secret "$cfg_dir")"
+            if [ -z "$sec" ]; then
+              echo "Ошибка: не найден API-секрет в $cfg_dir. Выполните vpn update."
+              return 1
+            fi
+            if ! _vpn_curl_api "$cfg_dir" --max-time 4 -X PATCH "http://127.0.0.1:9090/configs" -H "Content-Type: application/json" -d "{\"mode\":\"$m\"}" >/dev/null; then
+              echo "Не удалось переключить режим через API" >&2
+              return 1
+            fi
+            _vpn_curl_api "$cfg_dir" --max-time 4 -X DELETE "http://127.0.0.1:9090/connections" >/dev/null 2>&1 || true
+            if ! _vpn_save_mode "$cfg_dir" "$m"; then
+              echo "Режим переключён, но сохранить его не удалось" >&2
+              return 1
+            fi
+            echo "Режим переключён на: $m"
+          else
+            if ! _vpn_save_mode "$cfg_dir" "$m"; then
+              echo "Не удалось сохранить режим" >&2
+              return 1
+            fi
+            echo "Режим сохранён: $m (применится при запуске)"
           fi
-          if ! _vpn_curl_api "$cfg_dir" --max-time 4 -X PATCH "http://127.0.0.1:9090/configs" -H "Content-Type: application/json" -d "{\"mode\":\"$m\"}" >/dev/null; then
-            echo "Не удалось переключить режим через API" >&2
-            return 1
-          fi
-          _vpn_curl_api "$cfg_dir" --max-time 4 -X DELETE "http://127.0.0.1:9090/connections" >/dev/null 2>&1 || true
-          if ! _vpn_save_mode "$cfg_dir" "$m"; then
-            echo "Режим переключён, но сохранить его не удалось" >&2
-            return 1
-          fi
-          echo "Режим переключён на: $m"
           ;;
         *)
           echo "Неизвестный режим: $m (доступно: rule, global, direct)"

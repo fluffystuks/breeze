@@ -134,11 +134,17 @@ _vpn_cmd_rule() {
         rf_bak="$(mktemp /tmp/mihomo_rfbak.XXXXXX)"
         cp "$rf" "$rf_bak"
       fi
+      local rule_line="$resolved_rule"
+      # Do not glue the new rule to the last line if the file was saved without a trailing newline
+      if [ -s "$rf" ] && [ -n "$(tail -c 1 "$rf" 2>/dev/null)" ]; then
+        rule_line="
+$resolved_rule"
+      fi
       if [ "$os" = "Linux" ]; then
-        printf '%s\n' "$resolved_rule" | sudo tee -a "$rf" >/dev/null
+        printf '%s\n' "$rule_line" | sudo tee -a "$rf" >/dev/null
       else
         mkdir -p "$cfg_dir"
-        printf '%s\n' "$resolved_rule" >> "$rf"
+        printf '%s\n' "$rule_line" >> "$rf"
       fi
       echo "Проверяю правило: $resolved_rule"
       if ! _vpn_update_cfg "$cfg_dir"; then
@@ -153,7 +159,7 @@ _vpn_cmd_rule() {
       fi
       [ -n "$rf_bak" ] && rm -f "$rf_bak"
       echo "Правило добавлено: $resolved_rule"
-      pgrep -x mihomo >/dev/null 2>&1 && _vpn_reload "$cfg_dir"
+      if pgrep -x mihomo >/dev/null 2>&1; then _vpn_reload "$cfg_dir"; fi
       ;;
     rm|remove|del)
       if [ -z "${2:-}" ]; then
@@ -187,7 +193,7 @@ _vpn_cmd_rule() {
       rm -f "$tmp_rf"
       echo "Правило удалено"
       _vpn_update_cfg "$cfg_dir" || return 1
-      pgrep -x mihomo >/dev/null 2>&1 && _vpn_reload "$cfg_dir"
+      if pgrep -x mihomo >/dev/null 2>&1; then _vpn_reload "$cfg_dir"; fi
       ;;
     edit)
       local before_hash="" after_hash=""
@@ -201,12 +207,13 @@ _vpn_cmd_rule() {
       [ -f "$rf" ] && after_hash="$(cksum "$rf" 2>/dev/null || true)"
       if [ "$before_hash" != "$after_hash" ]; then
         echo "Применяю изменения из $rf..."
-        _vpn_update_cfg "$cfg_dir" && pgrep -x mihomo >/dev/null 2>&1 && _vpn_reload "$cfg_dir"
+        _vpn_update_cfg "$cfg_dir" || return 1
+        if pgrep -x mihomo >/dev/null 2>&1; then _vpn_reload "$cfg_dir"; fi
       fi
       ;;
     apply)
       _vpn_update_cfg "$cfg_dir" || return 1
-      pgrep -x mihomo >/dev/null 2>&1 && _vpn_reload "$cfg_dir"
+      if pgrep -x mihomo >/dev/null 2>&1; then _vpn_reload "$cfg_dir"; fi
       ;;
     list)
       if [ -s "$rf" ]; then

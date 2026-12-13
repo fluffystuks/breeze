@@ -16,7 +16,7 @@ _vpn_update_cfg() (
   local url_file="$cfg_dir/subscription.url"
   local cfg="$cfg_dir/config.yaml"
   local mihomo_bin
-  mihomo_bin="$(command -v mihomo 2>/dev/null || echo "/opt/homebrew/bin/mihomo")"
+  mihomo_bin="$(_vpn_mihomo_bin)"
   local preset saved_mode api_secret new_preset="${3:-}"
 
   _vpn_config_fs mkdir -p -m 755 "$cfg_dir" || return 1
@@ -31,7 +31,9 @@ _vpn_update_cfg() (
         fi
         ;;
       *)
-        if ! kill -0 "$lock_pid" 2>/dev/null; then
+        # ps (unlike kill -0) also sees processes of other users, e.g. the root
+        # systemd auto-update, so their lock is not treated as stale.
+        if ! ps -p "$lock_pid" >/dev/null 2>&1; then
           stale=1
         fi
         ;;
