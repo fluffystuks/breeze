@@ -50,16 +50,18 @@ fn main() {
             {
                 println!();
                 println!("Выберите набор правил маршрутизации:");
-                println!("  1) smart-ru — готовый пресет (.ru напрямую, YouTube/Discord/TG/AI через VPN, реклама/торренты) [по умолчанию]");
-                println!("  2) custom   — минимальная база для своих правил (только .ru напрямую, остальное настраиваете через vpn rule add)");
-                println!("  3) provider — правила из самой подписки как есть");
-                print!("Выбор [1/2/3]: ");
+                println!("  1) smart-ru      — готовый пресет (.ru напрямую, YouTube/Discord/TG/AI/Игры/Торренты) [по умолчанию]");
+                println!("  2) smart-ru-lite — облегчённый пресет (без игровых списков, меньше RAM, с торрентами)");
+                println!("  3) custom        — минимальная база для своих правил (только локальная сеть и пуши напрямую)");
+                println!("  4) provider      — правила из самой подписки как есть");
+                print!("Выбор [1/2/3/4]: ");
                 let _ = io::stdout().flush();
                 let mut choice = String::new();
                 let _ = io::stdin().read_line(&mut choice);
                 match choice.trim() {
-                    "2" | "custom" => Some("custom"),
-                    "3" | "provider" => Some("provider"),
+                    "2" | "smart-ru-lite" | "lite" => Some("smart-ru-lite"),
+                    "3" | "custom" => Some("custom"),
+                    "4" | "provider" => Some("provider"),
                     _ => Some("smart-ru"),
                 }
             } else {
@@ -77,11 +79,11 @@ fn main() {
         "preset" => match args.get(1).map(|s| s.as_str()) {
             None => {
                 println!("Текущий пресет: {}", get_preset(&paths));
-                println!("Доступно: smart-ru, custom, provider");
+                println!("Доступно: smart-ru, smart-ru-lite, custom, provider");
                 println!("Переключить: vpn preset <имя>");
                 0
             }
-            Some(p @ ("smart-ru" | "custom" | "provider")) => {
+            Some(p @ ("smart-ru" | "smart-ru-lite" | "custom" | "provider")) => {
                 let rc = if paths.subscription_url().exists() {
                     update_and_reload(&paths, None, Some(p))
                 } else {
@@ -99,7 +101,7 @@ fn main() {
                 rc
             }
             Some(other) => {
-                eprintln!("Неизвестный пресет: {other} (доступно: smart-ru, custom, provider)");
+                eprintln!("Неизвестный пресет: {other} (доступно: smart-ru, smart-ru-lite, custom, provider)");
                 1
             }
         },

@@ -31,7 +31,7 @@ pub fn show_help() {
   doctor                      Диагностика сервиса, API, TUN, sniffer и маршрутов
 
 Пресеты и правила:
-  preset [smart-ru|custom|provider]  Выбрать пресет правил
+  preset [smart-ru|smart-ru-lite|custom|provider]  Выбрать пресет правил
   rule list                          Показать свои маршруты (с номерами)
   rule add <куда> <домен|IP>         Добавить маршрут (direct|vpn|block|ai|yt|tg|ds|games)
   rule add "<сырое правило>"         Добавить сырое правило Clash

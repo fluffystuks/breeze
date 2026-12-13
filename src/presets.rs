@@ -231,6 +231,152 @@ rules:
   - MATCH,Зарубежные сайты
 "#;
 
+pub const PRESET_SMART_RU_LITE_YAML: &str = r#"proxy-groups:
+  - name: Зарубежные сайты
+    type: select
+    proxies:
+      - ⚡ Авто (лучший пинг)
+      - DIRECT
+    include-all: true
+  - name: ⚡ Авто (лучший пинг)
+    type: url-test
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 50
+    lazy: true
+    include-all: true
+  - name: Российские сайты
+    type: select
+    proxies:
+      - DIRECT
+      - Зарубежные сайты
+  - name: 📺 YouTube
+    type: select
+    proxies:
+      - Зарубежные сайты
+      - DIRECT
+  - name: Discord
+    type: select
+    proxies:
+      - Зарубежные сайты
+      - DIRECT
+  - name: Telegram
+    type: select
+    proxies:
+      - Зарубежные сайты
+      - DIRECT
+  - name: AI
+    type: select
+    proxies:
+      - Зарубежные сайты
+      - DIRECT
+    include-all: true
+  - name: 🧲 Торрент
+    type: select
+    proxies:
+      - DIRECT
+      - Зарубежные сайты
+rule-providers:
+  private-domains:
+    type: http
+    behavior: domain
+    format: mrs
+    interval: 86400
+    url: https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite@release/mihomo/private.mrs
+    path: ./rule-sets/geosite-private.mrs
+  private-ips:
+    type: http
+    behavior: ipcidr
+    format: mrs
+    interval: 86400
+    url: https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geoip@release/mihomo/private.mrs
+    path: ./rule-sets/geoip-private.mrs
+  torrent-trackers:
+    type: http
+    behavior: domain
+    format: mrs
+    interval: 86400
+    url: https://cdn.jsdelivr.net/gh/legiz-ru/mihomo-rule-sets@main/other/torrent-trackers.mrs
+    path: ./rule-sets/torrent-trackers.mrs
+  torrent-clients:
+    type: http
+    behavior: classical
+    format: yaml
+    interval: 86400
+    url: https://cdn.jsdelivr.net/gh/legiz-ru/mihomo-rule-sets@main/other/torrent-clients.yaml
+    path: ./rule-sets/torrent-clients.yaml
+  youtube:
+    type: http
+    behavior: domain
+    format: mrs
+    interval: 86400
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/youtube.mrs
+    path: ./rule-sets/youtube.mrs
+  discord_domains:
+    type: http
+    behavior: domain
+    format: mrs
+    interval: 86400
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/discord.mrs
+    path: ./rule-sets/discord_domains.mrs
+  telegram-ips:
+    type: http
+    behavior: ipcidr
+    format: mrs
+    interval: 86400
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/telegram.mrs
+    path: ./rule-sets/telegram-ips.mrs
+  telegram-domains:
+    type: http
+    behavior: domain
+    format: mrs
+    interval: 86400
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/telegram.mrs
+    path: ./rule-sets/telegram-domains.mrs
+  ai:
+    type: http
+    behavior: domain
+    format: mrs
+    interval: 86400
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ai-!cn.mrs
+    path: ./rule-sets/ai.mrs
+  category-ru:
+    type: http
+    behavior: domain
+    format: mrs
+    interval: 86400
+    url: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ru.mrs
+    path: ./rule-sets/category-ru.mrs
+rules:
+  - RULE-SET,private-domains,DIRECT
+  - RULE-SET,private-ips,DIRECT,no-resolve
+  - IP-CIDR,17.0.0.0/8,DIRECT,no-resolve
+  - OR,((DST-PORT,5223),(DOMAIN-SUFFIX,push.apple.com)),DIRECT
+  - OR,((DST-PORT,5228-5230),(DOMAIN-KEYWORD,mtalk),(DOMAIN-SUFFIX,fcm.googleapis.com)),DIRECT
+  - PROCESS-NAME-REGEX,(?i).*(tailscale|wireguard|netbird|anydesk|rustdesk|teamviewer).*,DIRECT
+  - RULE-SET,youtube,📺 YouTube
+  - DOMAIN-KEYWORD,youtube,📺 YouTube
+  - DOMAIN-KEYWORD,googlevideo,📺 YouTube
+  - DOMAIN-SUFFIX,youtu.be,📺 YouTube
+  - RULE-SET,torrent-clients,🧲 Торрент
+  - RULE-SET,torrent-trackers,🧲 Торрент
+  - PROCESS-NAME-REGEX,(?i)(torrent|transmission|deluge|aria2|tixati|vuze|bitcomet|frostwire|tribler|libtorrent|webtorrent|bitlord|folx|ktorrent|rtorrent|qbit),🧲 Торрент
+  - AND,((NETWORK,udp),(DST-PORT,19200-19500)),Discord
+  - RULE-SET,discord_domains,Discord
+  - PROCESS-NAME-REGEX,(?i).*discord.*,Discord
+  - RULE-SET,telegram-ips,Telegram
+  - RULE-SET,telegram-domains,Telegram
+  - PROCESS-NAME-REGEX,(?i).*(telegram|ayugram).*,Telegram
+  - DOMAIN-SUFFIX,gemini.google.com,AI
+  - DOMAIN-SUFFIX,gemini.google,AI
+  - RULE-SET,ai,AI
+  - DOMAIN-SUFFIX,ru,Российские сайты
+  - DOMAIN-SUFFIX,su,Российские сайты
+  - DOMAIN-SUFFIX,xn--p1ai,Российские сайты
+  - RULE-SET,category-ru,Российские сайты
+  - MATCH,Зарубежные сайты
+"#;
+
 pub const PRESET_CUSTOM_YAML: &str = r#"proxy-groups:
   - name: PROXY
     type: select

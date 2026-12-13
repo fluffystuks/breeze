@@ -375,7 +375,7 @@ mod native {
             let _ = menu_proxy.send_event(UserEvent::MenuClicked(ev.id));
         }));
 
-        // Background poller thread (every 5 seconds)
+        // Background poller thread (every 12 seconds)
         let poll_paths = paths.clone();
         let poll_proxy = proxy.clone();
         let poll_state = shared_state.clone();
@@ -386,7 +386,7 @@ mod native {
                     let guard = poll_state.lock().unwrap();
                     guard.available_update.clone()
                 };
-                let upd = if ticks % 120 == 0 {
+                let upd = if ticks % 50 == 0 {
                     check_update_if_due(&poll_paths, false)
                 } else {
                     prev_upd
@@ -405,7 +405,7 @@ mod native {
                     let _ = poll_proxy.send_event(UserEvent::StateUpdated(next));
                 }
                 ticks = ticks.wrapping_add(1);
-                thread::sleep(Duration::from_secs(5));
+                thread::sleep(Duration::from_secs(12));
             }
         });
 

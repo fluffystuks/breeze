@@ -6,7 +6,7 @@ pub fn cmd_completions(shell: &str) -> i32 {
 _vpn_zsh_complete() {{
   local -a cmds presets modes rules toggles
   cmds=(on off restart status add update ui ping use mode trace doctor preset rule autostart autoupdate update-check tray upgrade uninstall completions version help)
-  presets=(smart-ru custom provider)
+  presets=(smart-ru smart-ru-lite custom provider)
   modes=(rule global direct)
   rules=(list add rm edit apply)
   toggles=(on off status)
@@ -44,7 +44,7 @@ fi"#
   elif [ "$COMP_CWORD" -eq 2 ]; then
     case "${{COMP_WORDS[1]}}" in
       on) COMPREPLY=($(compgen -W "--no-update" -- "$cur")) ;;
-      preset) COMPREPLY=($(compgen -W "smart-ru custom provider" -- "$cur")) ;;
+      preset) COMPREPLY=($(compgen -W "smart-ru smart-ru-lite custom provider" -- "$cur")) ;;
       mode) COMPREPLY=($(compgen -W "rule global direct" -- "$cur")) ;;
       rule|rules) COMPREPLY=($(compgen -W "list add rm edit apply" -- "$cur")) ;;
       autostart|autoupdate|update-check) COMPREPLY=($(compgen -W "on off status" -- "$cur")) ;;
@@ -75,7 +75,7 @@ complete -F _vpn_bash_complete vpn"#
   }} elseif ($idx -eq 3) {{
     switch ($tokens[1].ToLower()) {{
       "on"           {{ $list = @("--no-update") }}
-      "preset"       {{ $list = @("smart-ru","custom","provider") }}
+      "preset"       {{ $list = @("smart-ru","smart-ru-lite","custom","provider") }}
       "mode"         {{ $list = @("rule","global","direct") }}
       "rule"         {{ $list = @("list","add","rm","edit","apply") }}
       "rules"        {{ $list = @("list","add","rm","edit","apply") }}

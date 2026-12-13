@@ -7,7 +7,7 @@
 * Потребление ~100–130 MB RAM и ~0–1% CPU в простое
 * Полный перехват системного трафика (`TUN`), включая терминал (`Ghostty`, `curl`, `git`, `ssh` и т.д.)
 * Поддержка **Clash YAML** и **V2Ray / Happ / base64** подписок
-* **Пресеты правил на выбор** (`smart-ru`, `custom`, `provider`) + автоматический `sniffer` (TLS/HTTP/QUIC) и проверка конфига через `mihomo -t` с откатом при ошибке
+* **Пресеты правил на выбор** (`smart-ru`, `smart-ru-lite`, `custom`, `provider`) + автоматический `sniffer` (TLS/HTTP/QUIC) и проверка конфига через `mihomo -t` с откатом при ошибке
 
 ---
 
@@ -41,9 +41,10 @@ cd "$HOME\Developments\mihomo-lite"
 
 ## Пресеты правил
 
-При первом `vpn add <URL>` (или в любой момент через `vpn preset <имя>`) можно выбрать один из 3 режимов:
+При первом `vpn add <URL>` (или в любой момент через `vpn preset <имя>`) можно выбрать один из 4 режимов:
 
 * **`smart-ru`** — готовый умный пресет: отдельные группы **Зарубежные сайты**, **Российские сайты** (`.ru`/`.su`/`.рф` напрямую), **📺 YouTube**, **Discord**, **Telegram**, **AI**, **🎮 Игры**, **🧲 Торрент** на базе лёгких `.mrs`-списков. Работает даже с простыми V2Ray/Happ-подписками.
+* **`smart-ru-lite`** — облегчённая версия `smart-ru` (меньше `rule-providers` и меньше RAM: без игровых списков, но с **YouTube**, **Discord**, **Telegram**, **AI**, **Российскими сайтами** и **🧲 Торрент**).
 * **`custom`** — чистая база под свои правила (локальная сеть и пуши напрямую, остальное через VPN) — добавляйте нужные сайты и IP сами.
 * **`provider`** — оставляет группы и правила из самой Clash-подписки (+ включает `sniffer` и прямое подключение для `.ru`).
 
@@ -68,7 +69,7 @@ cd "$HOME\Developments\mihomo-lite"
 * `vpn doctor` — быстрая диагностика процесса, конфига, TUN, sniffer и доступности сайтов
 
 ### Пресеты и свои правила
-* `vpn preset [smart-ru|custom|provider]` — посмотреть или сменить пресет правил
+* `vpn preset [smart-ru|smart-ru-lite|custom|provider]` — посмотреть или сменить пресет правил
 * `vpn rule add <куда> <домен|IP>` — простое добавление маршрута (например: `vpn rule add direct sberbank.ru`, `vpn rule add vpn chatgpt.com`, `vpn rule add block ads.example.com`, `vpn rule add ai claude.ai`)
 * `vpn rule add "<сырое правило>"` — добавить правило в полном формате Clash (например `"DOMAIN-SUFFIX,example.com,DIRECT"`)
 * `vpn rule list` / `vpn rule rm <номер|текст>` — список и удаление правил

@@ -7,7 +7,7 @@ use base64::Engine;
 
 use crate::api::{ensure_secret, reload_mihomo};
 use crate::paths::{read_trimmed, write_utf8_file, Paths};
-use crate::presets::{get_mode, get_preset, PRESET_CUSTOM_YAML, PRESET_SMART_RU_YAML};
+use crate::presets::{get_mode, get_preset, PRESET_CUSTOM_YAML, PRESET_SMART_RU_LITE_YAML, PRESET_SMART_RU_YAML};
 use crate::system::{is_mihomo_running, mihomo_ram_mb};
 
 const URI_PREFIXES: &[&str] = &[
@@ -252,6 +252,8 @@ proxy-providers:
     );
     if preset == "custom" {
         out.push_str(PRESET_CUSTOM_YAML);
+    } else if preset == "smart-ru-lite" {
+        out.push_str(PRESET_SMART_RU_LITE_YAML);
     } else {
         out.push_str(PRESET_SMART_RU_YAML);
     }
@@ -347,7 +349,7 @@ pub fn transform_clash_yaml(
     } else {
         "DIRECT"
     };
-    let strip_sections = preset == "smart-ru" || preset == "custom";
+    let strip_sections = preset == "smart-ru" || preset == "smart-ru-lite" || preset == "custom";
 
     let mut out = String::with_capacity(norm.len() + 2048);
     if !has_ec {
@@ -481,6 +483,8 @@ pub fn transform_clash_yaml(
 
     if preset == "smart-ru" {
         out.push_str(PRESET_SMART_RU_YAML);
+    } else if preset == "smart-ru-lite" {
+        out.push_str(PRESET_SMART_RU_LITE_YAML);
     } else if preset == "custom" {
         out.push_str(PRESET_CUSTOM_YAML);
     }
