@@ -66,6 +66,8 @@ if (($env:Path -split ";") -notcontains $BinDir) { $env:Path = "$BinDir;$env:Pat
 $legacy = Get-Command vpn -CommandType Function -ErrorAction SilentlyContinue
 $legacyFile = if ($legacy -and $legacy.Definition -match 'Import-VpnModules') { $legacy.ScriptBlock.File }
 $encoding = [Text.UTF8Encoding]::new($true)
+$OldCompLine = 'Invoke-Expression (& vpn completions powershell | Out-String)'
+$CompLine = "if (Get-Command vpn.exe -ErrorAction SilentlyContinue) { $OldCompLine }"
 if ($PROFILE -and (Test-Path -LiteralPath $PROFILE)) {
     $reader = [IO.StreamReader]::new($PROFILE, [Text.Encoding]::Default, $true)
     try {
@@ -79,6 +81,7 @@ if ($PROFILE -and (Test-Path -LiteralPath $PROFILE)) {
         if ($file -eq $legacyFile -or $file -match '[\\/]mihomo-lite[\\/]windows[\\/]vpn\.ps1$') { return '' }
         return $line.Value
     })
+    $updated = [regex]::Replace($updated, '(?m)^' + [regex]::Escape($OldCompLine) + '(?=\r?$)', $CompLine)
     if ($updated -cne $content) {
         [IO.File]::WriteAllText($PROFILE, $updated, $encoding)
     }
@@ -86,7 +89,6 @@ if ($PROFILE -and (Test-Path -LiteralPath $PROFILE)) {
 if ($legacyFile -match '[\\/]windows[\\/]vpn\.ps1$') {
     Remove-Item Function:\vpn
 }
-$CompLine = 'Invoke-Expression (& vpn completions powershell | Out-String)'
 if ($PROFILE -and (!(Test-Path $PROFILE) -or !(Select-String -Path $PROFILE -Pattern "vpn completions powershell" -Quiet))) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $PROFILE) | Out-Null
     [System.IO.File]::AppendAllText($PROFILE, "`r`n$CompLine`r`n", $encoding)

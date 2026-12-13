@@ -30,7 +30,7 @@ curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/rust/instal
 В обычном окне PowerShell 5.1 или новее выполните
 
 ```powershell
-irm https://raw.githubusercontent.com/fluffystuks/mihomo-lite/rust/windows/install.ps1 | iex
+(irm https://raw.githubusercontent.com/fluffystuks/mihomo-lite/rust/windows/install.ps1).TrimStart([char]0xFEFF) | iex
 ```
 
 Команда `vpn` доступна сразу. Клиент находится в `%LOCALAPPDATA%\mihomo\bin`. При включении VPN подтвердите запрос прав администратора для TUN.

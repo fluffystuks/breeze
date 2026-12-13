@@ -260,6 +260,12 @@ fn mac_service(start: bool, paths: &Paths) -> bool {
 }
 
 pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if is_mihomo_running() {
+        println!("VPN уже включён");
+        return 0;
+    }
+
     if !no_update && paths.subscription_url().exists() {
         if let Err(e) = update_cfg(paths, None, None, Some(5)) {
             if paths.config_yaml().exists() {
@@ -282,7 +288,7 @@ pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
     #[cfg(target_os = "macos")]
     {
         if is_mihomo_running() {
-            println!("VPN уже запущен");
+            println!("VPN уже включён");
             return 0;
         }
         if mac_service(true, paths) {
@@ -314,19 +320,19 @@ pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
     #[cfg(target_os = "windows")]
     {
         if is_mihomo_running() {
-            println!("VPN уже запущен");
+            println!("VPN уже включён");
             return 0;
         }
         let bin = paths.mihomo_bin.to_string_lossy().replace('\'', "''");
         let dir = paths.cfg_dir.to_string_lossy().replace('\'', "''");
         let ps_cmd = format!(
-            "Start-Process -FilePath '{bin}' -ArgumentList '-d \"{dir}\"' -Verb RunAs -WindowStyle Hidden"
+            "$ErrorActionPreference = 'Stop'; Start-Process -FilePath '{bin}' -ArgumentList '-d \"{dir}\"' -Verb RunAs -WindowStyle Hidden"
         );
         let status = Command::new("powershell.exe")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cmd])
             .status();
         match status {
-            Ok(s) if s.success() => {
+            Ok(s) if s.success() && is_mihomo_running() => {
                 println!("VPN включён (mihomo TUN)");
                 0
             }
@@ -360,22 +366,30 @@ pub fn cmd_off(_paths: &Paths) -> i32 {
 
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                "Start-Process -FilePath 'taskkill.exe' -ArgumentList '/F /IM mihomo.exe' -Verb RunAs -WindowStyle Hidden -Wait",
-            ])
-            .status();
+        if is_mihomo_running() {
+            let result = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    "$ErrorActionPreference = 'Stop'; $p = Start-Process -FilePath 'taskkill.exe' -ArgumentList '/F /IM mihomo.exe' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode",
+                ])
+                .status();
+            if !result.is_ok_and(|s| s.success()) && is_mihomo_running() {
+                eprintln!("Не удалось остановить mihomo.exe");
+                return 1;
+            }
+        }
         println!("VPN выключен");
         0
     }
 }
 
 pub fn cmd_restart(paths: &Paths) -> i32 {
-    cmd_off(paths);
+    if cmd_off(paths) != 0 {
+        return 1;
+    }
     std::thread::sleep(Duration::from_millis(500));
     cmd_on(paths, true)
 }
@@ -665,20 +679,20 @@ pub fn cmd_autostart(paths: &Paths, arg: &str) -> i32 {
                 0
             }
             "off" => {
-                let _ = Command::new("powershell.exe")
-                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &format!("Start-Process schtasks.exe -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList '/Delete /TN \"{task}\" /F'")])
-                    .status();
+                if windows_task_exists(task) {
+                    let result = Command::new("powershell.exe")
+                        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &format!("$ErrorActionPreference = 'Stop'; $p = Start-Process schtasks.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '/Delete /TN \"{task}\" /F'; exit $p.ExitCode")])
+                        .status();
+                    if !result.is_ok_and(|s| s.success()) {
+                        eprintln!("Не удалось выключить автозапуск VPN");
+                        return 1;
+                    }
+                }
                 println!("Автозапуск VPN выключен");
                 0
             }
             "status" => {
-                let ok = Command::new("schtasks.exe")
-                    .args(["/Query", "/TN", task])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
+                let ok = windows_task_exists(task);
                 println!("Автозапуск VPN: {}", if ok { "включён" } else { "выключен" });
                 0
             }
@@ -688,6 +702,16 @@ pub fn cmd_autostart(paths: &Paths, arg: &str) -> i32 {
             }
         }
     }
+}
+
+#[cfg(windows)]
+fn windows_task_exists(task: &str) -> bool {
+    Command::new("schtasks.exe")
+        .args(["/Query", "/TN", task])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 pub fn cmd_autoupdate(paths: &Paths, args: &[String]) -> i32 {
@@ -759,10 +783,14 @@ pub fn cmd_autoupdate(paths: &Paths, args: &[String]) -> i32 {
                 let _ = fs::remove_file(&plist);
             }
             #[cfg(target_os = "windows")]
-            {
-                let _ = Command::new("schtasks.exe")
+            if windows_task_exists("mihomo-lite-autoupdate") {
+                let result = Command::new("schtasks.exe")
                     .args(["/Delete", "/TN", "mihomo-lite-autoupdate", "/F"])
                     .status();
+                if !result.is_ok_and(|s| s.success()) {
+                    eprintln!("Не удалось выключить автообновление подписки");
+                    return 1;
+                }
             }
             println!("Автообновление подписки выключено");
             0
@@ -964,9 +992,20 @@ pub fn cmd_tray(paths: &Paths, args: &[String]) -> i32 {
                         0
                     }
                     "off" => {
-                        let _ = Command::new("reg")
+                        let result = Command::new("reg")
                             .args(["delete", reg_key, "/v", reg_name, "/f"])
+                            .stderr(Stdio::null())
                             .status();
+                        if !result.is_ok_and(|s| s.success()) && Command::new("reg")
+                            .args(["query", reg_key, "/v", reg_name])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .is_ok_and(|s| s.success())
+                        {
+                            eprintln!("Не удалось выключить автозапуск иконки в трее");
+                            return 1;
+                        }
                         println!("Автозапуск иконки в трее выключен");
                         0
                     }
@@ -1337,11 +1376,16 @@ pub fn cmd_uninstall(paths: &Paths) -> i32 {
         return 0;
     }
 
-    cmd_off(paths);
+    if cmd_off(paths) != 0 {
+        return 1;
+    }
     stop_tray();
-    cmd_tray(paths, &["autostart".to_string(), "off".to_string()]);
-    cmd_autoupdate(paths, &["off".to_string()]);
-    cmd_autostart(paths, "off");
+    let tray = cmd_tray(paths, &["autostart".to_string(), "off".to_string()]);
+    let update = cmd_autoupdate(paths, &["off".to_string()]);
+    let autostart = cmd_autostart(paths, "off");
+    if tray != 0 || update != 0 || autostart != 0 {
+        return 1;
+    }
 
     #[cfg(target_os = "macos")]
     if paths.mihomo_bin == std::path::Path::new(crate::paths::MAC_CORE) {
@@ -1354,10 +1398,62 @@ pub fn cmd_uninstall(paths: &Paths) -> i32 {
         }
     }
 
-    if paths.cfg_dir.exists() {
-        let _ = fs::remove_dir_all(&paths.cfg_dir);
+    #[cfg(windows)]
+    {
+        // Windows locks the running executable until this process exits.
+        let dir = match std::path::absolute(&paths.cfg_dir) {
+            Ok(dir) => dir,
+            Err(e) => {
+                eprintln!("Не удалось определить путь для удаления: {e}");
+                return 1;
+            }
+        };
+        let script = r#"
+            $ErrorActionPreference = 'Stop'
+            try {
+                Get-Process -Id ([int]$env:MIHOMO_UNINSTALL_PID) -ErrorAction SilentlyContinue |
+                    Wait-Process
+                $dir = $env:MIHOMO_UNINSTALL_DIR
+                if (Test-Path -LiteralPath $dir) {
+                    Remove-Item -LiteralPath $dir -Recurse -Force
+                }
+                $bin = Join-Path $dir 'bin'
+                $path = [Environment]::GetEnvironmentVariable('Path', 'User')
+                if ($path) {
+                    $entries = $path -split ';'
+                    $remaining = @($entries | Where-Object { $_.TrimEnd('\') -ne $bin })
+                    if ($remaining.Count -ne $entries.Count) {
+                        [Environment]::SetEnvironmentVariable('Path', ($remaining -join ';'), 'User')
+                    }
+                }
+                Write-Host 'mihomo-lite удалён.'
+            } catch {
+                Write-Error "Не удалось удалить mihomo-lite: $_"
+                exit 1
+            }
+        "#;
+        if let Err(e) = Command::new("powershell.exe")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+            .current_dir(env::temp_dir())
+            .env("MIHOMO_UNINSTALL_DIR", dir)
+            .env("MIHOMO_UNINSTALL_PID", std::process::id().to_string())
+            .spawn()
+        {
+            eprintln!("Не удалось запустить удаление mihomo-lite: {e}");
+            return 1;
+        }
+        println!("Удаление mihomo-lite завершится после выхода vpn.");
     }
-    println!("mihomo-lite удалён.");
+    #[cfg(not(windows))]
+    {
+        if let Err(e) = fs::remove_dir_all(&paths.cfg_dir) {
+            if e.kind() != io::ErrorKind::NotFound {
+                eprintln!("Не удалось удалить {}: {e}", paths.cfg_dir.display());
+                return 1;
+            }
+        }
+        println!("mihomo-lite удалён.");
+    }
     0
 }
 
