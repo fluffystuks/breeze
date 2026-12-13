@@ -11,16 +11,18 @@
 
 ---
 
+При импорте YAML клиент задаёт локальный прокси `127.0.0.1:7890`, API `127.0.0.1:9090` и собственные параметры TUN. Настройки входящих портов, LAN и маршрутов TUN из подписки игнорируются. Для обновления старого конфига выполните `vpn update`. В режиме `provider` серверы DNS выбирает поставщик подписки. Режим `direct` и правила `DIRECT` допускают прямые подключения. Отключение IPv6 в ядре не отключает IPv6 в системе.
+
 ## Установка стабильной версии
 
-Установщик скачивает готовый клиент с треем из [последнего стабильного релиза](https://github.com/fluffystuks/mihomo-lite/releases/latest) и проверяет SHA-256. На macOS и Windows он также устанавливает ядро mihomo v1.19.35, если его ещё нет. Rust, Git, Python и Homebrew устанавливать не нужно.
+Установщик скачивает готовый клиент с треем из [последнего стабильного релиза](https://github.com/fluffystuks/mihomo-lite/releases/latest) и проверяет SHA-256. На macOS, Linux и Windows он также устанавливает ядро mihomo v1.19.35, если его ещё нет. Rust, Git, Python и Homebrew устанавливать не нужно.
 
 ### macOS (Apple Silicon и Intel)
 
 В Терминале выполните одну команду и введите пароль администратора по запросу.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/v1.0.6/install.sh | bash
 ```
 
 Откройте новую вкладку терминала. Клиент установлен в `~/.local/bin/vpn`. На чистой системе ядром управляет `launchd`. Если mihomo уже установлен через Homebrew, клиент продолжит использовать `brew services`.
@@ -30,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/instal
 В обычном окне PowerShell 5.1 или новее выполните
 
 ```powershell
-(irm https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/windows/install.ps1).TrimStart([char]0xFEFF) | iex
+(irm https://raw.githubusercontent.com/fluffystuks/mihomo-lite/v1.0.6/windows/install.ps1).TrimStart([char]0xFEFF) | iex
 ```
 
 Команда `vpn` доступна сразу. Клиент находится в `%LOCALAPPDATA%\mihomo\bin`. При включении VPN подтвердите запрос прав администратора для TUN.
@@ -52,7 +54,7 @@ vpn tray on
 
 Чтобы обновить клиент до свежей сборки ветки, повторите команду установки. Повторно вводить подписку не нужно.
 
-Для предварительной сборки задайте переменную окружения `MIHOMO_LITE_CHANNEL=rust` перед установкой и используйте ветку `rust` вместо `main` в URL установщика. Сборки из `rust` получают обновления из `rust-build`, стабильные версии — из релизов `vX.Y.Z`.
+Для предварительной сборки задайте переменную окружения `MIHOMO_LITE_CHANNEL=rust` перед установкой и используйте ветку `rust` вместо тега версии в URL установщика. Сборки из `rust` получают обновления из `rust-build`, стабильные версии — из релизов `vX.Y.Z`.
 
 ### Linux
 
@@ -103,7 +105,7 @@ vpn tray on
 * `vpn update-check [on|off|status]` — автопроверка обновлений клиента при запуске (`vpn on` и автостарт; также переключается в меню трея)
 * `vpn tray [on|off|status|autostart [on|off|status]]` — иконка в системном трее / Menu Bar (**Windows** и **macOS**): цветной индикатор статуса (зелёный / жёлтый / серый), мгновенная пауза (`direct`), выбор основного сервера с пингом, смена режима, Web UI, обновление подписки и `vpn off`
 * `vpn upgrade [client|core]` — обновить клиент `mihomo-lite` и ядро `mihomo` до последних версий
-* `vpn uninstall` — полное удаление сервисов, конфигов и строки из профиля оболочки
+* `vpn uninstall` — удаление клиента, конфигов и заданий автозапуска. В Linux отдельно установленное ядро сохраняется
 * `vpn completions <zsh|bash|powershell>` — вывод скрипта автодополнения по `Tab`
 * `vpn help` — полная справка по командам
 

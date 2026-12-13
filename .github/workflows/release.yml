@@ -84,6 +84,10 @@ jobs:
         shell: bash
         run: if [[ "$RUNNER_OS" == Windows ]]; then python tests/release_smoke.py "${{ matrix.asset }}"; else python3 tests/release_smoke.py "${{ matrix.asset }}"; fi
 
+      - name: Probe DNS interception and IPv6 routes in an isolated dual-stack network
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo unshare --net bash tests/network.sh
+
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:

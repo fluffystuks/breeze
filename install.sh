@@ -39,35 +39,20 @@ elif [ "$OS" = "Linux" ]; then
   BIN_DIR="/usr/local/bin"
 
   if ! command -v mihomo >/dev/null 2>&1; then
-    echo "Устанавливаю последнюю версию mihomo с GitHub Releases..."
+    TAG=v1.19.35
+    echo "Устанавливаю mihomo $TAG с GitHub Releases..."
     case "$ARCH" in
-      x86_64|amd64) ASSET_ARCH="linux-amd64-compatible" ;;
-      aarch64|arm64) ASSET_ARCH="linux-arm64" ;;
+      x86_64|amd64)
+        ASSET_ARCH=linux-amd64-compatible
+        EXPECTED_SHA=798912cbd19709af3851cfa774870c60750f6475d78dbf3379b56c68cd81ed6f ;;
+      aarch64|arm64)
+        ASSET_ARCH=linux-arm64
+        EXPECTED_SHA=c905e5b269be631c0b0335ea23e26693d168f01ffc6bedcd818f6e7fa86fcf94 ;;
     esac
-
-    TAG="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/MetaCubeX/mihomo/releases/latest | awk -F/ '{print $NF}')"
-    if [ -z "$TAG" ]; then
-      echo "Не удалось получить версию mihomo. Скачайте вручную: https://github.com/MetaCubeX/mihomo/releases"
-      exit 1
-    fi
     ASSET_NAME="mihomo-${ASSET_ARCH}-${TAG}.gz"
     DL_URL="https://github.com/MetaCubeX/mihomo/releases/download/${TAG}/${ASSET_NAME}"
-
     TMP_GZ="$TMP_DIR/mihomo.gz"
-    curl -fsSL "$DL_URL" -o "$TMP_GZ"
-    EXPECTED_SHA="$(curl -fsSL -H "User-Agent: mihomo-lite" "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/${TAG}" 2>/dev/null | awk -v asset="$ASSET_NAME" '
-      BEGIN { RS = "," }
-      {
-        gsub(/[[:space:]]/, "")
-        if (index($0, "\"name\":")) found = index($0, "\"name\":\"" asset "\"")
-        if (found && match($0, /"digest":"sha256:[0-9a-fA-F]+"/)) {
-          hash = substr($0, RSTART, RLENGTH)
-          sub(/^.*sha256:/, "", hash)
-          sub(/"$/, "", hash)
-          print tolower(hash)
-        }
-      }
-    ')"
+    curl -fsSL --retry 2 "$DL_URL" -o "$TMP_GZ"
     check_sha "$TMP_GZ" "$EXPECTED_SHA"
     gzip -t "$TMP_GZ" || { echo "Ошибка: скачанный архив повреждён ($DL_URL)"; rm -f "$TMP_GZ"; exit 1; }
     gzip -d "$TMP_GZ"

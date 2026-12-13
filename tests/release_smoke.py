@@ -24,6 +24,7 @@ else:
     cfg = Path("/etc/mihomo")
     vpn = Path("/usr/local/bin/vpn")
     os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    subprocess.run(["sudo", "loginctl", "enable-linger", os.environ["USER"]], check=True)
 assert not cfg.exists() and not vpn.exists()
 asset = Path("dist") / sys.argv[1]
 digest = hashlib.sha256(asset.read_bytes()).hexdigest()
