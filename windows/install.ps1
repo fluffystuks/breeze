@@ -62,10 +62,34 @@ if (($userPath -split ";") -notcontains $BinDir) {
     [Environment]::SetEnvironmentVariable("Path", "$BinDir;$userPath", "User")
 }
 if (($env:Path -split ";") -notcontains $BinDir) { $env:Path = "$BinDir;$env:Path" }
+# The old installer dot-sourced windows\vpn.ps1, shadowing vpn.exe.
+$legacy = Get-Command vpn -CommandType Function -ErrorAction SilentlyContinue
+$legacyFile = if ($legacy -and $legacy.Definition -match 'Import-VpnModules') { $legacy.ScriptBlock.File }
+$encoding = [Text.UTF8Encoding]::new($true)
+if ($PROFILE -and (Test-Path -LiteralPath $PROFILE)) {
+    $reader = [IO.StreamReader]::new($PROFILE, [Text.Encoding]::Default, $true)
+    try {
+        $content = $reader.ReadToEnd()
+        $encoding = $reader.CurrentEncoding
+    } finally { $reader.Dispose() }
+    $pattern = '(?im)^[ \t]*\.[ \t]+"([^"\r\n]+[\\/]windows[\\/]vpn\.ps1)"[ \t]*(?:\r?\n|$)'
+    $updated = [regex]::Replace($content, $pattern, {
+        param($line)
+        $file = $line.Groups[1].Value
+        if ($file -eq $legacyFile -or $file -match '[\\/]mihomo-lite[\\/]windows[\\/]vpn\.ps1$') { return '' }
+        return $line.Value
+    })
+    if ($updated -cne $content) {
+        [IO.File]::WriteAllText($PROFILE, $updated, $encoding)
+    }
+}
+if ($legacyFile -match '[\\/]windows[\\/]vpn\.ps1$') {
+    Remove-Item Function:\vpn
+}
 $CompLine = 'Invoke-Expression (& vpn completions powershell | Out-String)'
 if ($PROFILE -and (!(Test-Path $PROFILE) -or !(Select-String -Path $PROFILE -Pattern "vpn completions powershell" -Quiet))) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $PROFILE) | Out-Null
-    [System.IO.File]::AppendAllText($PROFILE, "`r`n$CompLine`r`n", [System.Text.UTF8Encoding]::new($true))
+    [System.IO.File]::AppendAllText($PROFILE, "`r`n$CompLine`r`n", $encoding)
 }
 Write-Host "Installed $vpnExe. Next: vpn add '<URL>', vpn on, vpn tray on"
 }
