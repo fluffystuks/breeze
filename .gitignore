@@ -18,3 +18,4 @@ __pycache__/
 *.pyc
 sub.txt
 custom-rules.txt
+/target/

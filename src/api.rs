@@ -1,0 +1,397 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{self, Write};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::paths::{read_trimmed, write_utf8_file, Paths};
+
+pub const API_BASE: &str = "http://127.0.0.1:9090";
+
+pub fn get_secret(paths: &Paths) -> String {
+    if let Some(s) = read_trimmed(&paths.api_secret()) {
+        return s;
+    }
+    if let Ok(cfg) = fs::read_to_string(paths.config_yaml()) {
+        for line in cfg.lines() {
+            if let Some(rest) = line.strip_prefix("secret:") {
+                let val = rest.trim().trim_matches('"').trim_matches('\'');
+                if !val.is_empty() {
+                    return val.to_string();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn ensure_secret(paths: &Paths) -> io::Result<String> {
+    let existing = get_secret(paths);
+    if !existing.is_empty() {
+        if !paths.api_secret().exists() {
+            write_utf8_file(&paths.api_secret(), &format!("{existing}\n"))?;
+        }
+        return Ok(existing);
+    }
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    write_utf8_file(&paths.api_secret(), &format!("{hex}\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(paths.api_secret(), fs::Permissions::from_mode(0o600));
+    }
+    Ok(hex)
+}
+
+fn build_agent(timeout_secs: u64) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(timeout_secs.min(5)))
+        .timeout_read(Duration::from_secs(timeout_secs))
+        .timeout_write(Duration::from_secs(timeout_secs))
+        .build()
+}
+
+pub fn api_request(
+    paths: &Paths,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    timeout_secs: u64,
+) -> Result<Option<Value>, String> {
+    let url = format!("{API_BASE}{path}");
+    let agent = build_agent(timeout_secs);
+    let mut req = agent.request(method, &url);
+    let sec = get_secret(paths);
+    if !sec.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {sec}"));
+    }
+    let resp = match body {
+        Some(v) => req
+            .set("Content-Type", "application/json; charset=utf-8")
+            .send_json(v.clone()),
+        None => req.call(),
+    }
+    .map_err(|e| format!("API error ({method} {path}): {e}"))?;
+
+    let text = resp
+        .into_string()
+        .map_err(|e| format!("API read error: {e}"))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let val: Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("API JSON parse error: {e}"))?;
+    Ok(Some(val))
+}
+
+pub fn api_get(paths: &Paths, path: &str, timeout_secs: u64) -> Result<Value, String> {
+    api_request(paths, "GET", path, None, timeout_secs)?
+        .ok_or_else(|| "Пустой ответ API".to_string())
+}
+
+pub fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+pub fn resolve_group_name(proxies: &serde_json::Map<String, Value>, requested: &str) -> String {
+    if !requested.is_empty() {
+        let alias = match requested.to_lowercase().as_str() {
+            "yt" | "youtube" => "📺 YouTube",
+            "ds" | "discord" => "Discord",
+            "tg" | "telegram" => "Telegram",
+            "ai" => "AI",
+            "games" | "game" => "🎮 Игры",
+            "ru" => "Российские сайты",
+            "torrent" => "🧲 Торрент",
+            _ => requested,
+        };
+        if proxies.contains_key(alias) {
+            return alias.to_string();
+        }
+    }
+
+    if proxies.contains_key("Зарубежные сайты") {
+        return "Зарубежные сайты".to_string();
+    }
+    if proxies.contains_key("PROXY") {
+        return "PROXY".to_string();
+    }
+    for (name, val) in proxies {
+        if name == "GLOBAL" {
+            continue;
+        }
+        let is_sel = val.get("type").and_then(|v| v.as_str()) == Some("Selector");
+        let has_all = val.get("all").and_then(|v| v.as_array()).is_some();
+        if is_sel && has_all {
+            return name.clone();
+        }
+    }
+    "GLOBAL".to_string()
+}
+
+pub fn resolve_active_chain(
+    proxies: &serde_json::Map<String, Value>,
+    start_group: &str,
+) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut visited = HashSet::new();
+    let mut cur = start_group.to_string();
+    while !visited.contains(&cur) {
+        visited.insert(cur.clone());
+        let Some(node) = proxies.get(&cur) else {
+            break;
+        };
+        let Some(now) = node.get("now").and_then(|v| v.as_str()) else {
+            break;
+        };
+        if now.is_empty() {
+            break;
+        }
+        chain.push(now.to_string());
+        cur = now.to_string();
+    }
+    chain
+}
+
+pub fn last_delay(proxies: &serde_json::Map<String, Value>, node: &str) -> Option<u64> {
+    let hist = proxies.get(node)?.get("history")?.as_array()?;
+    let d = hist.last()?.get("delay")?.as_u64()?;
+    if d > 0 { Some(d) } else { None }
+}
+
+pub fn reload_mihomo(paths: &Paths, ram_mb: Option<f64>) -> bool {
+    if let Some(mb) = ram_mb {
+        if mb > 180.0
+            && api_request(paths, "POST", "/restart", None, 5).is_ok()
+        {
+            std::thread::sleep(Duration::from_millis(500));
+            for _ in 0..6 {
+                if api_request(paths, "GET", "/version", None, 1).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            println!("mihomo перезагружен (память очищена)");
+            return true;
+        }
+    }
+
+    let body = json!({ "path": paths.config_yaml().to_string_lossy() });
+    if api_request(paths, "PUT", "/configs?force=true", Some(&body), 5).is_ok() {
+        println!("mihomo обновлён без разрыва соединений");
+        true
+    } else {
+        eprintln!("Внимание: mihomo запущен, но API ({API_BASE}) не ответил. Выполните: vpn restart");
+        false
+    }
+}
+
+pub fn cmd_ping(paths: &Paths, group_arg: &str) -> i32 {
+    let root = match api_get(paths, "/proxies", 4) {
+        Ok(v) => v,
+        Err(_) => {
+            eprintln!("Ошибка пинга / API недоступен ({API_BASE})");
+            return 1;
+        }
+    };
+    let Some(proxies) = root.get("proxies").and_then(|v| v.as_object()) else {
+        eprintln!("Некорректный ответ API /proxies");
+        return 1;
+    };
+    let group = resolve_group_name(proxies, group_arg);
+    let Some(info) = proxies.get(&group) else {
+        eprintln!("Группа «{group}» не найдена");
+        return 1;
+    };
+    let now = info.get("now").and_then(|v| v.as_str()).unwrap_or("");
+    let nodes: Vec<String> = info
+        .get("all")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    println!("Пингую группу «{group}» ({} серверов)...", nodes.len());
+    let enc = percent_encode(&group);
+    let delay_path = format!(
+        "/group/{enc}/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=3000"
+    );
+    let delays_map: HashMap<String, u64> = api_get(paths, &delay_path, 10)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .map(|obj| {
+            obj.into_iter()
+                .filter_map(|(k, v)| v.as_u64().map(|d| (k, d)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut rows: Vec<(u64, usize, String, u64)> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let d = delays_map.get(n).copied().unwrap_or(0);
+            let sort = if d > 0 { d } else { 99999 };
+            (sort, i + 1, n.clone(), d)
+        })
+        .collect();
+    rows.sort_by_key(|r| (r.0, r.1));
+
+    for (_, idx, name, delay) in rows {
+        let mark = if name == now { "*" } else { " " };
+        let d_str = if delay > 0 {
+            format!("{delay:4} ms")
+        } else {
+            "timeout".to_string()
+        };
+        println!("{mark} {idx:2}. {d_str}  {name}");
+    }
+    0
+}
+
+pub fn cmd_use(paths: &Paths, pick_arg: &str, group_arg: &str) -> i32 {
+    let root = match api_get(paths, "/proxies", 4) {
+        Ok(v) => v,
+        Err(_) => {
+            eprintln!("API недоступен ({API_BASE})");
+            return 1;
+        }
+    };
+    let Some(proxies) = root.get("proxies").and_then(|v| v.as_object()) else {
+        eprintln!("Некорректный ответ API /proxies");
+        return 1;
+    };
+    let group = resolve_group_name(proxies, group_arg);
+    let Some(info) = proxies.get(&group) else {
+        eprintln!("Группа «{group}» не найдена");
+        return 1;
+    };
+    let now = info.get("now").and_then(|v| v.as_str()).unwrap_or("");
+    let nodes: Vec<String> = info
+        .get("all")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let pick = if pick_arg.is_empty() {
+        println!("Группа: {group}");
+        for (i, n) in nodes.iter().enumerate() {
+            let mark = if n == now { "*" } else { " " };
+            let d_str = match last_delay(proxies, n) {
+                Some(d) => format!("{d:4} ms"),
+                None => "      —".to_string(),
+            };
+            println!("{mark} {:2}. {d_str}  {n}", i + 1);
+        }
+        print!("Выберите номер или имя (Enter — отмена): ");
+        let _ = io::stdout().flush();
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line).is_err() {
+            return 0;
+        }
+        let trimmed = line.trim().to_string();
+        if trimmed.is_empty() {
+            return 0;
+        }
+        trimmed
+    } else {
+        pick_arg.to_string()
+    };
+
+    let chosen = if let Ok(idx) = pick.parse::<usize>() {
+        if idx >= 1 && idx <= nodes.len() {
+            Some(nodes[idx - 1].clone())
+        } else {
+            None
+        }
+    } else {
+        let lower = pick.to_lowercase();
+        nodes
+            .iter()
+            .find(|n| **n == pick)
+            .or_else(|| nodes.iter().find(|n| n.to_lowercase().contains(&lower)))
+            .cloned()
+    };
+
+    let Some(chosen) = chosen else {
+        eprintln!("Сервер не найден: {pick}");
+        return 1;
+    };
+
+    let enc = percent_encode(&group);
+    let body = json!({ "name": chosen });
+    if let Err(e) = api_request(paths, "PUT", &format!("/proxies/{enc}"), Some(&body), 4) {
+        eprintln!("Не удалось переключить сервер: {e}");
+        return 1;
+    }
+    let _ = api_request(paths, "DELETE", "/connections", None, 2);
+    println!("Переключено ({group}): {chosen}");
+    0
+}
+
+pub fn cmd_trace(paths: &Paths, limit: usize) -> i32 {
+    let root = match api_get(paths, "/connections", 4) {
+        Ok(v) => v,
+        Err(_) => {
+            eprintln!("API недоступен ({API_BASE})");
+            return 1;
+        }
+    };
+    let Some(conns) = root.get("connections").and_then(|v| v.as_array()) else {
+        println!("Активных соединений нет.");
+        return 0;
+    };
+    if conns.is_empty() {
+        println!("Активных соединений нет.");
+        return 0;
+    }
+    let start = conns.len().saturating_sub(limit);
+    for c in &conns[start..] {
+        let meta = c.get("metadata");
+        let host = meta
+            .and_then(|m| m.get("host").and_then(|v| v.as_str()))
+            .filter(|s| !s.is_empty())
+            .or_else(|| meta.and_then(|m| m.get("destinationIP").and_then(|v| v.as_str())))
+            .unwrap_or("?");
+        let port = meta
+            .and_then(|m| m.get("destinationPort").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        let rule = c.get("rule").and_then(|v| v.as_str()).unwrap_or("");
+        let payload = c.get("rulePayload").and_then(|v| v.as_str()).unwrap_or("");
+        let chains: Vec<&str> = c
+            .get("chains")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().rev().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default();
+        let rule_str = if payload.is_empty() {
+            rule.to_string()
+        } else {
+            format!("{rule}({payload})")
+        };
+        println!("{host}:{port}  [{rule_str}]  ->  {}", chains.join(" -> "));
+    }
+    0
+}

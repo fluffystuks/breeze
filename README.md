@@ -3,7 +3,7 @@
 Лёгкий VPN на базе чистого ядра **mihomo** для **macOS**, **Linux** и **Windows** (без тяжёлого GUI на Flutter/Electron), с режимом `TUN`, пресетами правил и управлением прямо из терминала.
 
 ## Что даёт
-* **Никаких лишних зависимостей** — работает сразу в стандартном терминале / PowerShell
+* **Единый нативный бинарник (~1.6 MB)** на Rust (`vpn` / `vpn.exe`) со встроенным системным треем — без зависимостей от Python, PowerShell-хоста или Electron/Flutter
 * Потребление ~100–130 MB RAM и ~0–1% CPU в простое
 * Полный перехват системного трафика (`TUN`), включая терминал (`Ghostty`, `curl`, `git`, `ssh` и т.д.)
 * Поддержка **Clash YAML** и **V2Ray / Happ / base64** подписок
@@ -13,33 +13,29 @@
 
 ## Установка
 
-### macOS
+### macOS / Linux
+```bash
+curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/install.sh | bash
+```
+*Или из клонированного репозитория:*
 ```bash
 git clone https://github.com/fluffystuks/mihomo-lite.git ~/Developments/mihomo-lite
 cd ~/Developments/mihomo-lite
-chmod +x install.sh
-./install.sh
-source ~/.zshrc
+chmod +x install.sh && ./install.sh
 ```
-
-### Linux
-```bash
-git clone https://github.com/fluffystuks/mihomo-lite.git ~/mihomo-lite
-cd ~/mihomo-lite
-chmod +x install.sh
-./install.sh
-source ~/.bashrc
-```
-*Скрипт сам скачает последний бинарник `mihomo` с GitHub и настроит `systemd`-сервис `mihomo.service`.*
+*Скрипт установит бинарник `vpn`, скачает последний `mihomo` (через Homebrew на macOS или с GitHub + `systemd` на Linux) и подключит автодополнение.*
 
 ### Windows (PowerShell)
+```powershell
+irm https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/windows/install.ps1 | iex
+```
+*Или из клонированного репозитория:*
 ```powershell
 git clone https://github.com/fluffystuks/mihomo-lite.git "$HOME\Developments\mihomo-lite"
 cd "$HOME\Developments\mihomo-lite"
 .\windows\install.ps1
-. $PROFILE
 ```
-*Скрипт сам скачает нужный `mihomo.exe` (`mihomo-windows-amd64-compatible-v*.zip` или `arm64`) с GitHub Releases.*
+*Скрипт установит `vpn.exe` в `%LOCALAPPDATA%\mihomo\bin`, добавит его в `PATH`, скачает `mihomo.exe` и подключит автодополнение.*
 
 ---
 
@@ -85,7 +81,7 @@ cd "$HOME\Developments\mihomo-lite"
 * `vpn tray [on|off|status|autostart [on|off|status]]` — иконка в системном трее / Menu Bar (**Windows** и **macOS**): цветной индикатор статуса (зелёный / жёлтый / серый), мгновенная пауза (`direct`), выбор основного сервера с пингом, смена режима, Web UI, обновление подписки и `vpn off`
 * `vpn upgrade [client|core]` — обновить клиент `mihomo-lite` и ядро `mihomo` до последних версий
 * `vpn uninstall` — полное удаление сервисов, конфигов и строки из профиля оболочки
-* Поддерживается автодополнение команд по `Tab` (zsh, bash, PowerShell)
+* `vpn completions <zsh|bash|powershell>` — вывод скрипта автодополнения по `Tab`
 * `vpn help` — полная справка по командам
 
 ---
