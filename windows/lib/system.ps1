@@ -587,7 +587,6 @@ function Invoke-VpnTray {
                 }
                 Write-Host "Иконка в трее закрыта"
             }
-            Remove-ItemProperty -Path $runKey -Name $runName -ErrorAction SilentlyContinue
         }
         "status" {
             $procs = Get-TrayProcesses
@@ -634,6 +633,7 @@ function Invoke-VpnUninstall {
     }
     Invoke-VpnOff
     Invoke-VpnTray -MihomoDir $MihomoDir -Arg "off" | Out-Null
+    Invoke-VpnTray -MihomoDir $MihomoDir -Arg "autostart" -Rest @("off") | Out-Null
     Start-Process -FilePath "schtasks.exe" -ArgumentList "/Delete /TN `"mihomo-lite-autostart`" /F" -Verb RunAs -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
     & schtasks.exe /Delete /TN "mihomo-lite-autoupdate" /F *> $null
     if (Test-Path $MihomoDir) {

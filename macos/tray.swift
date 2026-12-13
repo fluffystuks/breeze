@@ -696,7 +696,18 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func handleVpnOff() {
         let brew = FileManager.default.fileExists(atPath: "/opt/homebrew/bin/brew") ? "/opt/homebrew/bin/brew" : "/usr/local/bin/brew"
-        runAdminShell("\(brew) services stop mihomo") { [weak self] ok in
+        let autostartOff = FileManager.default.fileExists(atPath: (config.cfgDir as NSString).appendingPathComponent("autostart.off"))
+        let plistCandidates = [
+            "/Library/LaunchDaemons/sh.brew.mihomo.plist",
+            "/Library/LaunchDaemons/homebrew.mxcl.mihomo.plist",
+        ]
+        let cmd: String
+        if !autostartOff, let plist = plistCandidates.first(where: { FileManager.default.fileExists(atPath: $0) }) {
+            cmd = "/bin/launchctl bootout system '\(plist)' 2>/dev/null || /bin/launchctl unload '\(plist)' 2>/dev/null || true"
+        } else {
+            cmd = "\(brew) services stop mihomo"
+        }
+        runAdminShell(cmd) { [weak self] ok in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
                 self?.refreshAsync()
                 if ok { self?.notify("VPN выключен") }

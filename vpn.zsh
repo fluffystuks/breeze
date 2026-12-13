@@ -42,7 +42,7 @@ vpn() {
 
   case "${1:-status}" in
     on)         shift; _vpn_cmd_on "$os" "$cfg_dir" "$@" ;;
-    off)        _vpn_cmd_off "$os" ;;
+    off)        _vpn_cmd_off "$os" "$cfg_dir" ;;
     restart)    _vpn_cmd_restart "$os" "$cfg_dir" ;;
     status)     _vpn_cmd_status "$cfg_dir" ;;
     add)

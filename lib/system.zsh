@@ -217,8 +217,15 @@ _vpn_cmd_on() {
 
 _vpn_cmd_off() {
   local os="$1"; shift
+  local cfg_dir="${1:-}"
   if [ "$os" = "Darwin" ]; then
-    sudo brew services stop mihomo
+    local plist=""
+    plist="$(_vpn_macos_plist)"
+    if [ -n "$plist" ] && { [ -z "$cfg_dir" ] || [ ! -f "$cfg_dir/autostart.off" ]; }; then
+      sudo launchctl bootout system "$plist" 2>/dev/null || sudo launchctl unload "$plist" 2>/dev/null || true
+    else
+      sudo brew services stop mihomo
+    fi
   else
     sudo systemctl stop mihomo
   fi
@@ -573,10 +580,6 @@ _vpn_cmd_tray() {
         echo "Иконка в Menu Bar закрыта"
       else
         echo "Иконка в Menu Bar не запущена"
-      fi
-      if [ -f "$agent" ]; then
-        launchctl unload "$agent" 2>/dev/null || true
-        rm -f "$agent"
       fi
       ;;
     status)
