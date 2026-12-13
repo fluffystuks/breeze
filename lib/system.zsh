@@ -110,6 +110,7 @@ _vpn_help() {
 Система:
   autostart [on|off|status]            Автозапуск VPN при старте системы
   autoupdate [on [часы]|off|status]    Автообновление подписки (по умолч. раз в 2 ч.)
+  update-check [on|off|status]         Автопроверка обновлений клиента при запуске
   tray [on|off|status|autostart]       Иконка в Menu Bar (macOS: статус, пауза, серверы)
   upgrade [client|core]                Обновить клиент mihomo-lite и ядро mihomo
   uninstall                            Полное удаление сервисов, конфигов и алиаса
@@ -146,8 +147,39 @@ EOF
   [ "$a3" -gt "$b3" ]
 }
 
+_vpn_update_check_enabled() {
+  local cfg_dir="$1"
+  [ ! -f "$cfg_dir/update-check.off" ]
+}
+
+_vpn_fetch_remote_version() {
+  local timeout="${1:-3}"
+  local raw
+  raw="$(curl -fsSL --max-time "$timeout" "https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/VERSION" 2>/dev/null | tr -d ' \t\r\n')"
+  [ -n "$raw" ] || return 1
+  if printf '%s' "$raw" | grep -qE '^[0-9]+(\.[0-9]+){0,2}$'; then
+    printf '%s\n' "$raw"
+    return 0
+  fi
+  return 1
+}
+
+_vpn_write_update_state() {
+  local cfg_dir="$1"
+  local latest="$2"
+  local state_file="$cfg_dir/client-update.state"
+  local now prev_notified=""
+  now="$(date +%s)"
+  if [ -f "$state_file" ]; then
+    prev_notified="$(sed -n 's/^notified_version=//p' "$state_file" | head -n1 | tr -d ' \t\r\n')"
+  fi
+  mkdir -p "$cfg_dir" 2>/dev/null || return 0
+  printf 'checked_at=%s\nlatest_version=%s\nnotified_version=%s\n' "$now" "$latest" "$prev_notified" > "$state_file" 2>/dev/null || true
+}
+
 _vpn_client_update_hint() {
   local cfg_dir="$1"
+  _vpn_update_check_enabled "$cfg_dir" || return 0
   local state_file="$cfg_dir/client-update.state"
   [ -f "$state_file" ] || return 0
   local latest cur
@@ -156,6 +188,153 @@ _vpn_client_update_hint() {
   if [ -n "$latest" ] && _vpn_version_gt "$latest" "$cur"; then
     echo "Доступно обновление mihomo-lite: v$latest (текущая: v$cur) — выполните: vpn upgrade"
   fi
+}
+
+_vpn_check_and_prompt_update() {
+  local os="$1"
+  local cfg_dir="$2"
+  _vpn_update_check_enabled "$cfg_dir" || return 0
+  local latest="" cur=""
+  if latest="$(_vpn_fetch_remote_version 3)"; then
+    _vpn_write_update_state "$cfg_dir" "$latest"
+  elif [ -f "$cfg_dir/client-update.state" ]; then
+    latest="$(sed -n 's/^latest_version=//p' "$cfg_dir/client-update.state" | head -n1 | tr -d ' \t\r\n')"
+  fi
+  cur="$(_vpn_client_version)"
+  if [ -n "$latest" ] && _vpn_version_gt "$latest" "$cur"; then
+    echo "Доступно обновление mihomo-lite: v$latest (текущая: v$cur)"
+    if [ -t 0 ]; then
+      printf "Обновить сейчас? [y/N]: "
+      local ans=""
+      read -r ans
+      case "$ans" in
+        y|Y|yes|YES|д|Д|да|ДА)
+          _vpn_cmd_upgrade "$os" "$cfg_dir" client
+          ;;
+      esac
+    else
+      echo "Выполните: vpn upgrade"
+    fi
+  fi
+}
+
+_vpn_startup_update_check() {
+  local os="$1"
+  local cfg_dir="$2"
+  _vpn_update_check_enabled "$cfg_dir" || return 0
+  local latest="" cur=""
+  latest="$(_vpn_fetch_remote_version 5)" || return 0
+  _vpn_write_update_state "$cfg_dir" "$latest"
+  cur="$(_vpn_client_version)"
+  _vpn_version_gt "$latest" "$cur" || return 0
+
+  if [ "$os" = "Darwin" ]; then
+    osascript -e 'tell application "Terminal"' \
+      -e 'activate' \
+      -e "do script \"source '${_VPN_SCRIPT_PATH}' && vpn update-check prompt\"" \
+      -e 'end tell' >/dev/null 2>&1 || true
+  else
+    if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+      local cmd="source '${_VPN_SCRIPT_PATH}' && vpn update-check prompt; printf '\nНажмите Enter для закрытия...'; read -r _"
+      if command -v x-terminal-emulator >/dev/null 2>&1; then
+        x-terminal-emulator -e bash -lc "$cmd" >/dev/null 2>&1 &
+      elif command -v gnome-terminal >/dev/null 2>&1; then
+        gnome-terminal -- bash -lc "$cmd" >/dev/null 2>&1 &
+      elif command -v konsole >/dev/null 2>&1; then
+        konsole -e bash -lc "$cmd" >/dev/null 2>&1 &
+      elif command -v xfce4-terminal >/dev/null 2>&1; then
+        xfce4-terminal -x bash -lc "$cmd" >/dev/null 2>&1 &
+      elif command -v kitty >/dev/null 2>&1; then
+        kitty bash -lc "$cmd" >/dev/null 2>&1 &
+      elif command -v alacritty >/dev/null 2>&1; then
+        alacritty -e bash -lc "$cmd" >/dev/null 2>&1 &
+      elif command -v xterm >/dev/null 2>&1; then
+        xterm -e bash -lc "$cmd" >/dev/null 2>&1 &
+      fi
+    fi
+  fi
+}
+
+_vpn_install_update_check_autostart() {
+  local os="$1"
+  if [ "$os" = "Darwin" ]; then
+    local agent="$HOME/Library/LaunchAgents/com.mihomo-lite.update-check.plist"
+    mkdir -p "$HOME/Library/LaunchAgents"
+    cat > "$agent" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.mihomo-lite.update-check</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>-lc</string>
+    <string>sleep 5; source '${_VPN_SCRIPT_PATH}' &amp;&amp; vpn update-check startup</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+EOF
+  else
+    local desk_dir="$HOME/.config/autostart"
+    mkdir -p "$desk_dir"
+    cat > "$desk_dir/mihomo-lite-update-check.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=mihomo-lite update check
+Exec=/bin/bash -lc "sleep 5; source '${_VPN_SCRIPT_PATH}' && vpn update-check startup"
+Terminal=false
+X-GNOME-Autostart-enabled=true
+EOF
+  fi
+}
+
+_vpn_remove_update_check_autostart() {
+  local os="$1"
+  if [ "$os" = "Darwin" ]; then
+    local agent="$HOME/Library/LaunchAgents/com.mihomo-lite.update-check.plist"
+    launchctl unload "$agent" 2>/dev/null || true
+    rm -f "$agent"
+  else
+    rm -f "$HOME/.config/autostart/mihomo-lite-update-check.desktop"
+  fi
+}
+
+_vpn_cmd_update_check() {
+  local os="$1"; shift
+  local cfg_dir="$1"; shift
+  local sub="${1:-status}"
+  case "$sub" in
+    on)
+      rm -f "$cfg_dir/update-check.off"
+      echo "Автопроверка обновлений клиента: включена"
+      ;;
+    off)
+      mkdir -p "$cfg_dir"
+      : > "$cfg_dir/update-check.off"
+      echo "Автопроверка обновлений клиента: выключена"
+      ;;
+    status)
+      if _vpn_update_check_enabled "$cfg_dir"; then
+        echo "Автопроверка обновлений клиента: включена"
+      else
+        echo "Автопроверка обновлений клиента: выключена"
+      fi
+      ;;
+    prompt)
+      _vpn_check_and_prompt_update "$os" "$cfg_dir"
+      ;;
+    startup)
+      _vpn_startup_update_check "$os" "$cfg_dir"
+      ;;
+    *)
+      echo "Использование: vpn update-check <on|off|status>"
+      return 1
+      ;;
+  esac
 }
 
 _vpn_cmd_on() {
@@ -200,7 +379,7 @@ _vpn_cmd_on() {
       if printf '%s' "$tun_json" | grep -qE '"enable"[[:space:]]*:[[:space:]]*true' &&
          printf '%s' "$tun_json" | grep -qE '"auto-route"[[:space:]]*:[[:space:]]*true'; then
         echo "VPN ON (mihomo TUN)"
-        _vpn_client_update_hint "$cfg_dir"
+        _vpn_check_and_prompt_update "$os" "$cfg_dir"
         return 0
       fi
     fi
@@ -365,6 +544,7 @@ _vpn_cmd_autostart() {
           sudo plutil -replace KeepAlive -bool true "$plist" 2>/dev/null || true
         fi
         echo "Автозапуск VPN включён (launchd)"
+        _vpn_install_update_check_autostart "$os"
         if pgrep -x mihomo-tray >/dev/null 2>&1; then
           _vpn_cmd_tray "$os" "$cfg_dir" autostart on
         fi
@@ -376,6 +556,7 @@ _vpn_cmd_autostart() {
           sudo plutil -replace RunAtLoad -bool false "$plist" 2>/dev/null || true
           sudo plutil -replace KeepAlive -bool false "$plist" 2>/dev/null || true
         fi
+        _vpn_remove_update_check_autostart "$os"
         echo "Автозапуск VPN выключен (vpn on теперь будет запускать сессию без регистрации в автозагрузке)"
         ;;
       status)
@@ -389,8 +570,8 @@ _vpn_cmd_autostart() {
     esac
   else
     case "$sub" in
-      on)     sudo systemctl enable mihomo && echo "Автозапуск VPN включён (systemd)" ;;
-      off)    sudo systemctl disable mihomo && echo "Автозапуск VPN выключен" ;;
+      on)     sudo systemctl enable mihomo && _vpn_install_update_check_autostart "$os" && echo "Автозапуск VPN включён (systemd)" ;;
+      off)    sudo systemctl disable mihomo && _vpn_remove_update_check_autostart "$os" && echo "Автозапуск VPN выключен" ;;
       status) systemctl is-enabled mihomo 2>/dev/null || echo "disabled" ;;
       *)      echo "Использование: vpn autostart <on|off|status>"; return 1 ;;
     esac
@@ -816,6 +997,7 @@ _vpn_cmd_uninstall() {
     pkill -x mihomo-tray 2>/dev/null || true
     launchctl unload "$HOME/Library/LaunchAgents/com.mihomo-lite.tray.plist" 2>/dev/null || true
     rm -f "$HOME/Library/LaunchAgents/com.mihomo-lite.tray.plist"
+    _vpn_remove_update_check_autostart "$os"
     rm -rf "$cfg_dir"
   else
     sudo systemctl disable --now mihomo 2>/dev/null || true
@@ -823,6 +1005,7 @@ _vpn_cmd_uninstall() {
     sudo systemctl stop mihomo-update.service 2>/dev/null || true
     sudo rm -f /etc/systemd/system/mihomo.service /etc/systemd/system/mihomo-update.service /etc/systemd/system/mihomo-update.timer
     sudo systemctl daemon-reload
+    _vpn_remove_update_check_autostart "$os"
     sudo rm -rf /etc/mihomo-lite
     sudo rm -rf "$cfg_dir"
   fi

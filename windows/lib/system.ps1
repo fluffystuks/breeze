@@ -32,6 +32,7 @@ function Show-VpnHelp {
 Система:
   autostart [on|off|status]            Автозапуск VPN при входе в Windows
   autoupdate [on [часы]|off|status]    Автообновление подписки (по умолч. раз в 2 ч.)
+  update-check [on|off|status]         Автопроверка обновлений клиента при запуске
   tray [on|off|status|autostart]       Иконка в системном трее (статус, пауза, серверы)
   upgrade [client|core]                Обновить клиент mihomo-lite и ядро mihomo.exe
   uninstall                            Полное удаление задач, конфигов и профиля
@@ -60,20 +61,157 @@ function Test-VpnVersionGreater {
     }
 }
 
+function Test-VpnUpdateCheckEnabled {
+    param([string]$MihomoDir)
+    return (-not (Test-Path -LiteralPath (Join-Path $MihomoDir "update-check.off")))
+}
+
+function Get-VpnRemoteClientVersion {
+    param([int]$TimeoutSec = 3)
+    try {
+        $resp = Invoke-RestMethod -Uri "https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/VERSION" -TimeoutSec $TimeoutSec -ErrorAction Stop
+        $trimmed = ("$resp").Trim()
+        if ($trimmed -match '^\d+(\.\d+){0,2}$') {
+            return $trimmed
+        }
+    } catch {}
+    return ""
+}
+
+function Write-VpnUpdateState {
+    param([string]$MihomoDir, [string]$Latest)
+    $stateFile = Join-Path $MihomoDir "client-update.state"
+    $prevNotified = ""
+    if (Test-Path -LiteralPath $stateFile) {
+        try {
+            $lines = [System.IO.File]::ReadAllLines($stateFile, [System.Text.UTF8Encoding]::new($false))
+            foreach ($line in $lines) {
+                if ($line -match '^notified_version=(.*)$') {
+                    $prevNotified = $matches[1].Trim()
+                    break
+                }
+            }
+        } catch {}
+    }
+    try {
+        if (-not (Test-Path -LiteralPath $MihomoDir)) {
+            New-Item -ItemType Directory -Path $MihomoDir -Force | Out-Null
+        }
+        $now = [int][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $body = "checked_at=$now`nlatest_version=$Latest`nnotified_version=$prevNotified`n"
+        [System.IO.File]::WriteAllText($stateFile, $body, [System.Text.UTF8Encoding]::new($false))
+    } catch {}
+}
+
 function Show-VpnClientUpdateHint {
     param([string]$MihomoDir)
+    if (-not (Test-VpnUpdateCheckEnabled -MihomoDir $MihomoDir)) { return }
     $stateFile = Join-Path $MihomoDir "client-update.state"
     if (-not (Test-Path -LiteralPath $stateFile)) { return }
     $latest = ""
-    foreach ($line in (Get-Content -LiteralPath $stateFile -ErrorAction SilentlyContinue)) {
-        if ($line -match '^latest_version=(.+)$') {
-            $latest = $matches[1].Trim()
-            break
+    try {
+        foreach ($line in [System.IO.File]::ReadAllLines($stateFile, [System.Text.UTF8Encoding]::new($false))) {
+            if ($line -match '^latest_version=(.+)$') {
+                $latest = $matches[1].Trim()
+                break
+            }
+        }
+    } catch {}
+    $cur = Get-VpnClientVersion
+    if ($latest -and (Test-VpnVersionGreater -Remote $latest -Local $cur)) {
+        Write-Host "Доступно обновление mihomo-lite: v$latest (текущая: v$cur) — выполните: vpn upgrade" -ForegroundColor Cyan
+    }
+}
+
+function Invoke-VpnCheckAndPromptUpdate {
+    param([string]$MihomoDir, [string]$MihomoBin, [string]$CfgPath)
+    if (-not (Test-VpnUpdateCheckEnabled -MihomoDir $MihomoDir)) { return }
+    $latest = Get-VpnRemoteClientVersion -TimeoutSec 3
+    if ($latest) {
+        Write-VpnUpdateState -MihomoDir $MihomoDir -Latest $latest
+    } else {
+        $stateFile = Join-Path $MihomoDir "client-update.state"
+        if (Test-Path -LiteralPath $stateFile) {
+            try {
+                foreach ($line in [System.IO.File]::ReadAllLines($stateFile, [System.Text.UTF8Encoding]::new($false))) {
+                    if ($line -match '^latest_version=(.+)$') {
+                        $latest = $matches[1].Trim()
+                        break
+                    }
+                }
+            } catch {}
         }
     }
     $cur = Get-VpnClientVersion
     if ($latest -and (Test-VpnVersionGreater -Remote $latest -Local $cur)) {
-        Write-Host "Доступно обновление mihomo-lite: v$latest (текущая: v$cur) — выполните: vpn upgrade" -ForegroundColor Cyan
+        Write-Host "Доступно обновление mihomo-lite: v$latest (текущая: v$cur)" -ForegroundColor Cyan
+        $interactive = $false
+        try { $interactive = [Environment]::UserInteractive -and (-not [Console]::IsInputRedirected) } catch {}
+        if ($interactive) {
+            $ans = (Read-Host "Обновить сейчас? [y/N]").Trim()
+            if ($ans -in @("y", "Y", "yes", "YES", "д", "Д", "да", "ДА")) {
+                Invoke-VpnUpgrade -MihomoDir $MihomoDir -MihomoBin $MihomoBin -CfgPath $CfgPath -Target "client"
+            }
+        } else {
+            Write-Host "Выполните: vpn upgrade" -ForegroundColor Cyan
+        }
+    }
+}
+
+function Invoke-VpnStartupUpdateCheck {
+    param([string]$MihomoDir)
+    if (-not (Test-VpnUpdateCheckEnabled -MihomoDir $MihomoDir)) { return }
+    $latest = Get-VpnRemoteClientVersion -TimeoutSec 5
+    if (-not $latest) { return }
+    Write-VpnUpdateState -MihomoDir $MihomoDir -Latest $latest
+    $cur = Get-VpnClientVersion
+    if (-not (Test-VpnVersionGreater -Remote $latest -Local $cur)) { return }
+    $vpnPs1 = if ($script:VpnScriptPath) { $script:VpnScriptPath } else { Join-Path $script:VpnBaseDir "vpn.ps1" }
+    $escVpn = $vpnPs1.Replace("'", "''")
+    Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -NoExit -Command `". '$escVpn'; vpn update-check prompt`"" | Out-Null
+}
+
+function Register-VpnUpdateCheckAutostart {
+    $vpnPs1 = if ($script:VpnScriptPath) { $script:VpnScriptPath } else { Join-Path $script:VpnBaseDir "vpn.ps1" }
+    $escVpn = $vpnPs1.Replace("'", "''")
+    $cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command `"Start-Sleep -Seconds 5; . '$escVpn'; vpn update-check startup`""
+    Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "mihomo-lite-update-check" -Value $cmd -ErrorAction SilentlyContinue
+}
+
+function Unregister-VpnUpdateCheckAutostart {
+    Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "mihomo-lite-update-check" -ErrorAction SilentlyContinue
+}
+
+function Invoke-VpnUpdateCheck {
+    param([string]$MihomoDir, [string]$MihomoBin, [string]$CfgPath, [string]$Arg = "")
+    $sub = if ($Arg) { $Arg.ToLower() } else { "status" }
+    $offFile = Join-Path $MihomoDir "update-check.off"
+    switch ($sub) {
+        "on" {
+            Remove-Item -LiteralPath $offFile -Force -ErrorAction SilentlyContinue
+            Write-Host "Автопроверка обновлений клиента: включена" -ForegroundColor Green
+        }
+        "off" {
+            if (-not (Test-Path -LiteralPath $MihomoDir)) {
+                New-Item -ItemType Directory -Path $MihomoDir -Force | Out-Null
+            }
+            [System.IO.File]::WriteAllText($offFile, "", [System.Text.UTF8Encoding]::new($false))
+            Write-Host "Автопроверка обновлений клиента: выключена"
+        }
+        "status" {
+            if (Test-VpnUpdateCheckEnabled -MihomoDir $MihomoDir) {
+                Write-Host "Автопроверка обновлений клиента: включена" -ForegroundColor Green
+            } else {
+                Write-Host "Автопроверка обновлений клиента: выключена"
+            }
+        }
+        "prompt" {
+            Invoke-VpnCheckAndPromptUpdate -MihomoDir $MihomoDir -MihomoBin $MihomoBin -CfgPath $CfgPath
+        }
+        "startup" {
+            Invoke-VpnStartupUpdateCheck -MihomoDir $MihomoDir
+        }
+        default { Write-Host "Использование: vpn update-check <on|off|status>" -ForegroundColor Red }
     }
 }
 
@@ -119,7 +257,7 @@ function Invoke-VpnOn {
     if ($started) {
         & ipconfig.exe /flushdns *> $null
         Write-Host "VPN ON (mihomo TUN)" -ForegroundColor Green
-        Show-VpnClientUpdateHint -MihomoDir $MihomoDir
+        Invoke-VpnCheckAndPromptUpdate -MihomoDir $MihomoDir -MihomoBin $MihomoBin -CfgPath $CfgPath
     } elseif ($apiReady) {
         Write-Host "Ошибка: TUN или автоматическая маршрутизация выключены. Выполните vpn update и vpn restart." -ForegroundColor Red
     } else {
@@ -302,6 +440,7 @@ Register-ScheduledTask -TaskName '$taskName' -Action `$action -Trigger `$trigger
             }
             Remove-Item -LiteralPath (Join-Path $MihomoDir "mihomo-launch.vbs") -Force -ErrorAction SilentlyContinue
             Write-Host "Автозапуск VPN включён (скрыто, задержка 5с)" -ForegroundColor Green
+            Register-VpnUpdateCheckAutostart
             $trayRunning = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*tray.ps1*" })
             $trayAutostart = Get-ItemPropertyValue -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "mihomo-lite-tray" -ErrorAction SilentlyContinue
             if ($trayAutostart -or $trayRunning.Count -gt 0) {
@@ -310,6 +449,7 @@ Register-ScheduledTask -TaskName '$taskName' -Action `$action -Trigger `$trigger
         }
         "off" {
             Start-Process -FilePath "schtasks.exe" -ArgumentList "/Delete /TN `"$taskName`" /F" -Verb RunAs -WindowStyle Hidden -Wait
+            Unregister-VpnUpdateCheckAutostart
             Remove-Item (Join-Path $MihomoDir "mihomo-launch.vbs") -Force -ErrorAction SilentlyContinue
             Write-Host "Автозапуск VPN выключен"
         }
@@ -642,6 +782,7 @@ function Invoke-VpnUninstall {
     Invoke-VpnOff
     Invoke-VpnTray -MihomoDir $MihomoDir -Arg "off" | Out-Null
     Invoke-VpnTray -MihomoDir $MihomoDir -Arg "autostart" -Rest @("off") | Out-Null
+    Unregister-VpnUpdateCheckAutostart
     Start-Process -FilePath "schtasks.exe" -ArgumentList "/Delete /TN `"mihomo-lite-autostart`" /F" -Verb RunAs -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
     & schtasks.exe /Delete /TN "mihomo-lite-autoupdate" /F *> $null
     if (Test-Path $MihomoDir) {

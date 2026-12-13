@@ -138,6 +138,7 @@ function Write-ClientUpdateState {
 function Invoke-ClientUpdateCheck {
     param([switch]$Manual)
     if ($script:UpdateCheckInFlight) { return }
+    if (-not $Manual -and -not (Test-VpnUpdateCheckEnabled -MihomoDir $MihomoDir)) { return }
     $localVer = Get-VpnClientVersion
     $st = Read-ClientUpdateState
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
@@ -432,6 +433,23 @@ function Build-TrayMenu {
         $miCheckUpd.Add_Click({ Invoke-ClientUpdateCheck -Manual })
         $menu.Items.Add($miCheckUpd) | Out-Null
     }
+
+    $miAutoCheck = New-Object System.Windows.Forms.ToolStripMenuItem("Автопроверка обновлений")
+    $miAutoCheck.Checked = Test-VpnUpdateCheckEnabled -MihomoDir $MihomoDir
+    $miAutoCheck.Add_Click({
+        $offFile = Join-Path $MihomoDir "update-check.off"
+        if (Test-VpnUpdateCheckEnabled -MihomoDir $MihomoDir) {
+            try {
+                if (-not (Test-Path -LiteralPath $MihomoDir)) { New-Item -ItemType Directory -Path $MihomoDir -Force | Out-Null }
+                [System.IO.File]::WriteAllText($offFile, "", [System.Text.UTF8Encoding]::new($false))
+                Show-TrayNotice "mihomo-lite" "Автопроверка обновлений выключена" "Info"
+            } catch {}
+        } else {
+            Remove-Item -LiteralPath $offFile -Force -ErrorAction SilentlyContinue
+            Show-TrayNotice "mihomo-lite" "Автопроверка обновлений включена" "Info"
+        }
+    })
+    $menu.Items.Add($miAutoCheck) | Out-Null
 
     $menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
 

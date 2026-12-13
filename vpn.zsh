@@ -158,9 +158,10 @@ vpn() {
       fi
       ;;
     rule|rules) shift; _vpn_cmd_rule "$cfg_dir" "$@" ;;
-    autostart)  shift; _vpn_cmd_autostart "$os" "$cfg_dir" "$@" ;;
-    autoupdate) shift; _vpn_cmd_autoupdate "$os" "$cfg_dir" "$@" ;;
-    tray)       shift; _vpn_cmd_tray "$os" "$cfg_dir" "$@" ;;
+    autostart)    shift; _vpn_cmd_autostart "$os" "$cfg_dir" "$@" ;;
+    autoupdate)   shift; _vpn_cmd_autoupdate "$os" "$cfg_dir" "$@" ;;
+    update-check) shift; _vpn_cmd_update_check "$os" "$cfg_dir" "$@" ;;
+    tray)         shift; _vpn_cmd_tray "$os" "$cfg_dir" "$@" ;;
     upgrade)    shift; _vpn_cmd_upgrade "$os" "$cfg_dir" "$@" ;;
     uninstall)  _vpn_cmd_uninstall "$os" "$cfg_dir" ;;
     help|-h|--help) _vpn_help ;;
@@ -175,7 +176,7 @@ vpn() {
 if [ -n "${ZSH_VERSION:-}" ]; then
   _vpn_zsh_complete() {
     local -a cmds presets modes rules toggles
-    cmds=(on off restart status add update ui ping use mode trace doctor preset rule autostart autoupdate tray upgrade uninstall help)
+    cmds=(on off restart status add update ui ping use mode trace doctor preset rule autostart autoupdate update-check tray upgrade uninstall help)
     presets=(smart-ru custom provider)
     modes=(rule global direct)
     rules=(list add rm edit apply)
@@ -188,7 +189,7 @@ if [ -n "${ZSH_VERSION:-}" ]; then
         preset) compadd -a presets ;;
         mode) compadd -a modes ;;
         rule|rules) compadd -a rules ;;
-        autostart|autoupdate) compadd -a toggles ;;
+        autostart|autoupdate|update-check) compadd -a toggles ;;
         tray) compadd on off status autostart ;;
         upgrade) compadd client core ;;
       esac
@@ -205,14 +206,14 @@ elif [ -n "${BASH_VERSION:-}" ]; then
   _vpn_bash_complete() {
     local cur="${COMP_WORDS[COMP_CWORD]}"
     if [ "$COMP_CWORD" -eq 1 ]; then
-      COMPREPLY=($(compgen -W "on off restart status add update ui ping use mode trace doctor preset rule autostart autoupdate tray upgrade uninstall help" -- "$cur"))
+      COMPREPLY=($(compgen -W "on off restart status add update ui ping use mode trace doctor preset rule autostart autoupdate update-check tray upgrade uninstall help" -- "$cur"))
     elif [ "$COMP_CWORD" -eq 2 ]; then
       case "${COMP_WORDS[1]}" in
         on) COMPREPLY=($(compgen -W "--no-update" -- "$cur")) ;;
         preset) COMPREPLY=($(compgen -W "smart-ru custom provider" -- "$cur")) ;;
         mode) COMPREPLY=($(compgen -W "rule global direct" -- "$cur")) ;;
         rule|rules) COMPREPLY=($(compgen -W "list add rm edit apply" -- "$cur")) ;;
-        autostart|autoupdate) COMPREPLY=($(compgen -W "on off status" -- "$cur")) ;;
+        autostart|autoupdate|update-check) COMPREPLY=($(compgen -W "on off status" -- "$cur")) ;;
         tray) COMPREPLY=($(compgen -W "on off status autostart" -- "$cur")) ;;
         upgrade) COMPREPLY=($(compgen -W "client core" -- "$cur")) ;;
       esac

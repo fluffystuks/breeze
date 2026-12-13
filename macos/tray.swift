@@ -430,6 +430,11 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(checkItem)
         }
 
+        let autoCheckItem = NSMenuItem(title: "Автопроверка обновлений", action: #selector(handleToggleUpdateCheck), keyEquivalent: "")
+        autoCheckItem.target = self
+        autoCheckItem.state = isUpdateCheckEnabled() ? .on : .off
+        menu.addItem(autoCheckItem)
+
         menu.addItem(NSMenuItem.separator())
 
         // 6. VPN Off & Exit Tray
@@ -536,9 +541,28 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         try? body.write(toFile: sf, atomically: true, encoding: .utf8)
     }
 
+    func isUpdateCheckEnabled() -> Bool {
+        let offFile = (config.cfgDir as NSString).appendingPathComponent("update-check.off")
+        return !FileManager.default.fileExists(atPath: offFile)
+    }
+
+    @objc func handleToggleUpdateCheck() {
+        let offFile = (config.cfgDir as NSString).appendingPathComponent("update-check.off")
+        if isUpdateCheckEnabled() {
+            try? "".write(toFile: offFile, atomically: true, encoding: .utf8)
+            notify("Автопроверка обновлений выключена")
+        } else {
+            try? FileManager.default.removeItem(atPath: offFile)
+            notify("Автопроверка обновлений включена")
+        }
+    }
+
     func checkClientUpdateAsync(manual: Bool = false) {
         DispatchQueue.global(qos: manual ? .userInitiated : .background).async { [weak self] in
             guard let self = self else { return }
+            if !manual && !self.isUpdateCheckEnabled() {
+                return
+            }
             let localVer = self.readLocalVersion()
             let st = self.readUpdateState()
             let now = Int(Date().timeIntervalSince1970)
