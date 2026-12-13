@@ -171,33 +171,7 @@ fn fetch_subscription(url: &str, timeout_secs: u64) -> Result<(String, bool), St
     Err("Ошибка: сервер не вернул ни Clash YAML, ни V2Ray/base64 подписку.".to_string())
 }
 
-fn build_v2ray_config(saved_mode: &str, api_secret: &str, preset: &str) -> String {
-    let mut out = format!(
-        r#"mixed-port: 7890
-allow-lan: false
-mode: {saved_mode}
-log-level: error
-ipv6: false
-find-process-mode: off
-geodata-loader: memconservative
-external-controller: 127.0.0.1:9090
-secret: "{api_secret}"
-external-controller-cors:
-  allow-origins:
-    - "http://127.0.0.1:9090"
-    - "http://localhost:9090"
-  allow-private-network: false
-external-ui: ui
-external-ui-url: "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip"
-tun:
-  enable: true
-  stack: mixed
-  dns-hijack:
-    - any:53
-  auto-route: true
-  auto-detect-interface: true
-  strict-route: false
-dns:
+const PRESET_DNS_YAML: &str = r#"dns:
   enable: true
   ipv6: false
   enhanced-mode: fake-ip
@@ -229,7 +203,35 @@ dns:
     - "+.srv.nintendo.net"
     - "+.stun.playstation.net"
     - "xbox.*.microsoft.com"
-sniffer:
+"#;
+
+fn build_v2ray_config(saved_mode: &str, api_secret: &str, preset: &str) -> String {
+    let mut out = format!(
+        r#"mixed-port: 7890
+allow-lan: false
+mode: {saved_mode}
+log-level: error
+ipv6: false
+find-process-mode: off
+geodata-loader: memconservative
+external-controller: 127.0.0.1:9090
+secret: "{api_secret}"
+external-controller-cors:
+  allow-origins:
+    - "http://127.0.0.1:9090"
+    - "http://localhost:9090"
+  allow-private-network: false
+external-ui: ui
+external-ui-url: "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip"
+tun:
+  enable: true
+  stack: mixed
+  dns-hijack:
+    - any:53
+  auto-route: true
+  auto-detect-interface: true
+  strict-route: false
+{PRESET_DNS_YAML}sniffer:
   enable: true
   override-destination: true
   sniff:
@@ -296,15 +298,19 @@ fn normalize_single_yaml_doc(raw: &str) -> Result<String, String> {
     Ok(out)
 }
 
+fn is_yaml_key(line: &str, key: &str) -> bool {
+    let (name, _) = match line.split_once(':') {
+        Some(parts) => parts,
+        None => return false,
+    };
+    let name = name.trim_end_matches([' ', '\t']);
+    name == key
+        || name.strip_prefix('"').and_then(|name| name.strip_suffix('"')) == Some(key)
+        || name.strip_prefix('\'').and_then(|name| name.strip_suffix('\'')) == Some(key)
+}
+
 fn is_tun_key(line: &str) -> bool {
-    for prefix in ["tun", "\"tun\"", "'tun'"] {
-        if let Some(rest) = line.strip_prefix(prefix) {
-            if rest.trim_start_matches([' ', '\t']).starts_with(':') {
-                return true;
-            }
-        }
-    }
-    false
+    is_yaml_key(line, "tun")
 }
 
 fn append_extra_block(out: &mut String, api_secret: &str, saved_mode: &str, has_mode: bool, has_sniffer: bool) {
@@ -366,9 +372,9 @@ pub fn transform_clash_yaml(
 
     for line in norm.lines() {
         if strip_sections
-            && (line.starts_with("proxy-groups:")
-                || line.starts_with("rule-providers:")
-                || line.starts_with("rules:"))
+            && ["proxy-groups", "rule-providers", "rules", "dns"]
+                .iter()
+                .any(|key| is_yaml_key(line, key))
         {
             in_skip = true;
             in_cors = false;
@@ -481,6 +487,9 @@ pub fn transform_clash_yaml(
         out.push_str("  auto-detect-interface: true\n");
     }
 
+    if strip_sections {
+        out.push_str(PRESET_DNS_YAML);
+    }
     if preset == "smart-ru" {
         out.push_str(PRESET_SMART_RU_YAML);
     } else if preset == "smart-ru-lite" {
@@ -689,6 +698,21 @@ mod tests {
         assert!(out.contains("log-level: error"));
         assert!(out.contains("DOMAIN-SUFFIX,ru,DIRECT"));
         assert!(out.contains("tun:\n  enable: true\n  auto-route: true"));
+    }
+
+    #[test]
+    fn managed_presets_replace_subscription_dns_with_builtin_dns() {
+        let input = "proxies: []\n'dns':\n  nameserver-policy:\n    rule-set:category-ru,ru-apps: system\nrule-providers: {}\nrules: []\n";
+
+        for preset in ["smart-ru", "smart-ru-lite", "custom"] {
+            let out = transform_clash_yaml(input, "rule", "test", preset).unwrap();
+            assert!(out.contains(PRESET_DNS_YAML));
+            assert!(!out.contains("rule-set:category-ru,ru-apps"));
+            assert!(!out.contains("'dns':"));
+        }
+
+        let out = transform_clash_yaml(input, "rule", "test", "provider").unwrap();
+        assert!(out.contains("rule-set:category-ru,ru-apps"));
     }
 
     #[test]
