@@ -14,14 +14,14 @@
 | Пресеты маршрутизации (`smart-ru`, `custom`, `provider`) | `lib/presets.zsh` | `windows/lib/presets.ps1` |
 | Пользовательские правила (`custom-rules.txt`) | `lib/rules.zsh` | `windows/lib/rules.ps1` |
 | Жизненный цикл (`on/off/status/doctor/autostart/autoupdate/tray/upgrade`) | `lib/system.zsh` | `windows/lib/system.ps1` |
-| Системный трей / Menu Bar | `macos/tray.swift` | `windows/tray.ps1` + `windows/Launcher.cs` |
+| Системный трей / Menu Bar | `macos/tray.swift` | `windows/Tray.cs` + `windows/Launcher.cs` |
 | Установщик | `install.sh` | `windows/install.ps1` |
 | Версия клиента (semver) | `VERSION` | `VERSION` |
 
 ## Обязательные правила
 
 1. **Кроссплатформенный паритет:**
-   - Любую новую команду, флаг, автодополнение, настройку или пункт трея добавляйте симметрично в Unix (`vpn.zsh`, `lib/*.zsh`, `macos/tray.swift`) и Windows (`windows/vpn.ps1`, `windows/lib/*.ps1`, `windows/tray.ps1`).
+   - Любую новую команду, флаг, автодополнение, настройку или пункт трея добавляйте симметрично в Unix (`vpn.zsh`, `lib/*.zsh`, `macos/tray.swift`) и Windows (`windows/vpn.ps1`, `windows/lib/*.ps1`, `windows/Tray.cs`).
    - При изменении CLI-команд или флагов обновляйте справку (`_vpn_help` / `Show-VpnHelp`) и `README.md`.
 
 2. **Совместимость оболочек и zero dependencies:**
@@ -31,7 +31,7 @@
 
 3. **Хранение данных пользователя:**
    - Все конфиги и runtime-файлы лежат в `cfg_dir` (`/opt/homebrew/etc/mihomo`, `/usr/local/etc/mihomo`, `/etc/mihomo` или `%LOCALAPPDATA%\mihomo`), а не в корне репозитория:
-     `subscription.url`, `config.yaml`, `sub.txt`, `api.secret`, `preset.txt`, `mode.txt`, `custom-rules.txt`, `autostart.off`, `autoupdate.log`, `autoupdate.hours`, `client-update.state`, `mihomo-tray`, `mihomo-lite-launcher.exe`.
+     `subscription.url`, `config.yaml`, `sub.txt`, `api.secret`, `preset.txt`, `mode.txt`, `custom-rules.txt`, `autostart.off`, `autoupdate.log`, `autoupdate.hours`, `client-update.state`, `mihomo-tray`, `mihomo-tray.exe`, `mihomo-lite-launcher.exe`.
 
 4. **Поведение при запуске VPN (`vpn on`) и обновлении:**
    - Подписка обновляется **до** старта `mihomo` (до поднятия TUN) с коротким таймаутом (`VPN_UPDATE_TIMEOUT=5` / `-TimeoutSec 5`).
@@ -43,7 +43,7 @@
    - Не поднимайте `VERSION` на обычные коммиты без запроса пользователя — только при выпуске релиза.
 
 6. **Работа с ветками Git:**
-   - Все изменения сначала коммитьте и пушьте в ветку `develop` (если её ещё нет — создайте от `main`).
+   - Все изменения сначала коммитьте и пушьте в ветку `develop`.
    - Мерджить `develop` в `main` можно **только по явной просьбе пользователя**.
 
 ## Проверка перед коммитом

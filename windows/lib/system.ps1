@@ -411,6 +411,47 @@ function Get-VpnLauncher {
     return $launcher
 }
 
+function Get-VpnTrayExe {
+    param([string]$MihomoDir)
+    $source = Get-Item -LiteralPath (Join-Path $script:VpnBaseDir "Tray.cs") -ErrorAction Stop
+    $trayExe = Join-Path $MihomoDir "mihomo-tray.exe"
+    $existing = Get-Item -LiteralPath $trayExe -ErrorAction SilentlyContinue
+    if ($existing -and $existing.LastWriteTimeUtc -ge $source.LastWriteTimeUtc) {
+        return $trayExe
+    }
+
+    $compiler = Join-Path $env:SystemRoot "Microsoft.NET\Framework\v4.0.30319\csc.exe"
+    if (-not (Test-Path -LiteralPath $compiler)) {
+        throw "Для сборки трея нужен компилятор .NET Framework 4.x ($compiler)."
+    }
+    New-Item -ItemType Directory -Force -Path $MihomoDir -ErrorAction Stop | Out-Null
+    $tempExe = Join-Path $MihomoDir ("tray-" + [guid]::NewGuid().ToString("N") + ".exe")
+    try {
+        $output = & $compiler /nologo /target:winexe /optimize+ /codepage:65001 `
+            /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll `
+            "/out:$tempExe" $source.FullName
+        if ($LASTEXITCODE -ne 0) { throw "Ошибка сборки трея: $output" }
+        Move-Item -LiteralPath $tempExe -Destination $trayExe -Force -ErrorAction Stop
+    } finally {
+        Remove-Item -LiteralPath $tempExe -Force -ErrorAction SilentlyContinue
+    }
+    return $trayExe
+}
+
+function Get-VpnTrayProcessIds {
+    $ids = @()
+    try {
+        $nativeProcs = @(Get-Process -Name "mihomo-tray" -ErrorAction SilentlyContinue)
+        foreach ($p in $nativeProcs) { $ids += [int]$p.Id }
+    } catch {}
+    try {
+        $legacyProcs = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -like "*tray.ps1*" })
+        foreach ($p in $legacyProcs) { $ids += [int]$p.ProcessId }
+    } catch {}
+    return @($ids | Sort-Object -Unique)
+}
+
 function Invoke-VpnAutostart {
     param([string]$MihomoDir, [string]$MihomoBin, [string]$Arg = "")
     $sub = if ($Arg) { $Arg.ToLower() } else { "status" }
@@ -441,7 +482,7 @@ Register-ScheduledTask -TaskName '$taskName' -Action `$action -Trigger `$trigger
             Remove-Item -LiteralPath (Join-Path $MihomoDir "mihomo-launch.vbs") -Force -ErrorAction SilentlyContinue
             Write-Host "Автозапуск VPN включён (скрыто, задержка 5с)" -ForegroundColor Green
             Register-VpnUpdateCheckAutostart
-            $trayRunning = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*tray.ps1*" })
+            $trayRunning = @(Get-VpnTrayProcessIds)
             $trayAutostart = Get-ItemPropertyValue -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "mihomo-lite-tray" -ErrorAction SilentlyContinue
             if ($trayAutostart -or $trayRunning.Count -gt 0) {
                 Invoke-VpnTray -MihomoDir $MihomoDir -Arg "autostart" -Rest @("on")
@@ -565,7 +606,7 @@ if (`$ok) {
 }
 
 function Invoke-VpnUpgradeClient {
-    param([string]$MihomoDir, [switch]$FromTray)
+    param([string]$MihomoDir, [switch]$FromTray, [switch]$ForceRestartTray)
     $repoRoot = Split-Path -Parent $script:VpnBaseDir
     if (-not (Test-Path (Join-Path $repoRoot ".git")) -or -not (Get-Command git -ErrorAction SilentlyContinue)) {
         Write-Host "Пропуск обновления клиента: $repoRoot не является git-репозиторием" -ForegroundColor Yellow
@@ -581,24 +622,34 @@ function Invoke-VpnUpgradeClient {
     }
     $newVer = Get-VpnClientVersion
     $newRev = (& git -C $repoRoot rev-parse HEAD 2>$null)
-    if ($oldRev -ne $newRev) {
+    if ($oldRev -ne $newRev -or $ForceRestartTray) {
         if ($oldVer -ne $newVer) {
             Write-Host "Клиент mihomo-lite обновлён: v$oldVer -> v$newVer" -ForegroundColor Green
-        } else {
+        } elseif ($oldRev -ne $newRev) {
             Write-Host "Клиент mihomo-lite обновлён (v$newVer)" -ForegroundColor Green
         }
         if (-not $FromTray) {
-            $trayProcs = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
-                Where-Object { $_.CommandLine -like "*tray.ps1*" })
-            if ($trayProcs.Count -gt 0) {
-                $trayScript = Join-Path $script:VpnBaseDir "tray.ps1"
-                foreach ($p in $trayProcs) {
-                    if ($p.ProcessId -ne $PID) {
-                        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+            $trayPids = @(Get-VpnTrayProcessIds)
+            if ($trayPids.Count -gt 0 -or $ForceRestartTray) {
+                foreach ($tpid in $trayPids) {
+                    if ($tpid -ne $PID) {
+                        Stop-Process -Id $tpid -Force -ErrorAction SilentlyContinue
                     }
                 }
                 Start-Sleep -Milliseconds 300
-                Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$trayScript`" -MihomoDir `"$MihomoDir`"" -WindowStyle Hidden
+                try {
+                    $trayExe = Get-VpnTrayExe -MihomoDir $MihomoDir
+                    $vpnScript = Join-Path $script:VpnBaseDir "vpn.ps1"
+                    Start-Process -FilePath $trayExe -ArgumentList "`"$MihomoDir`" `"$vpnScript`""
+                    $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+                    $autoVal = (Get-ItemProperty -Path $runKey -Name "mihomo-lite-tray" -ErrorAction SilentlyContinue)."mihomo-lite-tray"
+                    if ($autoVal -and $autoVal -like "*tray.ps1*") {
+                        $cmd = '"' + $trayExe + '" "' + $MihomoDir + '" "' + $vpnScript + '"'
+                        Set-ItemProperty -Path $runKey -Name "mihomo-lite-tray" -Value $cmd -ErrorAction SilentlyContinue
+                    }
+                } catch {
+                    Write-Host "Предупреждение: не удалось перезапустить трей: $_" -ForegroundColor Yellow
+                }
             }
         }
     } else {
@@ -686,31 +737,29 @@ function Invoke-VpnUpgrade {
 function Invoke-VpnTray {
     param([string]$MihomoDir, [string]$Arg = "", [string[]]$Rest = @())
     $sub = if ($Arg) { $Arg.ToLower() } else { "on" }
-    $trayScript = Join-Path $script:VpnBaseDir "tray.ps1"
+    $traySource = Join-Path $script:VpnBaseDir "Tray.cs"
+    $vpnScript = Join-Path $script:VpnBaseDir "vpn.ps1"
     $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
     $runName = "mihomo-lite-tray"
 
-    function Get-TrayProcesses {
-        try {
-            return @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
-                Where-Object { $_.CommandLine -like "*tray.ps1*" })
-        } catch {
-            return @()
-        }
-    }
-
     switch ($sub) {
         "on" {
-            if (-not (Test-Path $trayScript)) {
-                Write-Host "Ошибка: не найден $trayScript" -ForegroundColor Red
+            if (-not (Test-Path -LiteralPath $traySource)) {
+                Write-Host "Ошибка: не найден $traySource" -ForegroundColor Red
                 return
             }
-            $existing = Get-TrayProcesses
+            $existing = @(Get-VpnTrayProcessIds)
             if ($existing.Count -gt 0) {
-                Write-Host "Иконка в трее уже запущена (PID: $(($existing | Select-Object -ExpandProperty ProcessId) -join ', '))"
+                Write-Host "Иконка в трее уже запущена (PID: $($existing -join ', '))"
                 return
             }
-            Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$trayScript`" -MihomoDir `"$MihomoDir`"" -WindowStyle Hidden
+            try {
+                $trayExe = Get-VpnTrayExe -MihomoDir $MihomoDir
+            } catch {
+                Write-Host $_ -ForegroundColor Red
+                return
+            }
+            Start-Process -FilePath $trayExe -ArgumentList "`"$MihomoDir`" `"$vpnScript`""
             Write-Host "Иконка mihomo-lite запущена в трее" -ForegroundColor Green
             & schtasks.exe /Query /TN "mihomo-lite-autostart" *> $null
             if ($LASTEXITCODE -eq 0) {
@@ -718,20 +767,20 @@ function Invoke-VpnTray {
             }
         }
         "off" {
-            $procs = Get-TrayProcesses
-            if ($procs.Count -eq 0) {
+            $pids = @(Get-VpnTrayProcessIds)
+            if ($pids.Count -eq 0) {
                 Write-Host "Иконка в трее не запущена"
             } else {
-                foreach ($p in $procs) {
-                    Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+                foreach ($tpid in $pids) {
+                    Stop-Process -Id $tpid -Force -ErrorAction SilentlyContinue
                 }
                 Write-Host "Иконка в трее закрыта"
             }
         }
         "status" {
-            $procs = Get-TrayProcesses
-            if ($procs.Count -gt 0) {
-                Write-Host "Трей: запущен (PID: $(($procs | Select-Object -ExpandProperty ProcessId) -join ', '))" -ForegroundColor Green
+            $pids = @(Get-VpnTrayProcessIds)
+            if ($pids.Count -gt 0) {
+                Write-Host "Трей: запущен (PID: $($pids -join ', '))" -ForegroundColor Green
             } else {
                 Write-Host "Трей: не запущен (запустить: vpn tray on)"
             }
@@ -746,11 +795,11 @@ function Invoke-VpnTray {
             $asSub = if ($Rest.Count -gt 0) { $Rest[0].ToLower() } else { "status" }
             switch ($asSub) {
                 "on" {
-                    $launcher = Get-VpnLauncher -MihomoDir $MihomoDir
-                    $command = '"' + $launcher + '" tray "' + $trayScript + '"'
+                    $trayExe = Get-VpnTrayExe -MihomoDir $MihomoDir
+                    $command = '"' + $trayExe + '" "' + $MihomoDir + '" "' + $vpnScript + '"'
                     Set-ItemProperty -Path $runKey -Name $runName -Value $command -ErrorAction Stop
                     Remove-Item -LiteralPath (Join-Path $MihomoDir "tray-launch.vbs") -Force -ErrorAction SilentlyContinue
-                    Write-Host "Автозапуск иконки в трее включён (асинхронно, без окна консоли)" -ForegroundColor Green
+                    Write-Host "Автозапуск иконки в трее включён (нативный exe, без окна консоли)" -ForegroundColor Green
                 }
                 "off" {
                     Remove-ItemProperty -Path $runKey -Name $runName -ErrorAction SilentlyContinue

@@ -24,9 +24,17 @@ internal static class Launcher
         }
         else if (args[0] == "tray")
         {
-            start.FileName = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-            start.Arguments = "-NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File \""
-                + args[1] + "\" -MihomoDir \"" + directory + "\"";
+            if (args[1].EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                start.FileName = args[1];
+                start.Arguments = "\"" + directory + "\"";
+            }
+            else
+            {
+                start.FileName = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+                start.Arguments = "-NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File \""
+                    + args[1] + "\" -MihomoDir \"" + directory + "\"";
+            }
         }
         else
         {
