@@ -29,11 +29,11 @@ class Resolver(socketserver.BaseRequestHandler):
             pos += length + 1
         kind = int.from_bytes(packet[pos+1:pos+3], "big")
         name = ".".join(labels)
-        self.server.queries.append((self.server.label, name, kind))
         answer = kind == 1
         header = packet[:2] + struct.pack("!5H", 0x8180, 1, int(answer), 0, 0)
         last = 2 if name in ROTATING and self.server.changed else 1
-        ttl = ROTATING.get(name, 0)
+        ttl = ROTATING.get(name, self.server.static_ttl)
+        self.server.queries.append((self.server.label, name, kind, ttl, f"127.0.0.{last}" if answer else None))
         record = struct.pack("!HHHIH4B", 0xc00c, 1, 1, ttl, 4, 127, 0, 0, last)
         sock.sendto(header + packet[12:pos+5] + (record if answer else b""), self.client_address)
 
@@ -161,16 +161,23 @@ def main(tmp, cores, ports, dns, policy):
         counts = {}
         for key, reference in rows["mihomo"].items():
             stage = key[0]
-            count = counts.setdefault(stage, [0, 0, 0])
+            count = counts.setdefault(stage, [0, 0, 0, 0])
             count[0] += 1
             candidate = rows["meow"][key]
             if not reference or not candidate or reference[:2] != candidate[:2]:
                 count[1] += 1
             if reference and candidate and sorted(reference[2]) != sorted(candidate[2]):
-                count[2] += 1
-        for stage, (pairs, routes, queries) in counts.items():
-            print(preset, stage, pairs, "pairs, route errors", routes, "DNS differences", queries)
-            failed += routes + queries
+                # Keep the strict comparison while isolating repeated identical answers.
+                duplicate_only = set(reference[2]) == set(candidate[2])
+                count[3 if duplicate_only else 2] += 1
+                kind = "multiplicity" if duplicate_only else "content"
+                if not reference[2] or not candidate[2]:
+                    kind = "query-presence"
+                print("DNS", kind,
+                      preset, *key, reference[2], candidate[2])
+        for stage, (pairs, routes, queries, duplicates) in counts.items():
+            print(preset, stage, pairs, "pairs, route errors", routes, "DNS differences", queries + duplicates, "multiplicity only", duplicates)
+            failed += routes + queries + duplicates
     return int(bool(failed))
 
 
@@ -178,12 +185,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mihomo", type=Path)
     parser.add_argument("meow", type=Path)
-    cores = {k: v.resolve(strict=True) for k, v in vars(parser.parse_args()).items()}
+    parser.add_argument("--ttl-control", action="store_true",
+                        help="Use TTL 0 for short.ru and 60 for fixed names to isolate cache effects")
+    args = parser.parse_args()
+    if args.ttl_control:
+        ROTATING["short.ru"] = 0
+    cores = {k: getattr(args, k).resolve(strict=True) for k in ("mihomo", "meow")}
     with tempfile.TemporaryDirectory(prefix="decisions-") as directory, ExitStack() as stack:
         resolvers = []
         queries = []
         for label in ("default", "policy"):
             server = stack.enter_context(socketserver.UDPServer(("127.0.0.1", 0), Resolver))
+            server.static_ttl = 60 if args.ttl_control else 0
             server.changed = False
             server.label = label
             server.queries = queries

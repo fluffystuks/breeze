@@ -38,6 +38,10 @@ impl Paths {
         }
     }
 
+    pub fn core_txt(&self) -> PathBuf {
+        self.cfg_dir.join("core.txt")
+    }
+
     pub fn config_yaml(&self) -> PathBuf {
         self.cfg_dir.join("config.yaml")
     }

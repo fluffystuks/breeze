@@ -1,3 +1,5 @@
+pub(crate) mod meowz;
+
 use std::env;
 use std::fs;
 #[cfg(not(windows))]
@@ -445,7 +447,24 @@ pub fn inject_custom_rules(yaml: &str, custom_rules_text: &str) -> String {
     out
 }
 
-fn save_config(paths: &Paths, files: Vec<(PathBuf, String)>) -> Result<(), String> {
+fn build_profile(
+    clash_yaml: Option<&str>,
+    mode: &str,
+    secret: &str,
+    preset: &str,
+    custom_rules: Option<&str>,
+) -> Result<String, String> {
+    let yaml = match clash_yaml {
+        Some(raw) => transform_clash_yaml(raw, mode, secret, preset)?,
+        None => build_v2ray_config(mode, secret, preset),
+    };
+    Ok(match custom_rules {
+        Some(rules) => inject_custom_rules(&yaml, rules),
+        None => yaml,
+    })
+}
+
+pub(crate) fn save_config(paths: &Paths, files: Vec<(PathBuf, String)>) -> Result<(), String> {
     let dir = crate::paths::PrivateDir::new(&paths.cfg_dir).map_err(|e| e.to_string())?;
     let mut staged = Vec::new();
     for (i, (dest, body)) in files.into_iter().enumerate() {
@@ -481,6 +500,13 @@ fn save_config(paths: &Paths, files: Vec<(PathBuf, String)>) -> Result<(), Strin
     Ok(())
 }
 
+pub(crate) fn update_lock(paths: &Paths) -> Result<fs::File, String> {
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(paths.cfg_dir.join("update.lock")).map_err(|e| e.to_string())?;
+    lock.try_lock().map_err(|e| format!("Не удалось заблокировать обновление: {e}"))?;
+    Ok(lock)
+}
+
 pub fn update_cfg(
     paths: &Paths,
     new_url: Option<&str>,
@@ -514,9 +540,7 @@ pub fn update_cfg(
         return Err("Ошибка: подписка требует HTTPS. Укажите HTTPS-ссылку через vpn add".into());
     }
 
-    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
-        .open(paths.cfg_dir.join("update.lock")).map_err(|e| e.to_string())?;
-    lock.try_lock().map_err(|e| format!("Не удалось заблокировать обновление: {e}"))?;
+    let _lock = update_lock(paths)?;
     let api_secret = ensure_secret(paths).map_err(|e| format!("Ошибка секрета API: {e}"))?;
     let timeout = timeout_override
         .or_else(|| env::var("VPN_UPDATE_TIMEOUT").ok().and_then(|v| v.parse().ok()))
@@ -537,16 +561,13 @@ pub fn update_cfg(
         fetch_subscription(&url, timeout)?
     };
 
-    let mut cfg_yaml = if is_clash {
-        transform_clash_yaml(&raw_body, &saved_mode, &api_secret, &preset)?
-    } else {
+    if !is_clash {
         println!("Обнаружена V2Ray/base64 подписка — собираю конфиг (пресет: {preset})...");
-        build_v2ray_config(&saved_mode, &api_secret, &preset)
-    };
-
-    if let Ok(custom_text) = fs::read_to_string(paths.custom_rules()) {
-        cfg_yaml = inject_custom_rules(&cfg_yaml, &custom_text);
     }
+    let custom = fs::read_to_string(paths.custom_rules()).ok();
+    let cfg_yaml = build_profile(
+        is_clash.then_some(raw_body.as_str()), &saved_mode, &api_secret, &preset, custom.as_deref(),
+    )?;
 
     // Validate via mihomo -t in temp directory
     let work = crate::paths::PrivateDir::new(&env::temp_dir())
@@ -613,6 +634,19 @@ pub fn update_cfg(
 
     if !status.success() {
         return Err("Проверка не прошла! Старый конфиг и ссылка сохранены.".into());
+    }
+
+    // Both update and on use this path. A preview must never replace mihomo's YAML.
+    #[cfg(target_os = "macos")]
+    if matches!(crate::core::Core::preference(paths), Ok(crate::core::Core::MeowZ)) {
+        let remaining = timeout_override.map_or(Duration::from_secs(15), |seconds| {
+            Duration::from_secs(seconds).saturating_sub(started.elapsed())
+        });
+        if let Err(reason) = crate::system::core_switch::preview(
+            paths, &cfg_yaml, (!is_clash).then_some(raw_body.as_str()), remaining,
+        ) {
+            eprintln!("Не удалось подготовить профиль MeowZ ({reason}). Обновляется только mihomo.");
+        }
     }
 
     let mut files = Vec::new();

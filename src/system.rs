@@ -1,4 +1,6 @@
 mod autoupdate;
+#[cfg(target_os = "macos")]
+pub(crate) mod core_switch;
 mod tray_process;
 mod update_check;
 mod upgrade;
@@ -30,6 +32,7 @@ use std::time::Duration;
 
 use crate::api::{api_get, get_secret, last_delay, resolve_active_chain, resolve_group_name, API_BASE};
 use crate::config::update_cfg;
+use crate::core::Core;
 #[cfg(target_os = "macos")]
 use crate::paths::write_utf8_file;
 use crate::paths::{Paths, VERSION};
@@ -44,6 +47,7 @@ pub fn show_help() {
   off                         Остановить VPN
   restart                     Перезапустить VPN (сброс памяти)
   status [--ping]             Статус и память. --ping измеряет задержку активного узла
+  core [mihomo|meowz]         Показать ядро или сохранить выбор без переключения (MeowZ только на macOS)
   add <URL>                   Добавить или заменить HTTPS-ссылку подписки
   update                      Обновить подписку и перезагрузить конфиг
   ui                          Открыть веб-панель (с автоподстановкой токена)
@@ -80,10 +84,14 @@ pub fn show_help() {
 }
 
 pub fn is_mihomo_running() -> bool {
+    is_core_running(Core::Mihomo)
+}
+
+fn is_core_running(core: Core) -> bool {
     #[cfg(unix)]
     {
         Command::new("pgrep")
-            .args(["-x", "mihomo"])
+            .args(["-x", core.name()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -93,24 +101,25 @@ pub fn is_mihomo_running() -> bool {
 
     #[cfg(windows)]
     {
+        let image = format!("{}.exe", core.name());
         hidden("tasklist")
-            .args(["/FI", "IMAGENAME eq mihomo.exe", "/NH"])
+            .args(["/FI", &format!("IMAGENAME eq {image}"), "/NH"])
             .output()
             .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("mihomo.exe"))
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains(&image))
             .unwrap_or(false)
     }
 }
 
 #[cfg(unix)]
-fn process_memory() -> Option<(i32, f64)> {
+fn process_memory(core: Core) -> Option<(i32, f64)> {
     let out = Command::new("ps").args(["-A", "-o", "pid=,rss=,comm="]).output().ok()?;
     String::from_utf8_lossy(&out.stdout).lines().find_map(|line| {
         let mut parts = line.split_whitespace();
         let pid = parts.next()?.parse().ok()?;
         let rss_kib: f64 = parts.next()?.parse().ok()?;
         let comm = parts.next()?;
-        (comm == "mihomo" || comm.ends_with("/mihomo")).then_some((pid, rss_kib / 1024.0))
+        (comm.rsplit('/').next() == Some(core.name())).then_some((pid, rss_kib / 1024.0))
     })
 }
 
@@ -146,7 +155,7 @@ fn mac_memory(pid: i32) -> Option<String> {
 
 fn memory_label() -> String {
     #[cfg(unix)]
-    if let Some((_pid, rss)) = process_memory() {
+    if let Some((_pid, rss)) = process_memory(Core::Mihomo) {
         #[cfg(target_os = "macos")]
         if let Some(footprint) = mac_memory(_pid) {
             return format!(" | Память macOS: {footprint} | RSS: {rss:.1} МиБ");
@@ -164,7 +173,7 @@ fn memory_label() -> String {
 pub fn mihomo_ram_mb() -> Option<f64> {
     #[cfg(unix)]
     {
-        process_memory().map(|(_, rss)| rss)
+        process_memory(Core::Mihomo).map(|(_, rss)| rss)
     }
 
     #[cfg(windows)]
@@ -257,9 +266,22 @@ fn brew_plist(bin: &std::path::Path) -> Option<crate::paths::PrivateDir> {
 }
 
 #[cfg(target_os = "macos")]
-fn mac_service(start: bool, paths: &Paths) -> bool {
+fn mac_can_start_mihomo() -> bool {
+    if is_core_running(Core::MeowZ) {
+        eprintln!("MeowZ уже запущен. Остановите его перед запуском mihomo.");
+        return false;
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn mac_mihomo_service(start: bool, paths: &Paths) -> bool {
+    if start && !mac_can_start_mihomo() {
+        return false;
+    }
+    let binary = Core::Mihomo.binary(paths);
     let mut cmd = Command::new("sudo");
-    if paths.mihomo_bin == std::path::Path::new(crate::paths::MAC_CORE) {
+    if binary == std::path::Path::new(crate::paths::MAC_CORE) {
         if start {
             // After a crash the job can still be registered with launchd.
             return cmd.args(["launchctl", "bootstrap", "system", MAC_SERVICE])
@@ -272,7 +294,7 @@ fn mac_service(start: bool, paths: &Paths) -> bool {
     } else {
         cmd.args(["brew", "services", if start { "start" } else { "stop" }, "mihomo"]);
         if start {
-            if let Some(dir) = brew_plist(&paths.mihomo_bin) {
+            if let Some(dir) = brew_plist(&binary) {
                 cmd.arg(format!("--file={}", dir.0.join("sh.brew.mihomo.plist").display()));
                 return cmd.status().is_ok_and(|s| s.success());
             }
@@ -286,6 +308,11 @@ pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
     if is_mihomo_running() {
         println!("VPN уже включён");
         return 0;
+    }
+
+    #[cfg(target_os = "macos")]
+    if !mac_can_start_mihomo() {
+        return 1;
     }
 
     if !no_update && paths.subscription_url().exists() {
@@ -313,7 +340,7 @@ pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
             println!("VPN уже включён");
             return 0;
         }
-        if mac_service(true, paths) {
+        if mac_mihomo_service(true, paths) {
             println!("VPN включён (mihomo TUN)");
             0
         } else {
@@ -379,7 +406,7 @@ pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
 pub fn cmd_off(_paths: &Paths) -> i32 {
     #[cfg(target_os = "macos")]
     {
-        if !mac_service(false, _paths) && is_mihomo_running() {
+        if !mac_mihomo_service(false, _paths) && is_mihomo_running() {
             eprintln!("Не удалось остановить службу mihomo");
             return 1;
         }
@@ -497,6 +524,11 @@ pub fn cmd_doctor(paths: &Paths) -> i32 {
 
     println!("=== mihomo-lite doctor (v{VERSION}) ===");
     println!("Конфиг-директория: {}", paths.cfg_dir.display());
+    match Core::preference(paths) {
+        Ok(Core::Mihomo) => {}
+        Ok(Core::MeowZ) => println!("[WARN] В core.txt выбран MeowZ, клиент пока управляет только mihomo."),
+        Err(e) => println!("[WARN] Ошибка чтения core.txt ({e}). Используется mihomo."),
+    }
     if is_mihomo_running() {
         let ram = memory_label();
         println!("[OK] Процесс: mihomo запущен{ram}");
@@ -504,10 +536,11 @@ pub fn cmd_doctor(paths: &Paths) -> i32 {
         println!("[FAIL] Процесс mihomo не запущен (выполните: vpn on)");
     }
 
-    if !paths.mihomo_bin.exists() {
-        println!("[FAIL] Ядро mihomo не найдено: {}", paths.mihomo_bin.display());
+    let binary = Core::Mihomo.binary(paths);
+    if !binary.exists() {
+        println!("[FAIL] Ядро mihomo не найдено: {}", binary.display());
     } else if paths.config_yaml().exists() {
-        let valid = Command::new(&paths.mihomo_bin)
+        let valid = Command::new(&binary)
             .args(["-t", "-f"])
             .arg(paths.config_yaml())
             .arg("-d")
@@ -606,7 +639,7 @@ pub fn cmd_autostart(paths: &Paths, arg: &str) -> i32 {
         }
         match sub {
             "on" => {
-                if !mac_service(true, paths) {
+                if !mac_mihomo_service(true, paths) {
                     eprintln!("Не удалось изменить автозапуск mihomo");
                     return 1;
                 }
@@ -615,7 +648,7 @@ pub fn cmd_autostart(paths: &Paths, arg: &str) -> i32 {
                 0
             }
             "off" => {
-                if !mac_service(false, paths) {
+                if !mac_mihomo_service(false, paths) {
                     eprintln!("Не удалось изменить автозапуск mihomo");
                     return 1;
                 }

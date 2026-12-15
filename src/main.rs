@@ -1,6 +1,7 @@
 mod api;
 mod completions;
 mod config;
+mod core;
 mod paths;
 mod presets;
 mod rules;
@@ -56,6 +57,7 @@ fn main() {
                 .any(|a| a == "--no-update" || a == "-n");
             cmd_on(&paths, no_update)
         }
+        "core" => core::cmd_core(&paths, &args[1..]),
         "off" => cmd_off(&paths),
         "restart" => cmd_restart(&paths),
         "status" => cmd_status(&paths, args.iter().skip(1).any(|a| a == "--ping")),

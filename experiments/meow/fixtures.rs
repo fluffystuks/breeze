@@ -1,7 +1,12 @@
 use super::*;
-#[path = "groups.rs"]
-mod groups;
 use serde_yaml_ng::Value;
+
+// Exercise the same YAML boundary as the client, including serialization.
+fn adapt_fixture(cfg: Value) -> Result<Value, &'static str> {
+    let yaml = serde_yaml_ng::to_string(&cfg).unwrap();
+    let adapted = meowz::adapt(&yaml)?;
+    Ok(serde_yaml_ng::from_str(&adapted).unwrap())
+}
 
 const NODE: &str = r#"proxies:
   - {name: second, type: trojan, server: 192.0.2.2, port: 443, password: sample}
@@ -18,13 +23,16 @@ rules:
 "#;
 
 fn fixture(preset: &str, clash: bool) -> Value {
-    let yaml = if clash {
-        transform_clash_yaml(NODE, "rule", "sample", preset).unwrap()
-    } else {
-        build_v2ray_config("rule", "sample", preset)
-    };
     let custom = "DOMAIN,override.test,REJECT";
-    let mut cfg: Value = serde_yaml_ng::from_str(&inject_custom_rules(&yaml, custom)).unwrap();
+    let yaml = build_profile(
+        clash.then_some(NODE),
+        "rule",
+        "sample",
+        preset,
+        Some(custom),
+    )
+    .unwrap();
+    let mut cfg: Value = serde_yaml_ng::from_str(&yaml).unwrap();
     assert_eq!(cfg["rules"][0], custom);
     assert_eq!(cfg["tun"]["enable"], true);
     let root = cfg.as_mapping_mut().unwrap();
@@ -86,7 +94,7 @@ fn export_configs() {
             .unwrap();
             fs::write(file, serde_yaml_ng::to_string(&cfg).unwrap()).unwrap();
             if !clash || preset != "provider" {
-                let adapted = groups::adapt(cfg.clone()).unwrap();
+                let adapted = adapt_fixture(cfg.clone()).unwrap();
                 assert_eq!(cfg["rules"], adapted["rules"]);
                 let file = root.join(format!("adapted-{kind}-{preset}.yaml"));
                 fs::write(file, serde_yaml_ng::to_string(&adapted).unwrap()).unwrap();
@@ -98,7 +106,7 @@ fn export_configs() {
                 if clash {
                     let mut next = cfg;
                     next["proxies"][0]["name"] = "third".into();
-                    let next = groups::adapt(next).unwrap();
+                    let next = adapt_fixture(next).unwrap();
                     fs::write(
                         root.join(format!("updated-{preset}.json")),
                         serde_json::to_vec(&next).unwrap(),
@@ -116,11 +124,11 @@ fn export_configs() {
         ("inclusive", provider.clone()),
         (
             "adapted-inclusive",
-            groups::adapt(provider.clone()).unwrap(),
+            adapt_fixture(provider.clone()).unwrap(),
         ),
         ("updated-inclusive", {
             provider["proxies"][0]["name"] = "third".into();
-            groups::adapt(provider).unwrap()
+            adapt_fixture(provider).unwrap()
         }),
     ] {
         fs::write(
@@ -149,7 +157,7 @@ fn export_full_smart_ru() {
         .as_sequence_mut()
         .unwrap()
         .retain(|proxy| proxy["name"] == "sample");
-    let adapted = groups::adapt(cfg.clone()).unwrap();
+    let adapted = adapt_fixture(cfg.clone()).unwrap();
     assert_eq!(cfg["rules"], adapted["rules"]);
     fs::create_dir(&root).unwrap();
     for (name, value) in [("mihomo", cfg), ("meowz", adapted)] {
@@ -164,7 +172,7 @@ fn export_full_smart_ru() {
 #[test]
 fn explicit_members_preserve_priority() {
     let cfg = fixture("smart-ru", true);
-    let out = groups::adapt(cfg.clone()).unwrap();
+    let out = adapt_fixture(cfg.clone()).unwrap();
     let groups = &out["proxy-groups"];
     assert_eq!(groups[0]["proxies"][0], groups[1]["name"]);
     assert_eq!(groups[0]["proxies"][1], "DIRECT");
@@ -172,15 +180,15 @@ fn explicit_members_preserve_priority() {
     assert_eq!(groups[1]["proxies"][1], "second");
     assert_eq!(groups[2], cfg["proxy-groups"][2]);
     assert_eq!(out["rules"], cfg["rules"]);
-    let file = groups::adapt(fixture("custom", false)).unwrap();
+    let file = adapt_fixture(fixture("custom", false)).unwrap();
     assert_eq!(file["proxy-groups"][1]["use"][0], "sub");
     let mut bad = cfg;
     for name in ["DIRECT", "sample", "", "Зарубежные сайты"] {
         bad["proxies"][0]["name"] = name.into();
-        assert!(groups::adapt(bad.clone()).is_err());
+        assert!(adapt_fixture(bad.clone()).is_err());
     }
     bad["proxies"] = Value::Sequence(vec![]);
-    assert!(groups::adapt(bad).is_err());
+    assert!(adapt_fixture(bad).is_err());
 }
 
 #[test]
@@ -188,5 +196,74 @@ fn filtered_provider_is_unsupported() {
     let mut provider = fixture("provider", true);
     provider["proxy-groups"][0]["include-all"] = true.into();
     provider["proxy-groups"][0]["filter"] = "^sample$".into();
-    assert!(groups::adapt(provider).is_err());
+    assert!(adapt_fixture(provider).is_err());
+}
+
+#[test]
+fn adapter_changes_only_groups_and_preserves_return_to_mihomo() {
+    for source in [Some(NODE), None] {
+        for preset in ["smart-ru", "smart-ru-lite", "custom", "provider"] {
+            let build = || {
+                build_profile(
+                    source,
+                    "rule",
+                    "sample",
+                    preset,
+                    Some("DOMAIN,override.test,REJECT"),
+                )
+                .unwrap()
+            };
+            let original = build();
+            let mut reference: Value = serde_yaml_ng::from_str(&original).unwrap();
+            let adapted = meowz::adapt(&original).unwrap();
+            let candidate: Value = serde_yaml_ng::from_str(&adapted).unwrap();
+            assert_eq!(candidate["rules"][0], "DOMAIN,override.test,REJECT");
+            for (before, after) in reference["proxy-groups"]
+                .as_sequence_mut()
+                .unwrap()
+                .iter_mut()
+                .zip(candidate["proxy-groups"].as_sequence().unwrap())
+            {
+                if before["include-all"] == true {
+                    let group = before.as_mapping_mut().unwrap();
+                    group.remove("include-all");
+                    if source.is_some() {
+                        let members = group
+                            .entry("proxies".into())
+                            .or_insert(Value::Sequence(vec![]));
+                        members
+                            .as_sequence_mut()
+                            .unwrap()
+                            .extend([Value::from("sample"), Value::from("second")]);
+                    } else {
+                        group.insert("use".into(), Value::Sequence(vec![Value::from("sub")]));
+                    }
+                }
+                assert_eq!(before, after);
+            }
+            assert_eq!(reference, candidate);
+            assert_eq!(meowz::adapt(&adapted).unwrap(), adapted);
+            assert_eq!(build(), original);
+        }
+    }
+}
+
+#[test]
+fn ambiguous_expansion_is_rejected() {
+    let cfg = fixture("smart-ru", true);
+    for (field, value) in [
+        ("type", Value::from("fallback")),
+        ("include-all", Value::from("true")),
+        ("include-all-providers", true.into()),
+        ("include-all-proxies", true.into()),
+        ("exclude-filter", Value::from("sample")),
+        ("exclude-type", Value::from("trojan")),
+        ("use", Value::Sequence(vec![])),
+        ("proxies", Value::Sequence(vec![Value::from("sample")])),
+        ("name", cfg["proxy-groups"][1]["name"].clone()),
+    ] {
+        let mut bad = cfg.clone();
+        bad["proxy-groups"][0][field] = value;
+        assert!(adapt_fixture(bad).is_err(), "{field}");
+    }
 }

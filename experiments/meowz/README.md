@@ -25,7 +25,7 @@ python3 -B experiments/meow/benchmark.py "$MIHOMO" /tmp/meowz-results.csv --meow
 ### Маршрутизация
 
 - Без адаптации валидатор возвращает 0 для восьми профилей, но теряет группы в трёх Clash-профилях. В routes.py с --raw только явный clash-provider прошёл все шаги из 15 сценариев. В smart-ru, smart-ru-lite и custom вместо прокси наблюдался DIRECT. Группа поставщика только с include-all не запустилась. Во всех четырёх base64 после полного PUT оставалась старая нода.
-- С [адаптером групп](../meow/groups.rs) и дополнительным обновлением sub прошли compare.py и routes.py, включая 180 проверок выхода на двух ядрах. Оба ядра отвергли контрольный INVALID-RULE.
+- С [адаптером групп](../../src/config/meowz.rs) и дополнительным обновлением sub прошли compare.py и routes.py, включая 180 проверок выхода на двух ядрах. Оба ядра отвергли контрольный INVALID-RULE.
 - В decisions.py совпали 153 из 165 пар по маршруту. Различия DNS в 97 парах. MeowZ выбрал DIRECT вместо ожидаемого Telegram 14 раз. В двух из этих случаев mihomo тоже использовал старый адрес. После полного PUT различались 6 из 33 маршрутов, после отдельной очистки DNS — 0 из 33. В релизе сохранён [минимальный TTL 10 секунд](https://github.com/BryanHeBY/MeowZ/blob/v1.4.1/crates/meowz-dns/src/resolver.rs#L479-L483).
 - Discord Voice. Все 192 фактических выхода совпали, включая 16 ожидаемых прямых UDP-выходов на каждом ядре. Все 96 TCP-цепочек совпали. В 96 UDP-проверках MeowZ не показал поток в /connections, поэтому правило и группу через API подтвердить нельзя. Строгий тест не прошёл.
 - failures.py. Полный PUT оборвал ранее открытый поток у MeowZ во всех восьми профилях. В [обработчике PUT](https://github.com/BryanHeBY/MeowZ/blob/v1.4.1/crates/meowz-api/src/routes.rs#L6598) включена отмена TCP. В Clash provider после разрешения local.test и reload при обращении по IP 127.0.0.1 сработал Domain local.test → DIRECT вместо MATCH → upstream → sample. Сценарий прерван на этом несовпадении. В пяти профилях со списками после reload для IP вместо private-ips сработал private-domains. Проверить [обратное сопоставление IP с именем](https://github.com/BryanHeBY/MeowZ/blob/v1.4.1/crates/meowz-tunnel/src/tunnel.rs#L596) отдельно. На стенде все эти имена указывают на один локальный IP.
@@ -452,3 +452,79 @@ sudo tcpdump -ni "$GUEST_EDGE_IF" -s 0 -w dns-edge.pcap 'udp port 53 or tcp port
 ### Повторный транспортный прогон
 
 15.12.2026, macOS 26.3 arm64, smart-ru, mihomo 1.19.35 и MeowZ 1.4.1, `bash experiments/meowz/transports.sh`, отчёт `/private/tmp/smart-ru-tun.NusvzV1L/report`. Совпали 6/6 доступных решений, неожиданных DIRECT нет. IPv4 HTTPS и прямое исключение подтверждены. Оба ответа STUN совпали с контрольными IPv4 обоих ядер, AND → Discord → sample. Прямой STUN без ответа. HTTP/3 напрямую успешен, через оба TUN curl 55 через 10 с. IPv6 через SOCKS5 доступен, прямого контроля нет, TUN пропущен. DNS 0/7 по сводному критерию. Оба отката успешны. Для локализации QUIC сравнить UDP/443 на втором HTTP/3-сервисе и через ту же ноду без TUN.
+
+### Первый этап интеграции клиента
+
+macOS 26.3 arm64, mihomo-lite 1.0.10, rustc 1.100.1. Клиент хранит предпочтение в `cfg_dir/core.txt`. Значения — `mihomo` и `meowz`. По умолчанию файл отсутствует. На macOS для будущей установки MeowZ зарезервирован путь `/Library/PrivilegedHelperTools/mihomo-lite/meowz`. Клиент управляет только mihomo. Проверка перед стартом на macOS учитывает любой процесс с точным именем `meowz`, включая запущенный вне клиента без TUN.
+
+В отдельном временном `MIHOMO_DIR` прошли `cargo test --offline` (25 тестов, 2 экспортёра фикстур пропущены), `cargo build --release --offline` и `bash -n install.sh`. В тесте жизненного цикла процессы и службы имитировались. Реальные ядра и TUN не запускались. Проверка `cargo check --offline --target x86_64-pc-windows-msvc` остановилась при сборке ring 0.17.14 из-за отсутствия заголовка assert.h для Windows. Linux не проверялся.
+
+### Выбор ядра через CLI
+
+macOS 26.3 arm64, mihomo-lite 1.0.10, rustc 1.100.1. В отдельном временном `MIHOMO_DIR` проверены `vpn core`, `vpn core meowz`, повторное чтение и `vpn core mihomo`. Клиент показывает предпочтение отдельно от рабочего ядра. Службы и TUN не запускались. Тест `tests/core_cli.rs` также проверяет повреждённый файл, неизвестное имя и лишние аргументы.
+
+Прошли `cargo test --offline` (26 тестов, 2 экспортёра пропущены), `cargo build --release --offline`, `bash -n install.sh` и `git diff --check`. Подсказки для `vpn core m` проверены в Bash и Zsh. Для PowerShell проверен сгенерированный текст, pwsh отсутствует. Linux и Windows на этом этапе не запускались.
+
+### Адаптер групп в клиенте
+
+15.12.2026, macOS 26.3 arm64, rustc 1.100.1, клиент 1.0.10, mihomo 1.19.35 и локальный MeowZ 1.4.1 с патчами. [Реализация клиента](../../src/config/meowz.rs) используется также при экспорте тестовых профилей. Для select и url-test явные участники остаются первыми, затем добавляются статические ноды по имени, провайдеры перечисляются в use. Неподдерживаемые сочетания include-all отклоняются. При выборе MeowZ проверяется имеющийся профиль. При обновлении через update или on предварительное преобразование выполняется в памяти после добавления пользовательских правил. Клиент по-прежнему проверяет и сохраняет исходный профиль mihomo.
+
+Команды из корня проекта с временным MIHOMO_DIR, локальными источниками и без TUN
+
+```sh
+export MIHOMO_DIR="$(mktemp -d)"
+cargo test --offline
+cargo build --release --offline
+bash -n install.sh
+for test in compare routes decisions; do
+  python3 -B "experiments/meow/$test.py" "$(command -v mihomo)" "$PWD/MeowZ-Mac/VPN/meowz"
+done
+```
+
+Прошли 29 тестов, 2 экспортёра пропущены при обычном запуске и вызываются стендами по необходимости. Сборка и проверка установщика прошли. Проверены Clash и base64 с четырьмя пресетами, порядок участников, равенство остальных секций YAML, повторное преобразование, отказ на несовместимой группе и возврат предпочтения mihomo без записи в config.yaml. Переключение служб и загрузка реальной подписки не выполнялись.
+
+В двух прогонах compare.py и routes.py завершились с кодом 0. Оба ядра приняли 8 профилей и отвергли INVALID-RULE. MeowZ предупредил об ограничениях strict-route, auto-detect-interface и tcp://any:53. В каждом прогоне routes.py прошли 15 сценариев × 6 выходов × 2 ядра, включая перезагрузку и возврат исходного профиля. decisions.py оба раза завершился с кодом 1. В smart-ru и smart-ru-lite совпали 163/165 маршрутов. На первом запросе short.ru после истечения TTL mihomo выбрал DIRECT, MeowZ — Telegram через sample. Повторный запрос совпал. Различия DNS в 43 парах в первом прогоне и 42 во втором. Паритет не подтверждён.
+
+### Контроль TTL без TUN
+
+15.12.2026, macOS 26.3 arm64, mihomo 1.19.35, локальный MeowZ 1.4.1 с патчами, smart-ru и smart-ru-lite. По два прогона каждого варианта с экспортом из рабочего дерева.
+
+```sh
+export MIHOMO_DIR="$(mktemp -d)"
+python3 -B experiments/meow/decisions.py "$(command -v mihomo)" "$PWD/MeowZ-Mac/VPN/meowz"
+python3 -B experiments/meow/decisions.py "$(command -v mihomo)" "$PWD/MeowZ-Mac/VPN/meowz" --ttl-control
+```
+
+Обычный режим дал 163/165. В обоих пресетах после 1,2 с для short.ru стенд выдаёт 127.0.0.2 вместо 127.0.0.1. При TTL 1 mihomo один раз использует DomainSuffix ru → Российские сайты → DIRECT, MeowZ сразу применяет telegram-ips → Telegram → Зарубежные сайты → sample. Повтор совпадает. Это согласуется с фоновым обновлением просроченной записи у mihomo.
+
+42 пары различаются только числом одинаковых A-запросов с TTL ответа 0 (два у mihomo, один у MeowZ). По 10 для site.ru, site.su, пример.рф и category-ru.test, ещё 2 для changing.ru. В первом прогоне была 43-я пара, дополнительный запрос mihomo на repeat short.ru в smart-ru-lite. Журнал показывает ответы стенда, не содержимое кэша ядра.
+
+Контроль меняет TTL short.ru на 0 и постоянных имён на 60. Совпали 165/165 маршрутов, остались 4 повтора на initial для changing.ru и short.ru. Все запуски вернули 1, строгая проверка учитывает каждый повтор. Контроль не заменяет исходный сценарий.
+
+### Переключение и откат без TUN
+
+15.12.2026, macOS 26.3 arm64, клиент 1.0.10, rustc 1.100.1, mihomo 1.19.35 и MeowZ 1.4.1 с патчами. В [модуле переключения](../../src/system/core_switch.rs) рабочий конфиг mihomo остаётся на месте. Для MeowZ готовится отдельный закрытый каталог с config.yaml, копиями используемых rule-sets и sub.txt. Проверка запускается с явными `-t -d <каталог> -f <конфиг>`. Файл core.txt хранит предпочтение. После успешного переключения managed-core.txt фиксирует ядро, которым управляет клиент. Список процессов проверяется отдельно.
+
+Проверки из корня проекта без sudo и без TUN
+
+```sh
+export MIHOMO_DIR="$(mktemp -d)"
+cargo test --offline
+TEST_MIHOMO="$(command -v mihomo)" TEST_MEOWZ="$PWD/MeowZ-Mac/VPN/meowz" \
+  cargo test --offline --bin vpn local_handover -- --ignored
+cargo build --release --offline
+bash -n install.sh
+bash -n experiments/meowz/install-macos.sh
+bash experiments/meowz/install-macos.sh --check
+git diff --check
+```
+
+Прошли 35 обычных тестов и отдельный local_handover. На синтетическом профиле с отключёнными TUN и DNS проверены переход mihomo → MeowZ → mihomo и возврат на mihomo после имитации отказа API MeowZ. Настоящие процессы использовали один случайный порт loopback по очереди. Через API проверен выбор второго участника группы. Исходный config.yaml не изменился.
+
+Имитации служб покрывают выключенный VPN, ошибки остановки, запуска, чтения API и записи состояния, потерю группы и отказ применить выбор. Если кандидат не остановился, клиент сообщает о незавершённом откате и не запускает второе ядро. При наличии предыдущего каталога его копия остаётся в meowz.previous. Проверены конфликт с обновлением подписки, копирование новой версии sub.txt и отказ при потере группы даже с кодом валидатора 0.
+
+Релизная сборка, проверка shell, SHA-256 тестовой сборки, plutil -lint и git diff --check прошли. Сценарий install-macos.sh без --check устанавливает проверенный бинарник arm64 и meowz.plist в /Library/PrivilegedHelperTools/mihomo-lite без регистрации и запуска службы. На рабочем Mac установка не выполнялась.
+
+Активация рабочих профилей в клиенте отключена. Для проверки в госте остаются реальные службы launchd и Homebrew, сохранение автозапуска, отказ после изменения системного DNS и сверка маршрутов. Локальный тест не проверяет сетевое восстановление после аварийного завершения и не подтверждает совместимость TUN.
+
+Повторно прошли `python3 -B experiments/meow/compare.py "$(command -v mihomo)" "$PWD/MeowZ-Mac/VPN/meowz"` и `python3 -B experiments/meow/routes.py "$(command -v mihomo)" "$PWD/MeowZ-Mac/VPN/meowz"`. Проверены 8 профилей Clash и base64, ошибочное правило и 180 локальных выходов. Предупреждения MeowZ о параметрах TUN сохраняются.

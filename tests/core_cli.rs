@@ -1,0 +1,90 @@
+use std::{fs, process::Command};
+
+#[test]
+fn core_selection_only_changes_preference() {
+    let dir = std::env::temp_dir().join(format!("vpn-core-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_vpn"))
+            .env("MIHOMO_DIR", &dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let choice = dir.join("core.txt");
+    let status = run(&["core"]);
+    assert!(status.status.success());
+    assert!(String::from_utf8_lossy(&status.stdout).contains("Предпочтение: mihomo"));
+    assert!(!choice.exists());
+    fs::write(&choice, "invalid").unwrap();
+    for args in [
+        &["core"][..],
+        &["core", "unknown"],
+        &["core", "mihomo", "meowz"],
+    ] {
+        let result = run(args);
+        assert!(!result.status.success());
+        assert!(!result.stderr.is_empty());
+        assert_eq!(fs::read_to_string(&choice).unwrap(), "invalid");
+    }
+    let result = run(&["core", "meowz"]);
+    if cfg!(target_os = "macos") {
+        assert!(result.status.success());
+        assert!(String::from_utf8_lossy(&result.stdout).contains("пока недоступен"));
+        let status = run(&["core"]);
+        let text = String::from_utf8_lossy(&status.stdout);
+        assert!(text.contains("Ядро клиента: mihomo"));
+        assert!(text.contains("Предпочтение: meowz"));
+    } else {
+        assert!(!result.status.success());
+        assert_eq!(fs::read_to_string(&choice).unwrap(), "invalid");
+    }
+    assert!(run(&["core", "mihomo"]).status.success());
+    assert_eq!(fs::read_to_string(&choice).unwrap(), "mihomo\n");
+    let mut files: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    files.sort();
+    #[cfg(target_os = "macos")]
+    assert_eq!(files, ["core.txt", "update.lock"]);
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(files, ["core.txt"]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn incompatible_selection_preserves_files() {
+    let dir = std::env::temp_dir().join(format!("vpn-adapter-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let config = dir.join("config.yaml");
+    let choice = dir.join("core.txt");
+    let profile = "proxies: [{name: node, type: http, server: 127.0.0.1, port: 1}]
+proxy-groups: [{name: group, type: select, include-all: true, filter: sample}]
+rules: [INVALID-RULE]";
+    fs::write(&config, profile).unwrap();
+    fs::write(&choice, "mihomo").unwrap();
+    let select = |core: &str| {
+        Command::new(env!("CARGO_BIN_EXE_vpn"))
+            .env("MIHOMO_DIR", &dir)
+            .args(["core", core])
+            .output()
+            .unwrap()
+    };
+    let rejected = select("meowz");
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("include-all"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), profile);
+    assert_eq!(fs::read_to_string(&choice).unwrap(), "mihomo");
+    let valid = profile
+        .replace(", filter: sample", "")
+        .replace("INVALID-RULE", "'MATCH,group'");
+    fs::write(&config, &valid).unwrap();
+    assert!(select("meowz").status.success());
+    assert_eq!(fs::read_to_string(&choice).unwrap(), "meowz\n");
+    assert!(select("mihomo").status.success());
+    assert_eq!(fs::read_to_string(&choice).unwrap(), "mihomo\n");
+    assert_eq!(fs::read_to_string(&config).unwrap(), valid);
+    fs::remove_dir_all(dir).unwrap();
+}
