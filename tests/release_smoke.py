@@ -15,6 +15,8 @@ if os.getenv("RUNNER_ENVIRONMENT") != "github-hosted":
 
 windows = sys.platform == "win32"
 mac = sys.platform == "darwin"
+# The Windows backend checks readiness on the client's standard API port.
+controller_port = 9090 if windows else 19090
 if windows:
     cfg = Path(os.environ["LOCALAPPDATA"]) / "mihomo"
     vpn = cfg / "bin/vpn.exe"
@@ -46,7 +48,7 @@ def wait_for(predicate):
 
 def online():
     try:
-        with urllib.request.urlopen("http://127.0.0.1:19090/version", timeout=1) as r:
+        with urllib.request.urlopen(f"http://127.0.0.1:{controller_port}/version", timeout=1) as r:
             return b"version" in r.read()
     except OSError:
         return False
@@ -77,7 +79,7 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPReq
     (cfg / "subscription.url").write_text("https://127.0.0.1:1/")
     assert subprocess.run([vpn, "on"], timeout=20).returncode == 1
     # Limit TUN routes to a documentation subnet so the Actions agent stays connected.
-    config = "external-controller: 127.0.0.1:19090\nrules: ['MATCH,DIRECT']\n"
+    config = f"external-controller: 127.0.0.1:{controller_port}\nrules: ['MATCH,DIRECT']\n"
     if not windows:
         config += "tun:\n  enable: true\n  auto-route: true\n  route-address: [192.0.2.0/24]\n"
     (cfg / "config.yaml").write_text(config)

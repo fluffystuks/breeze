@@ -42,13 +42,13 @@ curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/instal
 На macOS и Linux
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/develop/install.sh | bash -s -- --develop
+curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/refs/heads/develop/install.sh | bash -s -- --develop
 ```
 
 На Windows PowerShell 5.1 и новее
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/fluffystuks/mihomo-lite/develop/windows/install.ps1).TrimStart([char]0xFEFF))) -Develop
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/fluffystuks/mihomo-lite/refs/heads/develop/windows/install.ps1).TrimStart([char]0xFEFF))) -Develop
 ```
 
 Команды скачивают [предрелиз develop](https://github.com/fluffystuks/mihomo-lite/releases/tag/develop). После успешной сборки ветки повторите ту же команду, чтобы обновиться.
