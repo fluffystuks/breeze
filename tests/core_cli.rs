@@ -88,3 +88,38 @@ rules: [INVALID-RULE]";
     assert_eq!(fs::read_to_string(&config).unwrap(), valid);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn managed_meowz_cannot_trigger_mihomo_operations() {
+    let dir = std::env::temp_dir().join(format!("vpn-managed-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("managed-core.txt"), "meowz\n").unwrap();
+    fs::write(dir.join("config.yaml"), "mode: rule\n").unwrap();
+    fs::write(dir.join("subscription.url"), "https://127.0.0.1:0/\n").unwrap();
+    for (args, diagnostic) in [
+        (&["on", "--no-update"][..], "TUN пока недоступен"),
+        (&["restart"][..], "TUN пока недоступен"),
+        (&["off"][..], "Каталог профиля"),
+        (&["update"][..], "до допуска профиля"),
+        (&["autostart", "on"][..], "Каталог профиля"),
+        (&["upgrade", "core"][..], "install-macos.sh"),
+        (&["rule", "apply"][..], "до допуска профиля"),
+        (&["uninstall"][..], "Каталог профиля"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vpn"))
+            .env("MIHOMO_DIR", &dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(diagnostic), "{args:?}: {stderr}");
+    }
+    assert_eq!(
+        fs::read_to_string(dir.join("config.yaml")).unwrap(),
+        "mode: rule\n"
+    );
+    assert!(!dir.join("api.secret").exists());
+    fs::remove_dir_all(dir).unwrap();
+}

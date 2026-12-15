@@ -30,7 +30,9 @@ impl Core {
             Self::Mihomo => paths.mihomo_bin.clone(),
             Self::MeowZ => {
                 #[cfg(target_os = "macos")]
-                return PathBuf::from(crate::paths::MAC_CORE).with_file_name(self.name());
+                return crate::system::core_switch::smoke_binary(paths).unwrap_or_else(|| {
+                    PathBuf::from(crate::paths::MAC_CORE).with_file_name(self.name())
+                });
                 #[cfg(not(target_os = "macos"))]
                 paths
                     .cfg_dir

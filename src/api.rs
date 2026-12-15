@@ -259,8 +259,16 @@ pub fn cmd_ping(paths: &Paths, group_arg: &str) -> i32 {
 
     println!("Пингую группу «{group}» ({} серверов)...", nodes.len());
     let enc = percent_encode(&group);
+    let url = "https://www.gstatic.com/generate_204";
+    #[cfg(target_os = "macos")]
+    let url = if crate::system::core_switch::smoke_profile(paths) {
+        "http://127.0.0.1:1/generate_204"
+    } else {
+        url
+    };
     let delay_path = format!(
-        "/group/{enc}/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=3000"
+        "/group/{enc}/delay?url={}&timeout=3000",
+        percent_encode(url)
     );
     let delays_map: HashMap<String, u64> = api_get(paths, &delay_path, 10)
         .ok()

@@ -10,7 +10,12 @@ helper=/Library/PrivilegedHelperTools/mihomo-lite
 cfg=/usr/local/etc/mihomo
 if [[ -d /opt/homebrew ]]; then cfg=/opt/homebrew/etc/mihomo; fi
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+stage=
+cleanup() {
+  if [[ -n $stage ]]; then sudo /bin/rm -rf "$stage"; fi
+  /bin/rm -rf "$work"
+}
+trap cleanup EXIT
 cp "$(dirname "$0")/../../MeowZ-Mac/VPN/meowz" "$work/meowz"
 expected=be9324ea079742cab85e63d561b60100065630639ac73c07c66d9e996f1b82cd
 [[ $(shasum -a 256 "$work/meowz" | cut -d ' ' -f1) == "$expected" ]] || {
@@ -31,10 +36,18 @@ cat > "$work/meowz.plist" <<EOF
 EOF
 /usr/bin/plutil -lint "$work/meowz.plist"
 if [[ ${1:-} == --check ]]; then exit 0; fi
-if /bin/launchctl print system/io.mihomo-lite.meowz >/dev/null 2>&1; then
-  echo "Перед установкой остановите службу MeowZ" >&2
-  exit 1
-fi
-sudo mkdir -p "$helper"
-sudo install -o root -g wheel -m 755 "$work/meowz" "$helper/meowz"
-sudo install -o root -g wheel -m 644 "$work/meowz.plist" "$helper/meowz.plist"
+require_stopped() {
+  if /bin/launchctl print system/io.mihomo-lite.meowz >/dev/null 2>&1 ||
+      /usr/bin/pgrep -x meowz >/dev/null; then
+    echo "Перед установкой остановите MeowZ" >&2
+    exit 1
+  fi
+}
+require_stopped
+sudo /bin/mkdir -p "$helper"
+stage=$(sudo /usr/bin/mktemp -d "$helper/.meowz-install.XXXXXXXX")
+sudo /usr/bin/install -o root -g wheel -m 755 "$work/meowz" "$stage/meowz"
+sudo /usr/bin/install -o root -g wheel -m 644 "$work/meowz.plist" "$stage/meowz.plist"
+require_stopped
+sudo /bin/mv -f "$stage/meowz.plist" "$helper/meowz.plist"
+sudo /bin/mv -f "$stage/meowz" "$helper/meowz"

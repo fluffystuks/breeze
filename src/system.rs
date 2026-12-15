@@ -303,7 +303,31 @@ fn mac_mihomo_service(start: bool, paths: &Paths) -> bool {
     cmd.status().is_ok_and(|s| s.success())
 }
 
+#[cfg(target_os = "macos")]
+fn mac_lifecycle(paths: &Paths, action: impl FnOnce() -> Result<(), String>, success: &str) -> Option<i32> {
+    let result = match core_switch::managed(paths) {
+        Ok(Core::Mihomo) => return None,
+        Ok(Core::MeowZ) => action(),
+        Err(e) => Err(e),
+    };
+    Some(match result {
+        Ok(()) => {
+            println!("{success}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    })
+}
+
 pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
+    #[cfg(target_os = "macos")]
+    if let Some(code) = mac_lifecycle(paths, || core_switch::start_meowz(paths, false), "VPN включён (MeowZ)") {
+        return code;
+    }
+
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if is_mihomo_running() {
         println!("VPN уже включён");
@@ -405,6 +429,11 @@ pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
 
 pub fn cmd_off(_paths: &Paths) -> i32 {
     #[cfg(target_os = "macos")]
+    if let Some(code) = mac_lifecycle(_paths, || core_switch::stop_meowz(_paths), "VPN выключен") {
+        return code;
+    }
+
+    #[cfg(target_os = "macos")]
     {
         if !mac_mihomo_service(false, _paths) && is_mihomo_running() {
             eprintln!("Не удалось остановить службу mihomo");
@@ -448,11 +477,30 @@ pub fn cmd_off(_paths: &Paths) -> i32 {
 }
 
 pub fn cmd_restart(paths: &Paths) -> i32 {
+    #[cfg(target_os = "macos")]
+    if let Some(code) = mac_lifecycle(paths, || core_switch::start_meowz(paths, true), "VPN перезапущен (MeowZ)") {
+        return code;
+    }
+
     if cmd_off(paths) != 0 {
         return 1;
     }
     std::thread::sleep(Duration::from_millis(500));
     cmd_on(paths, true)
+}
+
+pub fn managed_core_running(paths: &Paths) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let info = core_switch::CoreInfo::read(paths);
+        let observed = core_switch::observed(paths)?;
+        info.running(observed).map(|core| core.is_some())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = paths;
+        Ok(is_mihomo_running())
+    }
 }
 
 pub fn cmd_status(paths: &Paths, measure: bool) -> i32 {
@@ -662,6 +710,18 @@ pub fn cmd_autostart(paths: &Paths, arg: &str) -> i32 {
     let sub = if arg.is_empty() { "status" } else { arg };
     #[cfg(target_os = "macos")]
     {
+        match core_switch::managed(paths) {
+            Ok(Core::MeowZ) => return match core_switch::configure_autostart(paths, sub) {
+                Ok(()) => 0,
+                Err(e) => { eprintln!("{e}"); 1 }
+            },
+            Ok(Core::Mihomo) => {}
+            Err(e) => { eprintln!("{e}"); return 1; }
+        }
+        if sub == "on" && core_switch::meowz_autostart() {
+            eprintln!("Сначала отключите автозапуск MeowZ");
+            return 1;
+        }
         if paths.mihomo_bin == std::path::Path::new(crate::paths::MAC_CORE) {
             let result = match sub {
                 "on" => Command::new("sudo")
@@ -877,6 +937,12 @@ fn remove_unix_client() -> io::Result<()> {
 }
 
 pub fn cmd_uninstall(paths: &Paths) -> i32 {
+    #[cfg(target_os = "macos")]
+    if let Err(e) = core_switch::check_uninstall(paths) {
+        eprintln!("{e}");
+        return 1;
+    }
+
     print!(
         "Удалить mihomo-lite (автозапуск и конфиги в {})? [y/N]: ",
         paths.cfg_dir.display()
@@ -904,6 +970,12 @@ pub fn cmd_uninstall(paths: &Paths) -> i32 {
     let update = cmd_autoupdate(paths, &["off".to_string()]);
     let autostart = cmd_autostart(paths, "off");
     if tray != 0 || update != 0 || autostart != 0 {
+        return 1;
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Err(e) = core_switch::uninstall_helper(paths) {
+        eprintln!("{e}");
         return 1;
     }
 

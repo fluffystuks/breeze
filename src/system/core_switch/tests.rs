@@ -105,6 +105,41 @@ fn round_trip_running_and_stopped() {
 }
 
 #[test]
+fn repeat_handover_with_nonwritable_runtime_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, p) = fixture();
+    let mut svc = Fake {
+        active: Some(Mihomo),
+        selected: "second".into(),
+        ..Fake::default()
+    };
+    handover(&p, &mut svc, Mihomo, MeowZ, Some(stage(&p))).unwrap();
+    let profile = p.cfg_dir.join("meowz");
+    fs::write(profile.join(".managed-by-vpn"), "meowz").unwrap();
+    let state = profile.join("runtime-state");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("data"), "runtime").unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).unwrap();
+
+    for _ in 0..2 {
+        handover(&p, &mut svc, MeowZ, Mihomo, None).unwrap();
+        handover(&p, &mut svc, Mihomo, MeowZ, Some(stage(&p))).unwrap();
+        assert_eq!(svc.active, Some(MeowZ));
+        assert_eq!(svc.selected, "second");
+        assert!(!p.cfg_dir.join("meowz.previous").exists());
+        fs::write(profile.join(".managed-by-vpn"), "meowz").unwrap();
+    }
+
+    for entry in fs::read_dir(&p.cfg_dir).unwrap().flatten() {
+        let retired = entry.path().join("meowz.previous/runtime-state");
+        if retired.is_dir() {
+            fs::set_permissions(retired, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+}
+
+#[test]
 fn failures_restore_profile_and_selections() {
     for fault in [
         "start", "api", "missing", "ignored", "stop", "commit", "stuck",
@@ -358,4 +393,218 @@ fn validator_rejects_lost_group_even_on_zero_exit() {
     assert!(validate(&p.mihomo_bin, &p.cfg_dir, LIMIT)
         .unwrap_err()
         .contains("группу"));
+}
+
+#[test]
+fn provider_update_keeps_configuration_and_rolls_back_on_failure() {
+    let (_dir, paths) = fixture();
+    let yaml = "proxy-providers: {sub: {type: file, path: ./sub.txt}}\nrules: [MATCH]";
+    assert!(check_provider_update(yaml, yaml).is_ok());
+    assert!(check_provider_update(yaml, &yaml.replace("MATCH", "REJECT")).is_err());
+    assert!(check_provider_update("{}", "{}").is_err());
+
+    let sub = paths.sub_txt();
+    for fail_refresh in [true, false] {
+        fs::write(&sub, "old").unwrap();
+        let mut received = Vec::new();
+        let result = replace_subscription(
+            &sub,
+            "new",
+            &mut || {
+                let content = fs::read_to_string(&sub).unwrap();
+                received.push(content.clone());
+                if fail_refresh && content == "new" {
+                    return Err("selected node disappeared".into());
+                }
+                Ok(())
+            },
+            || Err("commit failed".into()),
+        );
+        assert!(result
+            .unwrap_err()
+            .contains("Прежняя подписка восстановлена"));
+        assert_eq!(received, ["new", "old"]);
+        assert_eq!(fs::read_to_string(&sub).unwrap(), "old");
+    }
+    replace_subscription(
+        &sub,
+        "new",
+        &mut || {
+            assert_eq!(fs::read_to_string(&sub).unwrap(), "new");
+            Ok(())
+        },
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(&sub).unwrap(), "new");
+}
+
+#[test]
+#[ignore = "requires a local MeowZ binary and loopback; never enables TUN"]
+fn local_provider_rollback() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    let (_dir, paths) = fixture();
+    let binary = fs::canonicalize(std::env::var_os("TEST_MEOWZ").unwrap()).unwrap();
+    let api_port = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mixed_port = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let controller = api_port.local_addr().unwrap();
+    let mixed = mixed_port.local_addr().unwrap();
+    let port = upstream.local_addr().unwrap().port();
+    let upstream_control = upstream.try_clone().unwrap();
+    let home = paths.cfg_dir.join("meowz");
+    fs::create_dir(&home).unwrap();
+    let config = format!(
+        "external-controller: {controller}\nmixed-port: {}\nbind-address: 127.0.0.1\nallow-lan: false\nmode: rule\ntun: {{enable: false}}\ndns: {{enable: false}}\nproxy-providers:\n  sub: {{type: file, path: ./sub.txt}}\nproxy-groups:\n  - {{name: choice, type: select, use: [sub]}}\nrules: ['MATCH,choice']\n",
+        mixed.port()
+    );
+    let node =
+        |name| format!("  - {{name: {name}, type: http, server: 127.0.0.1, port: {port}}}\n");
+    let previous = format!("proxies:\n{}{}", node("second"), node("sample"));
+    let incoming = format!("proxies:\n{}", node("second"));
+    let sub = home.join("sub.txt");
+    fs::write(home.join("config.yaml"), &config).unwrap();
+    fs::write(&sub, &previous).unwrap();
+    validate(&binary, &home, LIMIT).unwrap();
+    let server = std::thread::spawn(move || {
+        let (socket, _) = upstream.accept().unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        let mut stream = BufReader::new(socket);
+        loop {
+            let mut line = String::new();
+            assert_ne!(stream.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        stream
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .unwrap();
+        for _ in 0..3 {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            stream.get_mut().write_all(&byte).unwrap();
+        }
+    });
+    let mut service = Local {
+        paths: &paths,
+        binary,
+        url: format!("http://{controller}"),
+        child: None,
+        fail_api: false,
+    };
+    drop((api_port, mixed_port));
+    service.start(MeowZ).unwrap();
+    service.choose("choice", "sample").unwrap();
+    let selection = service.groups().unwrap();
+    assert_eq!(selection["choice"].as_deref(), Some("sample"));
+    let socket = TcpStream::connect_timeout(&mixed, LIMIT).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    let mut stream = BufReader::new(socket);
+    stream
+        .get_mut()
+        .write_all(b"CONNECT 192.0.2.1:443 HTTP/1.1\r\nHost: 192.0.2.1:443\r\n\r\n")
+        .unwrap();
+    let mut status = String::new();
+    stream.read_line(&mut status).unwrap();
+    assert!(status.contains(" 200 "), "{status}");
+    loop {
+        let mut line = String::new();
+        assert_ne!(stream.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    let echo = |stream: &mut BufReader<TcpStream>, byte| {
+        stream.get_mut().write_all(&[byte]).unwrap();
+        let mut received = [0];
+        stream.read_exact(&mut received).unwrap();
+        assert_eq!(received, [byte]);
+    };
+    echo(&mut stream, b'a');
+
+    let url = service.url.clone();
+    let mut successful_refreshes = 0;
+    let result = refresh_subscription(
+        &mut service,
+        &sub,
+        &incoming,
+        || {
+            ureq::put(&format!("{url}/providers/proxies/sub"))
+                .timeout(Duration::from_secs(3))
+                .call()
+                .map_err(|e| e.to_string())?;
+            successful_refreshes += 1;
+            Ok(())
+        },
+        || panic!("removing the selected node must not commit"),
+    );
+    assert!(result
+        .unwrap_err()
+        .contains("Прежняя подписка восстановлена"));
+    assert_eq!(successful_refreshes, 2);
+    assert_eq!(fs::read_to_string(&sub).unwrap(), previous);
+    assert_eq!(service.groups().unwrap(), selection);
+    assert_eq!(
+        fs::read_to_string(home.join("config.yaml")).unwrap(),
+        config
+    );
+    echo(&mut stream, b'b');
+
+    let config_path = home.join("config.yaml");
+    let blocked = config.replace("MATCH,choice", "MATCH,REJECT");
+    assert_eq!(rules_only_reload(&config, &blocked), Ok(true));
+    assert!(rules_only_reload(&config, &blocked.replace("mode: rule", "mode: direct")).is_err());
+    let reload = || {
+        ureq::put(&format!("{url}/configs?force=true"))
+            .timeout(Duration::from_secs(3))
+            .send_json(json!({"path":config_path}))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    let failed = reload_rules(&mut service, &config_path, &blocked, reload, || {
+        Err("synthetic commit failure".into())
+    });
+    assert!(failed
+        .unwrap_err()
+        .contains("Прежняя конфигурация восстановлена"));
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), config);
+    assert_eq!(service.groups().unwrap(), selection);
+    reload_rules(&mut service, &config_path, &blocked, reload, || Ok(())).unwrap();
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), blocked);
+    assert_eq!(service.groups().unwrap(), selection);
+    echo(&mut stream, b'c');
+
+    let mut next = TcpStream::connect_timeout(&mixed, LIMIT).unwrap();
+    next.set_read_timeout(Some(LIMIT)).unwrap();
+    next.write_all(b"CONNECT 192.0.2.1:443 HTTP/1.1\r\nHost: 192.0.2.1:443\r\n\r\n")
+        .unwrap();
+    // MeowZ acknowledges CONNECT before it dials the upstream.
+    let mut next = BufReader::new(next);
+    loop {
+        let mut line = String::new();
+        match next.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) if line == "\r\n" => {
+                match next.read(&mut [0]) {
+                    Ok(0) => {}
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+                    result => panic!("REJECT did not close the new stream: {result:?}"),
+                }
+                break;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => break,
+            Err(e) => panic!("missing REJECT result: {e}"),
+        }
+    }
+    server.join().unwrap();
+    upstream_control.set_nonblocking(true).unwrap();
+    assert_eq!(
+        upstream_control.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
 }

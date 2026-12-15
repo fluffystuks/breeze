@@ -29,9 +29,20 @@ class Resolver(socketserver.BaseRequestHandler):
             pos += length + 1
         kind = int.from_bytes(packet[pos+1:pos+3], "big")
         name = ".".join(labels)
+        if name == "short.ru" and self.server.fail_short:
+            self.server.queries.append((self.server.label, name, kind, 0, "SERVFAIL"))
+            sock.sendto(packet[:2] + struct.pack("!5H", 0x8182, 1, 0, 0, 0)
+                        + packet[12:pos+5], self.client_address)
+            return
         answer = kind == 1
         header = packet[:2] + struct.pack("!5H", 0x8180, 1, int(answer), 0, 0)
-        last = 2 if name in ROTATING and self.server.changed else 1
+        changed = name in ROTATING and self.server.changed
+        if name == "short.ru":
+            if self.server.reverse:
+                changed = not changed
+            if self.server.dns_failure:
+                changed = True
+        last = 2 if changed else 1
         ttl = ROTATING.get(name, self.server.static_ttl)
         self.server.queries.append((self.server.label, name, kind, ttl, f"127.0.0.{last}" if answer else None))
         record = struct.pack("!HHHIH4B", 0xc00c, 1, 1, ttl, 4, 127, 0, 0, last)
@@ -103,7 +114,10 @@ def measure(home, binary, cfg, ports, dns, policy):
     if "games-intl" in cfg["rule-providers"]:
         cases["games-intl.test"] = "DIRECT"
     cases.update(dict.fromkeys(ROTATING, "DIRECT"))
+    if policy.reverse or policy.dns_failure:
+        cases["short.ru"] = "sample"
     policy.changed = False
+    policy.fail_short = dns.fail_short = False
     results = {}
     errors = 0
     with running(binary, home, path, controller, mixed):
@@ -113,8 +127,11 @@ def measure(home, binary, cfg, ports, dns, policy):
             if stage == "expired":
                 time.sleep(1.2)  # Let the one-second answer expire.
                 policy.changed = True
-                cases["changing.ru"] = cases["short.ru"] = "sample"
+                cases["changing.ru"] = "sample"
+                cases["short.ru"] = "DIRECT" if policy.reverse else "sample"
+                policy.fail_short = dns.fail_short = policy.dns_failure
             if stage == "repeat":
+                policy.fail_short = dns.fail_short = False
                 time.sleep(.15)  # Observe the next request after a background refresh.
             if stage in ("reload", "flush"):
                 cases["long.ru"] = "sample"
@@ -187,6 +204,9 @@ if __name__ == "__main__":
     parser.add_argument("meow", type=Path)
     parser.add_argument("--ttl-control", action="store_true",
                         help="Use TTL 0 for short.ru and 60 for fixed names to isolate cache effects")
+    scenarios = parser.add_mutually_exclusive_group()
+    scenarios.add_argument("--reverse", action="store_true")
+    scenarios.add_argument("--dns-failure", action="store_true")
     args = parser.parse_args()
     if args.ttl_control:
         ROTATING["short.ru"] = 0
@@ -197,6 +217,9 @@ if __name__ == "__main__":
         for label in ("default", "policy"):
             server = stack.enter_context(socketserver.UDPServer(("127.0.0.1", 0), Resolver))
             server.static_ttl = 60 if args.ttl_control else 0
+            server.reverse = args.reverse
+            server.dns_failure = args.dns_failure
+            server.fail_short = False
             server.changed = False
             server.label = label
             server.queries = queries

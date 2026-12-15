@@ -168,9 +168,9 @@ def select_groups(cfg):
     return {name: actual[name]["now"] for name in choices}
 
 
-def check_lists(profile):
+def check_lists(profile, core_names=CORE_NAMES):
     sources = json.loads((profile / "lists.json").read_text())
-    for name in CORE_NAMES:
+    for name in core_names:
         home = profile / name
         cfg = json.loads((home / "config.yaml").read_text())
         if set(cfg["rule-providers"]) != set(sources):
@@ -180,7 +180,9 @@ def check_lists(profile):
             if (spec["type"] != "file" or spec["path"] != f"./rule-sets/{item['file']}"
                     or digest(home / spec["path"]) != item["sha256"]):
                 raise ValueError(f"{name}: list mismatch for {key}")
-    reference, candidate = [json.loads((profile / n / "config.yaml").read_text()) for n in CORE_NAMES]
+    if len(core_names) == 1:
+        return sources
+    reference, candidate = [json.loads((profile / n / "config.yaml").read_text()) for n in core_names]
     if any(reference[key] != candidate[key] for key in ("rules", "rule-providers", "tun", "dns", "ipv6")):
         raise ValueError("Profiles disagree on rules, providers, TUN or DNS")
     return sources
@@ -188,6 +190,7 @@ def check_lists(profile):
 
 TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
 EXCEPTION_URL = "https://api.ipify.org/"
+SECOND_QUIC_URL = "https://icanhazip.com/"
 IPV6_URL = "https://api6.ipify.org/"
 IPV6_OBSERVERS = (IPV6_URL, "https://6.ident.me/", "https://ipv6.icanhazip.com/")
 CASES = (
@@ -204,7 +207,7 @@ def address(url, payload):
     if url == TRACE_URL:
         match = re.search(r"(?m)^ip=(\S+)$", payload)
         payload = match[1] if match else ""
-    if url not in (TRACE_URL, EXCEPTION_URL, *IPV6_OBSERVERS):
+    if url not in (TRACE_URL, EXCEPTION_URL, SECOND_QUIC_URL, *IPV6_OBSERVERS):
         return None
     try:
         return str(ipaddress.ip_address(payload.strip()))
@@ -231,7 +234,8 @@ def control(curl, url, family, *, socks_port=None, http3=False, diagnostics=None
     return None
 
 
-def preflight(name, binary, home, cfg, node, curl, ipv6_url, report):
+def preflight(name, binary, home, cfg, node, curl, ipv6_url, report, *,
+              second_quic=False, udp_controls=None, https_exits=None, postflight=False):
     controller = port()
     while controller in (PORT, MIXED):
         controller = port()
@@ -249,17 +253,45 @@ def preflight(name, binary, home, cfg, node, curl, ipv6_url, report):
         with running(binary, home, path, controller, mixed):
             checks[TRACE_URL] = {}
             proxy4 = control(curl, TRACE_URL, 4, socks_port=mixed, diagnostics=checks[TRACE_URL])
-            if not proxy4:
-                status = checks[TRACE_URL]
-                raise RuntimeError(f"{name}: HTTPS через тестовую ноду не прошёл "
-                                   f"(curl={status['curl_exit']}, HTTP={status['http_status']}). "
+            if https_exits is not None:
+                if proxy4:
+                    https_exits.add(proxy4)
+                checks["additional_https"] = []
+                for _ in range(5):
+                    diagnostics = {}
+                    ip = control(curl, TRACE_URL, 4, socks_port=mixed, diagnostics=diagnostics)
+                    checks["additional_https"].append(diagnostics)
+                    if ip:
+                        https_exits.add(ip)
+                        proxy4 = proxy4 or ip
+            if not proxy4 and not postflight:
+                attempts = [checks[TRACE_URL], *checks.get("additional_https", [])]
+                last = attempts[-1]
+                raise RuntimeError(f"{name}: HTTPS через тестовую ноду не прошёл за {len(attempts)} "
+                                   f"попыток (последняя curl={last['curl_exit']}, HTTP={last['http_status']}). "
                                    f"TUN не запущен. Подробности в {report}")
             addresses = {TRACE_URL: proxy4}
+            if second_quic:
+                checks[SECOND_QUIC_URL] = {}
+                addresses[SECOND_QUIC_URL] = control(
+                    curl, SECOND_QUIC_URL, 4, socks_port=mixed, diagnostics=checks[SECOND_QUIC_URL]
+                )
             if ipv6_url:
                 # SOCKS connects locally over IPv4 and resolves the IPv6-only name remotely.
                 checks[ipv6_url] = {}
                 addresses[ipv6_url] = control(curl, ipv6_url, 6, socks_port=mixed,
                                               diagnostics=checks[ipv6_url])
+            if udp_controls is not None:
+                from transport_controls import socks_quic, socks_stun
+                for url in (TRACE_URL, SECOND_QUIC_URL):
+                    try:
+                        udp_controls[url] = socks_quic(mixed, curl, url, address)
+                    except (OSError, ValueError) as error:
+                        udp_controls[url] = {"error": str(error)}
+                try:
+                    udp_controls["stun"] = {"exit": socks_stun(mixed, STUN_HOST, mapped_ip)}
+                except (OSError, ValueError) as error:
+                    udp_controls["stun"] = {"error": str(error)}
             return addresses
     finally:
         write_json(report, checks)
@@ -628,7 +660,7 @@ def probe(case, output, curl, local_port, usage, resources, direct, proxy_ips, j
         logged = logged_decisions(stream.read().decode(errors="replace"), local_port)
     decisions = list(entries.values()) or logged
     trace = decisions[0] if decisions and all(item == decisions[0] for item in decisions) else None
-    outside_ip = direct.get("quic" if transport == "quic" else url)
+    outside_ip = direct.get("quic" if transport == "quic" and url == TRACE_URL else url)
     unexpected_direct = expected == NODE and (
         (observed is not None and observed == outside_ip)
         or any(item["leaf"] == "DIRECT" for item in [*decisions, *logged])
@@ -680,7 +712,7 @@ def trial(name, binary, args, work, node, curl, port_base, sources, direct, prox
             raise RuntimeError("Остановите другой VPN перед началом прогона.")
         snapshot_trial(work / "before")
         warm_name = f"warm-{uuid4().hex}.{args.dns_zone}" if args.app_probes and args.dns_zone else None
-        if args.dns_only or args.dns_zone:
+        if (args.dns_only and not args.warm_ipv4) or args.dns_zone:
             print("  DNS до TUN.", flush=True)
             baseline_dns = dns_checks(args, work / "dns-before", fake_range, warm_name)
             if args.dns_only and args.dns_zone and any(
@@ -689,6 +721,22 @@ def trial(name, binary, args, work, node, curl, port_base, sources, direct, prox
                 for key, record in baseline_dns["explicit"]["dig"].items()
             ):
                 raise RuntimeError(f"Контрольный DNS не вернул A и AAAA по UDP/TCP до TUN. См. {work}")
+        app_cases = [case for case in CASES if case[0] in ("exception", "foreign-ipv4")]
+        warmed = {}
+        if args.warm_ipv4:
+            print("  Прогреваю оба HTTPS-имени через системный DNS до запуска TUN.", flush=True)
+            for label, url, *_ in app_cases:
+                host = urlsplit(url).hostname
+                output = work / "warm-ipv4" / label
+                output.mkdir(parents=True)
+                record = system_dns(host, output, fake_range)
+                warmed[label] = record
+                if record["exit_code"] != 0 or not any(
+                    kind == "ip_address" and address_type == "public"
+                    for kind, _, address_type in record["answer"]
+                ):
+                    raise RuntimeError(f"До TUN нет публичного A-ответа для {host}. См. {output}")
+            write_json(work / "warm-ipv4.json", warmed)
         env = dict(PATH="/usr/bin:/bin:/usr/sbin:/sbin", MIHOMO_DIR=str(home),
                    HOME=str(home), GOGC="50", GOMEMLIMIT="64MiB")
         results = []
@@ -723,22 +771,35 @@ def trial(name, binary, args, work, node, curl, port_base, sources, direct, prox
                 if args.measure:
                     measure_load(usage, curl, direct, load_exits, work)
                     print("  Замер завершён, проверяю маршруты и DNS.", flush=True)
-                if args.dns_only or args.dns_zone:
+                if (args.dns_only and not args.warm_ipv4) or args.dns_zone:
                     print("  DNS через TUN.", flush=True)
                     dns_checks(args, work / "dns-during", fake_range, warm_name)
                 if args.app_probes:
                     print("  HTTPS: прямое исключение и Reality.", flush=True)
-                    cases = [case for case in CASES if case[0] in ("exception", "foreign-ipv4")]
-                    for index, case in enumerate(cases):
-                        results.append(probe(case, work / case[0], curl, port_base + index,
-                                             None, resources, direct, proxy_ips, journal, fake_range,
-                                             dns=False, proxy_exits=load_exits))
+                    for index, case in enumerate(app_cases):
+                        label = case[0]
+                        result = probe(case, work / label, curl, port_base + index,
+                                       None, resources, direct, proxy_ips, journal, fake_range,
+                                       dns=False, proxy_exits=load_exits)
+                        if args.warm_ipv4:
+                            result["peer_matches_warm_ipv4"] = any(
+                                kind == "ip_address" and address == result["peer_ip"]
+                                for kind, address, _ in warmed[label]["answer"]
+                            )
+                        results.append(result)
                         write_json(work / "results.json", results)
+                if args.simulate_readiness_failure:
+                    print("Имитирую отказ проверки готовности. Останавливаю тестовый MeowZ.", flush=True)
+                    write_json(work / "injected-failure.json", {"phase": "before_accepting_candidate",
+                                                               "shutdown": "SIGTERM"})
                 if usage is not None:
                     for _ in range(3):
                         resources.append((time.monotonic(), *usage.read()))
                         time.sleep(1)
-                    for index, case in enumerate(CASES):
+                    cases = list(CASES)
+                    if args.transports:
+                        cases.append(("second-quic", SECOND_QUIC_URL, 4, "quic", NODE))
+                    for index, case in enumerate(cases):
                         label, _, family, transport, expected = case
                         if family == 6 and not ipv6_url:
                             out = work / label
@@ -746,7 +807,9 @@ def trial(name, binary, args, work, node, curl, port_base, sources, direct, prox
                             dns = dns_probe(urlsplit(IPV6_URL).hostname, out, fake_range)
                             results.append({"case": label, "skipped": "нет контроля IPv6" if args.transports else "IPv6 отключён в профиле",
                                             "dns": dns})
-                        elif transport == "quic" and not quic_ready:
+                        elif label == "second-quic" and not direct.get("second_quic_ready"):
+                            results.append({"case": label, "skipped": "нет независимого контроля второго HTTP/3"})
+                        elif label == "foreign-quic" and not quic_ready:
                             results.append({"case": label, "skipped": "нет прямого контроля HTTP/3"})
                         else:
                             if family == 6:
@@ -755,7 +818,7 @@ def trial(name, binary, args, work, node, curl, port_base, sources, direct, prox
                                                  usage, resources, direct, proxy_ips, journal, fake_range))
                         write_json(work / "results.json", results)
                     if args.transports:
-                        results.append(udp_probe(work, port_base + len(CASES), direct["udp"],
+                        results.append(udp_probe(work, port_base + len(cases), direct["udp"],
                                                  proxy_ips[TRACE_URL], fake_range, journal))
                         write_json(work / "results.json", results)
             finally:
@@ -808,7 +871,7 @@ def compare(args):
     check_idle()
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     signal.signal(signal.SIGHUP, signal.default_int_handler)
-    sources = check_lists(args.profile)
+    sources = check_lists(args.profile, ("meowz",) if args.meowz_only else CORE_NAMES)
     curl = args.curl.resolve(strict=True)
     http3 = "HTTP3" in subprocess.check_output([curl, "-V"], text=True).split()
     value = getpass.getpass("Тестовая HTTPS-подписка или vless:// (ввод скрыт): ").strip()
@@ -821,13 +884,16 @@ def compare(args):
         raise SystemExit("Проверьте HTTPS-подписку или ссылку vless://.") from None
     if (node.get("type") != "vless" or node.get("network", "tcp") != "tcp"
             or not node.get("reality-opts", {}).get("public-key")
-            or node.get("tls") is not True or node.get("udp") is not True):
-        raise SystemExit("Для A/B выберите из подписки VLESS Reality TCP с включённым UDP.")
+            or node.get("tls") is not True):
+        raise SystemExit("Для A/B выберите из подписки VLESS Reality TCP.")
+    if not args.warm_ipv4 and node.get("udp") is not True:
+        raise SystemExit("Для этого режима включите UDP на тестовой ноде.")
     with report_directory(args.output), capture_dns(args):
         return run_comparison(args, mac, node, sources, curl, http3)
 
 
 def run_comparison(args, mac, node, sources, curl, http3):
+    core_names = ("meowz",) if args.meowz_only else CORE_NAMES
     ipv6_url = args.ipv6_observer if args.ipv6 and not args.dns_only else None
     direct = {}
     if not args.dns_only or args.app_probes:
@@ -835,6 +901,7 @@ def run_comparison(args, mac, node, sources, curl, http3):
                   EXCEPTION_URL: control(curl, EXCEPTION_URL, 4)}
     if args.transports:
         direct["udp"] = stun()
+        direct[SECOND_QUIC_URL] = control(curl, SECOND_QUIC_URL, 4, http3=True) if http3 else None
     if ipv6_url:
         direct[ipv6_url] = control(curl, ipv6_url, 6)
     if http3 and not args.dns_only:
@@ -845,7 +912,20 @@ def run_comparison(args, mac, node, sources, curl, http3):
     write_json(args.output / "baseline.json", baseline)
     summary = {}
     proxy_ips = {}
-    for name in CORE_NAMES:
+    warm_exits = {}
+    controls = {}
+    if args.closing_checks:
+        controls["direct"] = {
+            "ipv6": {url: control(curl, url, 6) for url in IPV6_OBSERVERS},
+            "stun": stun(),
+            **{url: control(curl, url, 4, http3=True) for url in (TRACE_URL, SECOND_QUIC_URL)},
+        }
+        usable = next((url for url, ip in controls["direct"]["ipv6"].items() if ip), None)
+        ipv6_url = usable
+        if usable:
+            direct[usable] = controls["direct"]["ipv6"][usable]
+        write_json(args.output / "transport-controls.json", controls)
+    for name in core_names:
         binary = getattr(args, name)
         summary[name] = {"version": subprocess.check_output([binary, "-v"], text=True).strip(),
                          "sha256": digest(binary)}
@@ -856,13 +936,22 @@ def run_comparison(args, mac, node, sources, curl, http3):
             cfg.pop("rule-providers")
             print(f"Проверяю HTTPS через тестовую ноду ({name}, без TUN).", flush=True)
             report = args.output / f"preflight-{name}.json"
-            proxy_ips[name] = preflight(name, binary, home, cfg, node, curl, ipv6_url, report)
+            proxy_ips[name] = preflight(name, binary, home, cfg, node, curl, ipv6_url, report,
+                                        second_quic=args.transports,
+                                        udp_controls=controls.setdefault(name, {}) if args.closing_checks else None,
+                                        https_exits=warm_exits.setdefault(name, set()) if args.warm_ipv4 else None)
+        if args.closing_checks:
+            write_json(args.output / "transport-controls.json", controls)
         baseline["proxy"] = proxy_ips
         write_json(args.output / "baseline.json", baseline)
     ipv6_ready = bool(ipv6_url and direct[ipv6_url] and all(
         ips[ipv6_url] and ips[ipv6_url] != direct[ipv6_url] for ips in proxy_ips.values()))
     quic_ready = bool(direct.get("quic") and all(
         ips[TRACE_URL] != direct["quic"] for ips in proxy_ips.values()))
+    if args.transports:
+        direct["second_quic_ready"] = bool(direct[SECOND_QUIC_URL] and all(
+            ips[SECOND_QUIC_URL] and ips[SECOND_QUIC_URL] != direct[SECOND_QUIC_URL]
+            for ips in proxy_ips.values()))
     baseline.update(ipv6_ready=ipv6_ready, quic_ready=quic_ready)
     write_json(args.output / "baseline.json", baseline)
     if (not args.dns_only or args.app_probes) and (
@@ -870,6 +959,19 @@ def run_comparison(args, mac, node, sources, curl, http3):
         or any(ips[TRACE_URL] == direct[TRACE_URL] for ips in proxy_ips.values())
     ):
         raise RuntimeError("IPv4: нужны подтверждённые прямые наблюдения и отдельный выход ноды.")
+    controls_ok = True
+    if args.closing_checks:
+        controls_ok = ipv6_ready and all(
+            item.get("exit") and controls["direct"].get(key)
+            and item["exit"] != controls["direct"][key]
+            and (key == "stun" or item.get("http_version") == "3")
+            for name in core_names for key, item in controls[name].items()
+        )
+        print(json.dumps({"transport_controls_ok": controls_ok, "controls": controls},
+                         ensure_ascii=False, indent=2), flush=True)
+        # The IPv6 check above is outside TUN. Continue with the DNS comparison
+        # even when this network has no direct IPv6 connectivity.
+        ipv6_url = None
     if args.transports and not ipv6_ready:
         ipv6_url = None
     if ipv6_url and not ipv6_ready:
@@ -882,7 +984,7 @@ def run_comparison(args, mac, node, sources, curl, http3):
     try:
         for repeat in range(3 if args.measure else 1):
             folder = args.output
-            order = CORE_NAMES
+            order = core_names
             if args.measure:
                 folder = args.output / f"run-{repeat + 1}"
                 folder.mkdir()
@@ -895,7 +997,38 @@ def run_comparison(args, mac, node, sources, curl, http3):
                 results[name] = trial(name, getattr(args, name), args, folder / name, node,
                                       curl, 38000 + 500 * (2 * repeat + index), sources,
                                       direct, proxy_ips[name], load_exits, quic_ready, ipv6_url)
-            comparisons.append(compare_trials(folder, results, args))
+                if args.warm_ipv4:
+                    check_idle()
+                    print(f"Проверяю выход {name} ещё раз без TUN.", flush=True)
+                    direct_after = control(curl, TRACE_URL, 4)
+                    socks_after = set()
+                    with tempfile.TemporaryDirectory(prefix=f"smart-ru-postflight-{name}-") as directory:
+                        home = Path(directory).resolve()
+                        cfg = json.loads((args.profile / name / "config.yaml").read_text())
+                        cfg.pop("rule-providers")
+                        preflight(name, getattr(args, name), home, cfg, node, curl, None,
+                                  folder / f"postflight-{name}.json", https_exits=socks_after, postflight=True)
+                    rows, _ = results[name]
+                    foreign = next(row for row in rows if row["case"] == "foreign-ipv4")
+                    confirm_warm_ipv4_exit(foreign, direct[TRACE_URL], direct_after,
+                                           warm_exits[name], socks_after)
+                    write_json(folder / name / "results.json", rows)
+            if args.meowz_only:
+                rows, _ = results["meowz"]
+                checks = [{key: row.get(key) for key in
+                           ("case", "ok", "exit_verified", "unexpected_direct", "skipped")}
+                          for row in rows]
+                summary = {"core": "meowz", "checks": checks,
+                           "restore": json.loads((folder / "meowz" / "restore.json").read_text())}
+                if args.simulate_readiness_failure:
+                    summary["injected_failure"] = json.loads(
+                        (folder / "meowz" / "injected-failure.json").read_text())
+                write_json(folder / "meowz-summary.json", summary)
+                print(json.dumps(summary, ensure_ascii=False, indent=2))
+                comparisons.append(all(row.get("ok") and row.get("exit_verified")
+                                       for row in rows if not row.get("skipped")))
+            else:
+                comparisons.append(compare_trials(folder, results, args))
     except BaseException:
         try:
             check_idle(ports=())
@@ -911,7 +1044,27 @@ def run_comparison(args, mac, node, sources, curl, http3):
         loads = summarize_load(args.output)
         write_json(args.output / "load-summary.json", loads)
         comparisons.append(all(row["exits_verified"] for row in loads.values()))
-    return 0 if all(comparisons) else 1
+    return 0 if controls_ok and all(comparisons) else 1
+
+
+def confirm_warm_ipv4_exit(row, direct_before, direct_after, socks_before, socks_after):
+    observed = row["observed_ip"]
+    direct_ips = {direct_before, direct_after} - {None}
+    controls = {
+        "socks_before": sorted(socks_before),
+        "socks_after": sorted(socks_after),
+        "direct": sorted(direct_ips),
+        "matched_socks_before": bool(observed and observed in socks_before),
+        "matched_socks_after": bool(observed and observed in socks_after),
+    }
+    row["exit_controls"] = controls
+    row["unexpected_direct"] |= bool(observed and observed in direct_ips)
+    row["exit_verified"] = bool(
+        observed and direct_after and observed in (socks_before | socks_after)
+        and not row["unexpected_direct"]
+    )
+    row["ok"] = (row["curl"] == 0 and row["exit_verified"]
+                 and (row["trace"] or {}).get("leaf") == NODE)
 
 
 def compare_trials(folder, results, args):
@@ -930,12 +1083,22 @@ def compare_trials(folder, results, args):
                        trace_equal=a["trace"] is not None and a["trace"] == b["trace"],
                        exits_verified=a["exit_verified"] is True and b["exit_verified"] is True,
                        unexpected_direct=a["unexpected_direct"] or b["unexpected_direct"])
+        if args.warm_ipv4:
+            row["destination"] = {
+                name: {"class": result["peer_address_class"],
+                       "matches_public_a_before_tun": result["peer_matches_warm_ipv4"]}
+                for name, result in zip(CORE_NAMES, (a, b))
+            }
+            if row["case"] == "foreign-ipv4":
+                row["exit_controls"] = {name: result["exit_controls"]
+                                        for name, result in zip(CORE_NAMES, (a, b))}
         pairs.append(row)
     selections_equal = baseline_choices == candidate_choices
-    report = {"mode": "dns-only" if args.dns_only else "full",
+    mode = "warm-ipv4" if args.warm_ipv4 else "dns-only" if args.dns_only else "full"
+    report = {"mode": mode,
               "selections_equal": selections_equal, "pairs": pairs}
     dns_results = {}
-    if args.dns_only or args.dns_zone:
+    if (args.dns_only and not args.warm_ipv4) or args.dns_zone:
         dns_results = compare_dns_checks(folder)
         report["fresh_dns" if args.dns_zone else "fixed_name_dns"] = dns_results
     if args.app_probes and args.dns_zone:
@@ -957,12 +1120,16 @@ def main():
     live = commands.add_parser("compare")
     live.add_argument("profile", type=Path)
     live.add_argument("--curl", type=Path, default=Path("/usr/bin/curl"))
+    live.add_argument("--simulate-readiness-failure", action="store_true")
+    live.add_argument("--meowz-only", action="store_true", help="run MeowZ without starting mihomo")
     live.add_argument("--ipv6", action="store_true")
     live.add_argument("--ipv6-observer", choices=IPV6_OBSERVERS, default=IPV6_URL)
     modes = live.add_mutually_exclusive_group()
     modes.add_argument("--transports", action="store_true")
     modes.add_argument("--preflight-only", action="store_true")
     modes.add_argument("--dns-only", action="store_true", help="one paired DNS run without resource measurement")
+    live.add_argument("--closing-checks", action="store_true")
+    live.add_argument("--warm-ipv4", action="store_true")
     live.add_argument("--app-probes", action="store_true", help="add two HTTPS exit checks to --dns-only")
     live.add_argument("--dns-zone", help="test zone with wildcard DNS for unique query names")
     live.add_argument("--dns-server", type=ipaddress.ip_address, help="controlled DNS destination")
@@ -973,6 +1140,15 @@ def main():
             cmd.add_argument(arg, type=Path)
     args = parser.parse_args()
     if args.action == "compare":
+        if args.warm_ipv4 and (not args.dns_only or not args.app_probes or args.meowz_only
+                               or args.dns_zone or args.ipv6 or args.closing_checks):
+            live.error("--warm-ipv4 requires paired --dns-only --app-probes without transport or DNS options")
+        if args.closing_checks and not (args.dns_only and args.app_probes and not args.meowz_only):
+            live.error("--closing-checks requires paired --dns-only --app-probes")
+        if args.simulate_readiness_failure and not (args.meowz_only and args.dns_only and args.app_probes):
+            live.error("--simulate-readiness-failure requires --meowz-only --dns-only --app-probes")
+        if args.meowz_only and args.measure:
+            live.error("--measure requires both cores")
         if args.transports:
             args.ipv6 = True
         if (args.app_probes or args.dns_capture) and not args.dns_only:
@@ -988,7 +1164,8 @@ def main():
             label = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
             if len(args.dns_zone) > 200 or not re.fullmatch(rf"{label}(?:\.{label})+", args.dns_zone):
                 live.error("--dns-zone must be a DNS suffix with at least two labels")
-    args.mihomo = args.mihomo.resolve(strict=True)
+    if args.action == "prepare" or not args.meowz_only:
+        args.mihomo = args.mihomo.resolve(strict=True)
     args.meowz = args.meowz.resolve(strict=True)
     args.output = args.output.resolve()
     os.umask(0o077)

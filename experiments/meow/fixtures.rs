@@ -151,7 +151,9 @@ fn export_configs() {
 fn export_full_smart_ru() {
     let root = PathBuf::from(env::var_os("MEOW_FIXTURES").unwrap());
     let rules = fs::read_to_string(env::var_os("MEOW_AB_RULES").unwrap()).unwrap();
-    let yaml = transform_clash_yaml(NODE, "rule", "", "smart-ru").unwrap();
+    let preset = env::var("MEOW_AB_PRESET").unwrap_or_else(|_| "smart-ru".into());
+    assert!(matches!(preset.as_str(), "smart-ru" | "smart-ru-lite"));
+    let yaml = transform_clash_yaml(NODE, "rule", "", &preset).unwrap();
     let mut cfg: Value = serde_yaml_ng::from_str(&inject_custom_rules(&yaml, &rules)).unwrap();
     cfg["proxies"]
         .as_sequence_mut()

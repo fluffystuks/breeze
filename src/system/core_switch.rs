@@ -14,7 +14,44 @@ use std::time::{Duration, Instant};
 type Result<T> = std::result::Result<T, String>;
 type Groups = BTreeMap<String, Option<String>>;
 const PLIST: &str = "/Library/PrivilegedHelperTools/mihomo-lite/meowz.plist";
+const AUTOSTART: &str = "/Library/LaunchDaemons/io.mihomo-lite.meowz.plist";
 const JOB: &str = "system/io.mihomo-lite.meowz";
+
+#[cfg(feature = "macos-host-smoke")]
+const SMOKE_HOME: &str = "/Library/PrivilegedHelperTools/io.mihomo-lite.meowz-client-test";
+
+pub(crate) fn smoke_profile(_paths: &Paths) -> bool {
+    #[cfg(feature = "macos-host-smoke")]
+    return _paths.cfg_dir == Path::new(SMOKE_HOME).join("profile");
+    #[cfg(not(feature = "macos-host-smoke"))]
+    false
+}
+
+pub(crate) fn smoke_binary(_paths: &Paths) -> Option<std::path::PathBuf> {
+    #[cfg(feature = "macos-host-smoke")]
+    if smoke_profile(_paths) {
+        return Some(Path::new(SMOKE_HOME).join("meowz"));
+    }
+    None
+}
+
+fn runtime_service(paths: &Paths) -> Result<(&'static str, &'static str)> {
+    #[cfg(feature = "macos-host-smoke")]
+    if smoke_binary(paths).is_some() {
+        return Ok((
+            "/Library/PrivilegedHelperTools/io.mihomo-lite.meowz-client-test/service.plist",
+            "system/io.mihomo-lite.meowz-client-test",
+        ));
+    }
+    require_service_home(paths)?;
+    Ok((PLIST, JOB))
+}
+
+#[cfg(feature = "macos-host-smoke")]
+const SMOKE_MIHOMO_PLIST: &str =
+    "/Library/PrivilegedHelperTools/io.mihomo-lite.meowz-client-test/mihomo.plist";
+#[cfg(feature = "macos-host-smoke")]
+const SMOKE_MIHOMO_JOB: &str = "system/io.mihomo-lite.meowz-client-test.mihomo";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CoreInfo {
@@ -69,9 +106,191 @@ pub(crate) fn managed(paths: &Paths) -> Result<Core> {
     }
 }
 
+#[cfg(feature = "macos-vm-handover")]
+fn disposable_vm_trial() -> bool {
+    std::env::var("MIHOMO_VM_HANDOVER").as_deref() == Ok("disposable")
+        && Command::new("/usr/sbin/sysctl")
+            .args(["-n", "hw.model"])
+            .output()
+            .is_ok_and(|output| output.status.success() && output.stdout.starts_with(b"VirtualMac"))
+}
+
 // Validation alone cannot certify TUN routing. No macOS profile has passed P0 yet.
 fn approved_for_tun(_profile: &str) -> bool {
+    #[cfg(feature = "macos-vm-handover")]
+    if disposable_vm_trial() {
+        return true;
+    }
     false
+}
+
+fn require_service_home(paths: &Paths) -> Result<()> {
+    let service_home = if Path::new("/opt/homebrew").is_dir() {
+        "/opt/homebrew/etc/mihomo"
+    } else {
+        "/usr/local/etc/mihomo"
+    };
+    if paths.cfg_dir != Path::new(service_home) {
+        return Err("Каталог профиля не соответствует системной службе".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn meowz_autostart() -> bool {
+    Path::new(AUTOSTART).exists()
+}
+
+fn mihomo_autostart() -> bool {
+    if [
+        super::MAC_AUTOSTART,
+        "/Library/LaunchDaemons/sh.brew.mihomo.plist",
+        "/Library/LaunchDaemons/homebrew.mxcl.mihomo.plist",
+    ]
+    .iter()
+    .any(|p| Path::new(p).exists())
+    {
+        return true;
+    }
+    std::env::home_dir().is_some_and(|home| {
+        ["sh.brew.mihomo.plist", "homebrew.mxcl.mihomo.plist"]
+            .iter()
+            .any(|name| home.join("Library/LaunchAgents").join(name).exists())
+    })
+}
+
+pub(crate) fn configure_autostart(paths: &Paths, action: &str) -> Result<()> {
+    require_service_home(paths)?;
+    let _lock = update_lock(paths)?;
+    if managed(paths)? != Core::MeowZ {
+        return Err("Ядро изменилось. Повторите команду.".into());
+    }
+    match action {
+        "status" => {
+            println!(
+                "Автозапуск MeowZ: {}",
+                if meowz_autostart() {
+                    "включён"
+                } else {
+                    "выключен"
+                }
+            );
+            Ok(())
+        }
+        "off" => remove_system_files(&[AUTOSTART]),
+        "on" => {
+            let profile = fs::read_to_string(paths.config_yaml()).map_err(|e| e.to_string())?;
+            if !smoke_profile(paths) && !approved_for_tun(&profile) {
+                return Err("Автозапуск MeowZ недоступен до допуска профиля к TUN".into());
+            }
+            if mihomo_autostart() {
+                return Err("Сначала отключите автозапуск mihomo".into());
+            }
+            if !Core::MeowZ.binary(paths).is_file()
+                || !Path::new(PLIST).is_file()
+                || !paths.cfg_dir.join("meowz/config.yaml").is_file()
+            {
+                return Err("Не найдены установленное ядро, служба или конфигурация MeowZ".into());
+            }
+            let status = Command::new("/usr/bin/sudo")
+                .args([
+                    "/usr/bin/install",
+                    "-o",
+                    "root",
+                    "-g",
+                    "wheel",
+                    "-m",
+                    "644",
+                    PLIST,
+                    AUTOSTART,
+                ])
+                .status()
+                .map_err(|e| e.to_string())?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err("Не удалось включить автозапуск MeowZ".into())
+            }
+        }
+        _ => Err("Использование: vpn autostart <on|off|status>".into()),
+    }
+}
+
+fn remove_system_files(files: &[&str]) -> Result<()> {
+    let status = Command::new("/usr/bin/sudo")
+        .args(["/bin/rm", "-f"])
+        .args(files)
+        .status()
+        .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Не удалось удалить системные файлы MeowZ".into())
+    }
+}
+
+pub(crate) fn check_uninstall(paths: &Paths) -> Result<()> {
+    if managed(paths)? == Core::MeowZ
+        || Path::new(PLIST).exists()
+        || Core::MeowZ.binary(paths).exists()
+        || meowz_autostart()
+    {
+        require_service_home(paths)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn uninstall_helper(paths: &Paths) -> Result<()> {
+    check_uninstall(paths)?;
+    let binary = Core::MeowZ.binary(paths);
+    if !Path::new(PLIST).exists() && !binary.exists() && !meowz_autostart() {
+        return Ok(());
+    }
+    let _lock = update_lock(paths)?;
+    MacService(paths).stop(Core::MeowZ)?;
+    remove_system_files(&[
+        AUTOSTART,
+        PLIST,
+        binary.to_str().ok_or("Некорректный путь MeowZ")?,
+    ])
+}
+
+pub(crate) fn start_meowz(paths: &Paths, restart: bool) -> Result<()> {
+    let _lock = update_lock(paths)?;
+    if managed(paths)? != Core::MeowZ {
+        return Err("Ядро изменилось. Повторите команду.".into());
+    }
+    let profile = fs::read_to_string(paths.config_yaml()).map_err(|e| e.to_string())?;
+    if smoke_binary(paths).is_none() && !approved_for_tun(&profile) {
+        return Err("Запуск MeowZ через TUN пока недоступен для этого профиля.".into());
+    }
+    runtime_service(paths)?;
+    let mut service = MacService(paths);
+    let groups = match service.running()? {
+        Some(Core::Mihomo) => return Err("mihomo ещё запущен".into()),
+        Some(Core::MeowZ) if !restart => return Ok(()),
+        Some(Core::MeowZ) => {
+            let groups = service.groups()?;
+            service.stop(Core::MeowZ)?;
+            groups
+        }
+        None => Groups::new(),
+    };
+    if let Err(cause) = start_checked(&mut service, Core::MeowZ, &groups) {
+        return match service.stop(Core::MeowZ) {
+            Ok(()) => Err(cause),
+            Err(error) => Err(format!("{cause}. Не удалось остановить MeowZ: {error}")),
+        };
+    }
+    Ok(())
+}
+
+pub(crate) fn stop_meowz(paths: &Paths) -> Result<()> {
+    let _lock = update_lock(paths)?;
+    if managed(paths)? != Core::MeowZ {
+        return Err("Ядро изменилось. Повторите команду.".into());
+    }
+    runtime_service(paths)?;
+    MacService(paths).stop(Core::MeowZ)
 }
 
 pub(crate) fn select(paths: &Paths, target: Core) -> Result<()> {
@@ -80,6 +299,11 @@ pub(crate) fn select(paths: &Paths, target: Core) -> Result<()> {
     let source = managed(paths)?;
     if source == target {
         return target.save_preference(paths).map_err(|e| e.to_string());
+    }
+    if source == Core::MeowZ && !smoke_profile(paths) && meowz_autostart() {
+        return Err(
+            "Перед возвратом на mihomo отключите автозапуск MeowZ через vpn autostart off".into(),
+        );
     }
     let profile = match fs::read_to_string(paths.config_yaml()) {
         Ok(yaml) => yaml,
@@ -97,7 +321,7 @@ pub(crate) fn select(paths: &Paths, target: Core) -> Result<()> {
             return target.save_preference(paths).map_err(|e| e.to_string());
         }
         let work = prepare(paths, &yaml, &binary, None, Duration::from_secs(15))?;
-        if !approved_for_tun(&profile) {
+        if !smoke_profile(paths) && !approved_for_tun(&profile) {
             eprintln!("MeowZ принял конфигурацию. Совпадение маршрутизации и DNS в TUN пока не подтверждено.");
             return target.save_preference(paths).map_err(|e| e.to_string());
         }
@@ -110,14 +334,7 @@ pub(crate) fn select(paths: &Paths, target: Core) -> Result<()> {
         )?;
         None
     };
-    let service_home = if Path::new("/opt/homebrew").is_dir() {
-        "/opt/homebrew/etc/mihomo"
-    } else {
-        "/usr/local/etc/mihomo"
-    };
-    if paths.cfg_dir != Path::new(service_home) {
-        return Err("Каталог профиля не соответствует системной службе".into());
-    }
+    runtime_service(paths)?;
     handover(paths, &mut service, source, target, candidate)
 }
 
@@ -252,6 +469,13 @@ fn start_checked(service: &mut impl Service, core: Core, expected: &Groups) -> R
         return Err("Предыдущее ядро ещё работает".into());
     }
     service.start(core)?;
+    if service.running()? != Some(core) {
+        return Err("Не подтверждён запуск ядра".into());
+    }
+    restore_groups(service, expected)
+}
+
+fn restore_groups(service: &mut impl Service, expected: &Groups) -> Result<()> {
     let current = service.groups()?;
     for (name, selection) in expected {
         let found = current.get(name).ok_or("В новом ядре отсутствует группа")?;
@@ -263,8 +487,190 @@ fn start_checked(service: &mut impl Service, core: Core, expected: &Groups) -> R
         }
     }
     let actual = service.groups()?;
-    if service.running()? != Some(core) || expected.iter().any(|(k, v)| actual.get(k) != Some(v)) {
+    if expected.iter().any(|(k, v)| actual.get(k) != Some(v)) {
         return Err("Не подтверждены процесс или выбор групп".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn check_provider_session(paths: &Paths) -> Result<()> {
+    let original = fs::read_to_string(paths.config_yaml()).map_err(|e| e.to_string())?;
+    if !smoke_profile(paths) && !approved_for_tun(&original) {
+        return Err("Обновление MeowZ недоступно до допуска профиля к TUN".into());
+    }
+    runtime_service(paths).map(|_| ())
+}
+
+pub(crate) fn update_profile(
+    paths: &Paths,
+    yaml: &str,
+    raw: Option<&str>,
+    files: Vec<(std::path::PathBuf, String)>,
+) -> Result<()> {
+    runtime_service(paths)?;
+    let home = paths.cfg_dir.join("meowz");
+    let active = fs::read_to_string(home.join("config.yaml")).map_err(|e| e.to_string())?;
+    let candidate = meowz::adapt(yaml)?;
+    let rules_changed = rules_only_reload(&active, &candidate)?;
+    let source = home.join("sub.txt");
+    let config = home.join("config.yaml");
+    if rules_changed
+        && raw.is_some_and(|new| fs::read_to_string(&source).as_deref().ok() != Some(new))
+    {
+        return Err("Одновременное изменение правил и подписки MeowZ пока недоступно".into());
+    }
+    let mut service = MacService(paths);
+    if service.running()? != Some(Core::MeowZ) {
+        return Err(
+            "Для проверки выбора серверов при обновлении запустите управляемый MeowZ".into(),
+        );
+    }
+    let _staged = prepare(
+        paths,
+        &candidate,
+        &Core::MeowZ.binary(paths),
+        raw,
+        Duration::from_secs(15),
+    )?;
+    if rules_changed {
+        return reload_rules(
+            &mut service,
+            &config,
+            &candidate,
+            || {
+                api_request(
+                    paths,
+                    "PUT",
+                    "/configs?force=true",
+                    Some(&json!({"path":config})),
+                    5,
+                )
+                .map(|_| ())
+            },
+            || save_config(paths, files),
+        );
+    }
+    let Some(raw) = raw else {
+        return save_config(paths, files);
+    };
+    check_provider_update(&active, &candidate)?;
+    refresh_subscription(
+        &mut service,
+        &home.join("sub.txt"),
+        raw,
+        || api_request(paths, "PUT", "/providers/proxies/sub", None, 5).map(|_| ()),
+        || save_config(paths, files),
+    )
+}
+
+fn rules_only_reload(active: &str, candidate: &str) -> Result<bool> {
+    let parse = |yaml: &str| {
+        serde_yaml_ng::from_str::<serde_yaml_ng::Mapping>(yaml)
+            .map_err(|_| "Некорректный профиль MeowZ".to_string())
+    };
+    let mut before = parse(active)?;
+    let mut after = parse(candidate)?;
+    let old_rules = before.remove("rules");
+    let new_rules = after.remove("rules");
+    if before != after
+        || !new_rules
+            .as_ref()
+            .is_some_and(serde_yaml_ng::Value::is_sequence)
+    {
+        return Err(
+            "MeowZ пока поддерживает полную перезагрузку только при изменении списка rules".into(),
+        );
+    }
+    Ok(old_rules != new_rules)
+}
+
+fn reload_rules(
+    service: &mut impl Service,
+    path: &Path,
+    candidate: &str,
+    mut reload: impl FnMut() -> Result<()>,
+    commit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let selected = service.groups()?;
+    replace_profile_file(
+        path,
+        candidate,
+        "конфигурация",
+        &mut || {
+            reload()?;
+            restore_groups(service, &selected)
+        },
+        commit,
+    )
+}
+
+fn refresh_subscription(
+    service: &mut impl Service,
+    path: &Path,
+    raw: &str,
+    mut reload: impl FnMut() -> Result<()>,
+    commit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let selected = service.groups()?;
+    replace_subscription(
+        path,
+        raw,
+        &mut || {
+            reload()?;
+            restore_groups(service, &selected)
+        },
+        commit,
+    )
+}
+
+fn check_provider_update(active: &str, candidate: &str) -> Result<()> {
+    let parse = |yaml: &str| {
+        serde_yaml_ng::from_str::<serde_yaml_ng::Value>(yaml)
+            .map_err(|_| "Некорректный профиль MeowZ".to_string())
+    };
+    let active = parse(active)?;
+    let candidate = parse(candidate)?;
+    if active != candidate {
+        return Err(
+            "Обновление меняет конфигурацию MeowZ. Полная перезагрузка пока недоступна".into(),
+        );
+    }
+    let sub = &candidate["proxy-providers"]["sub"];
+    if sub["type"] != "file" || sub["path"] != "./sub.txt" {
+        return Err("Отсутствует файловый провайдер sub".into());
+    }
+    Ok(())
+}
+
+fn replace_subscription(
+    path: &Path,
+    raw: &str,
+    refresh: &mut impl FnMut() -> Result<()>,
+    commit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    replace_profile_file(path, raw, "подписка", refresh, commit)
+}
+
+fn replace_profile_file(
+    path: &Path,
+    raw: &str,
+    subject: &str,
+    refresh: &mut impl FnMut() -> Result<()>,
+    commit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let previous = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    if previous == raw {
+        return commit();
+    }
+    write_utf8_file(path, raw).map_err(|e| e.to_string())?;
+    if let Err(cause) = refresh().and_then(|_| commit()) {
+        let rollback = write_utf8_file(path, &previous)
+            .map_err(|e| e.to_string())
+            .and_then(|_| refresh());
+        return match rollback {
+            Ok(()) => Err(format!("{cause}. Прежняя {subject} восстановлена")),
+            Err(error) => Err(format!("{cause}. Откат не завершён: {error}")),
+        };
     }
     Ok(())
 }
@@ -345,8 +751,18 @@ fn handover(
         };
     }
     if saved {
-        if let Err(e) = fs::remove_dir_all(backup) {
-            eprintln!("Не удалось удалить прежний каталог MeowZ: {e}");
+        // The rollback path must be free for the next handover even if a
+        // root-owned runtime artifact prevents unprivileged deletion.
+        let retired = PrivateDir::new(&paths.cfg_dir).and_then(|dir| {
+            let previous = dir.0.join("meowz.previous");
+            fs::rename(&backup, &previous)?;
+            if let Err(error) = fs::remove_dir_all(&previous) {
+                eprintln!("Не удалось удалить {}: {error}", previous.display());
+            }
+            Ok(())
+        });
+        if let Err(error) = retired {
+            eprintln!("Не удалось освободить {}: {error}", backup.display());
         }
     }
     Ok(())
@@ -415,6 +831,20 @@ fn launchctl(action: &str, args: &[&str]) -> Result<()> {
     }
 }
 
+fn stop_job(job: &str) -> Result<()> {
+    // Bootstrap can leave a registered job without a PID.
+    if Command::new("/bin/launchctl")
+        .args(["print", job])
+        .output()
+        .map_err(|e| e.to_string())?
+        .status
+        .success()
+    {
+        launchctl("bootout", &[job])?;
+    }
+    Ok(())
+}
+
 impl Service for MacService<'_> {
     fn running(&self) -> Result<Option<Core>> {
         match (process(Core::Mihomo)?, process(Core::MeowZ)?) {
@@ -427,22 +857,16 @@ impl Service for MacService<'_> {
 
     fn stop(&mut self, core: Core) -> Result<()> {
         match core {
+            #[cfg(feature = "macos-host-smoke")]
+            Core::Mihomo if smoke_profile(self.0) => stop_job(SMOKE_MIHOMO_JOB)?,
             Core::Mihomo => {
                 if !super::mac_mihomo_service(false, self.0) && process(core)? {
                     return Err("Не удалось остановить mihomo".into());
                 }
             }
             Core::MeowZ => {
-                // A failed bootstrap can leave a registered job without a PID.
-                if Command::new("/bin/launchctl")
-                    .args(["print", JOB])
-                    .output()
-                    .map_err(|e| e.to_string())?
-                    .status
-                    .success()
-                {
-                    launchctl("bootout", &[JOB])?;
-                }
+                let (_, job) = runtime_service(self.0)?;
+                stop_job(job)?;
             }
         }
         for _ in 0..100 {
@@ -456,12 +880,26 @@ impl Service for MacService<'_> {
 
     fn start(&mut self, core: Core) -> Result<()> {
         match core {
+            #[cfg(feature = "macos-host-smoke")]
+            Core::Mihomo if smoke_profile(self.0) => {
+                launchctl("bootstrap", &["system", SMOKE_MIHOMO_PLIST])?;
+            }
             Core::Mihomo => {
                 if !super::mac_mihomo_service(true, self.0) {
                     return Err("Не удалось запустить mihomo".into());
                 }
             }
-            Core::MeowZ => launchctl("bootstrap", &["system", PLIST])?,
+            Core::MeowZ => {
+                let (plist, _) = runtime_service(self.0)?;
+                launchctl("bootstrap", &["system", plist])?;
+            }
+        }
+        #[cfg(feature = "macos-vm-handover")]
+        if core == Core::MeowZ
+            && std::env::var("MIHOMO_VM_FAIL_READY").as_deref() == Ok("1")
+            && disposable_vm_trial()
+        {
+            return Err("VM trial: injected MeowZ readiness failure".into());
         }
         if !wait_for_api(self.0) || self.running()? != Some(core) {
             return Err(format!("{} не подтвердил готовность API", core.name()));

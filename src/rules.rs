@@ -290,11 +290,14 @@ pub fn cmd_rule(paths: &Paths, args: &[String]) -> i32 {
                 eprintln!("Ошибка записи {}: {e}", rf.display());
                 return 1;
             }
-            println!("Правило удалено");
             if let Err(e) = update_cfg(paths, None, None, None) {
                 eprintln!("{e}");
+                if let Err(restore) = write_utf8_file(&rf, &content) {
+                    eprintln!("Не удалось вернуть прежние правила: {restore}");
+                }
                 return 1;
             }
+            println!("Правило удалено");
             if is_mihomo_running() && !reload_mihomo(paths, mihomo_ram_mb()) {
                 return 1;
             }
@@ -302,21 +305,29 @@ pub fn cmd_rule(paths: &Paths, args: &[String]) -> i32 {
         }
         "edit" => {
             let _ = paths.ensure_cfg_dir();
-            if !rf.exists() {
+            let before = fs::read_to_string(&rf).ok();
+            if before.is_none() && !rf.exists() {
                 let _ = write_utf8_file(&rf, "");
             }
-            let before = fs::read(&rf).ok();
             #[cfg(target_os = "windows")]
             let editor = env::var("EDITOR").unwrap_or_else(|_| "notepad.exe".to_string());
             #[cfg(not(target_os = "windows"))]
             let editor = env::var("EDITOR").unwrap_or_else(|_| "nano".to_string());
 
             let _ = Command::new(&editor).arg(&rf).status();
-            let after = fs::read(&rf).ok();
+            let after = fs::read_to_string(&rf).ok();
             if before != after {
                 println!("Применяю изменения из {}...", rf.display());
                 if let Err(e) = update_cfg(paths, None, None, None) {
                     eprintln!("{e}");
+                    let restore = match before {
+                        Some(old) => write_utf8_file(&rf, &old),
+                        None if rf.exists() => fs::remove_file(&rf),
+                        None => Ok(()),
+                    };
+                    if let Err(restore) = restore {
+                        eprintln!("Не удалось вернуть прежние правила: {restore}");
+                    }
                     return 1;
                 }
                 if is_mihomo_running() && !reload_mihomo(paths, mihomo_ram_mb()) {
