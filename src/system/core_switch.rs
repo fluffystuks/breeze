@@ -16,6 +16,51 @@ type Groups = BTreeMap<String, Option<String>>;
 const PLIST: &str = "/Library/PrivilegedHelperTools/mihomo-lite/meowz.plist";
 const JOB: &str = "system/io.mihomo-lite.meowz";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CoreInfo {
+    pub managed: Result<Core>,
+    pub preferred: Result<Core>,
+    pub installed: bool,
+}
+
+impl CoreInfo {
+    pub fn read(paths: &Paths) -> Self {
+        Self {
+            managed: managed(paths),
+            preferred: Core::preference(paths).map_err(|e| e.to_string()),
+            installed: Core::MeowZ.binary(paths).is_file(),
+        }
+    }
+
+    pub fn running(&self, observed: Option<Core>) -> Result<Option<Core>> {
+        let expected = self.managed.clone()?;
+        if let Some(core) = observed {
+            if core != expected {
+                return Err(format!(
+                    "Обнаружен процесс {}. Клиент настроен на {}.",
+                    core.name(),
+                    expected.name()
+                ));
+            }
+        }
+        Ok(observed)
+    }
+
+    pub fn summary(&self) -> String {
+        let name = |value: &Result<Core>| {
+            value
+                .as_ref()
+                .map(|core| core.name())
+                .unwrap_or("ошибка чтения")
+        };
+        format!(
+            "Ядро клиента: {} | Предпочтение: {}",
+            name(&self.managed),
+            name(&self.preferred)
+        )
+    }
+}
+
 pub(crate) fn managed(paths: &Paths) -> Result<Core> {
     match fs::read_to_string(paths.cfg_dir.join("managed-core.txt")) {
         Ok(s) => Core::parse(s.trim()).ok_or_else(|| "Некорректный managed-core.txt".into()),

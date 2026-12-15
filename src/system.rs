@@ -153,9 +153,9 @@ fn mac_memory(pid: i32) -> Option<String> {
     parse_top_memory(&String::from_utf8_lossy(&out.stdout), pid)
 }
 
-fn memory_label() -> String {
+fn memory_label(_core: Core) -> String {
     #[cfg(unix)]
-    if let Some((_pid, rss)) = process_memory(Core::Mihomo) {
+    if let Some((_pid, rss)) = process_memory(_core) {
         #[cfg(target_os = "macos")]
         if let Some(footprint) = mac_memory(_pid) {
             return format!(" | Память macOS: {footprint} | RSS: {rss:.1} МиБ");
@@ -459,15 +459,29 @@ pub fn cmd_status(paths: &Paths, measure: bool) -> i32 {
     let preset = get_preset(paths);
     let saved_mode = get_mode(paths);
 
-    if !is_mihomo_running() {
+    #[cfg(target_os = "macos")]
+    let active = {
+        let info = core_switch::CoreInfo::read(paths);
+        println!("{}", info.summary());
+        match core_switch::observed(paths).and_then(|process| info.running(process)) {
+            Ok(core) => core,
+            Err(e) => {
+                eprintln!("Не удалось подтвердить состояние VPN. {e}");
+                return 1;
+            }
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let active = is_mihomo_running().then_some(Core::Mihomo);
+    let Some(core) = active else {
         println!("Статус: ВЫКЛЮЧЕН");
         println!("Пресет: {preset} | Режим: {saved_mode}");
         show_update_hint(paths);
         return 0;
-    }
+    };
 
-    let ram_str = memory_label();
-    println!("Статус: ВКЛЮЧЁН (mihomo){ram_str}");
+    let ram_str = memory_label(core);
+    println!("Статус: ВКЛЮЧЁН ({}){ram_str}", core.name());
 
     let mode = match api_get(paths, "/configs", 2) {
         Ok(cfg) => {
@@ -524,27 +538,53 @@ pub fn cmd_doctor(paths: &Paths) -> i32 {
 
     println!("=== mihomo-lite doctor (v{VERSION}) ===");
     println!("Конфиг-директория: {}", paths.cfg_dir.display());
-    match Core::preference(paths) {
-        Ok(Core::Mihomo) => {}
-        Ok(Core::MeowZ) => println!("[WARN] В core.txt выбран MeowZ, клиент пока управляет только mihomo."),
-        Err(e) => println!("[WARN] Ошибка чтения core.txt ({e}). Используется mihomo."),
-    }
-    if is_mihomo_running() {
-        let ram = memory_label();
-        println!("[OK] Процесс: mihomo запущен{ram}");
+    #[cfg(target_os = "macos")]
+    let (core, active) = {
+        let info = core_switch::CoreInfo::read(paths);
+        println!("{}", info.summary());
+        if let Err(e) = info.preferred.as_ref() {
+            println!("[WARN] Ошибка чтения core.txt ({e})");
+        }
+        if info.preferred == Ok(Core::MeowZ) || info.installed {
+            let state = if info.installed { "найден" } else { "не установлен" };
+            println!("MeowZ: {state} ({})", Core::MeowZ.binary(paths).display());
+            if info.preferred != info.managed {
+                println!("[WARN] Выбор ядра не применён. Для MeowZ ещё идёт проверка TUN.");
+            }
+        }
+        let process = core_switch::observed(paths).and_then(|process| info.running(process));
+        match (info.managed, process) {
+            (Ok(core), Ok(active)) => (core, active),
+            (Err(e), _) | (_, Err(e)) => {
+                println!("[FAIL] {e}");
+                return 1;
+            }
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (core, active) = (Core::Mihomo, is_mihomo_running().then_some(Core::Mihomo));
+    let name = core.name();
+    if let Some(running) = active {
+        let ram = memory_label(running);
+        println!("[OK] Процесс: {} запущен{ram}", running.name());
     } else {
-        println!("[FAIL] Процесс mihomo не запущен (выполните: vpn on)");
+        println!("[FAIL] Процесс {name} не запущен (выполните: vpn on)");
     }
 
-    let binary = Core::Mihomo.binary(paths);
+    let home = match core {
+        Core::Mihomo => paths.cfg_dir.clone(),
+        Core::MeowZ => paths.cfg_dir.join("meowz"),
+    };
+    let config = home.join("config.yaml");
+    let binary = core.binary(paths);
     if !binary.exists() {
-        println!("[FAIL] Ядро mihomo не найдено: {}", binary.display());
-    } else if paths.config_yaml().exists() {
+        println!("[FAIL] Ядро {name} не найдено: {}", binary.display());
+    } else if config.exists() {
         let valid = Command::new(&binary)
             .args(["-t", "-f"])
-            .arg(paths.config_yaml())
+            .arg(&config)
             .arg("-d")
-            .arg(&paths.cfg_dir)
+            .arg(&home)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -553,19 +593,19 @@ pub fn cmd_doctor(paths: &Paths) -> i32 {
         if valid {
             println!(
                 "[OK] Конфиг валиден ({} | пресет: {preset})",
-                paths.config_yaml().display()
+                config.display()
             );
         } else {
-            println!("[FAIL] Ошибка в конфиге: {}", paths.config_yaml().display());
+            println!("[FAIL] Ошибка в конфиге: {}", config.display());
         }
     } else {
         println!(
             "[FAIL] Конфиг не найден: {} (выполните: vpn add <URL>)",
-            paths.config_yaml().display()
+            config.display()
         );
     }
 
-    if is_mihomo_running() {
+    if active.is_some() {
         match api_get(paths, "/version", 2) {
             Ok(v) => {
                 let ver = v.get("version").and_then(|x| x.as_str()).unwrap_or("ok");
@@ -574,7 +614,7 @@ pub fn cmd_doctor(paths: &Paths) -> i32 {
                 } else {
                     "защищён токеном"
                 };
-                println!("[OK] API {API_BASE} отвечает (mihomo {ver}, {auth_state})");
+                println!("[OK] API {API_BASE} отвечает ({name} {ver}, {auth_state})");
                 if let Ok(cfg) = api_get(paths, "/configs", 3) {
                     let tun_on = cfg
                         .get("tun")
