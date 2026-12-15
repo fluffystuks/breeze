@@ -1,3 +1,5 @@
+pub(crate) mod meowz;
+
 use std::env;
 use std::fs;
 #[cfg(not(windows))]
@@ -113,16 +115,31 @@ fn detect_device_headers() -> (String, &'static str, String, &'static str) {
     }
 }
 
-fn fetch_subscription(url: &str, timeout_secs: u64) -> Result<(String, bool), String> {
+fn fetch_subscription(url: &str, timeout_secs: u64, local_fixture: bool) -> Result<(String, bool), String> {
     let start = Instant::now();
     let remaining = || Duration::from_secs(timeout_secs).checked_sub(start.elapsed())
         .filter(|t| !t.is_zero()).ok_or("Истекло время загрузки подписки");
-    let agent = ureq::AgentBuilder::new()
-        .https_only(true)
+    let mut builder = ureq::AgentBuilder::new().https_only(!local_fixture);
+    if local_fixture {
+        builder = builder.redirects(0).try_proxy_from_env(false);
+    }
+    let agent = builder
         .timeout_connect(Duration::from_secs(timeout_secs.min(5)))
         .timeout_read(Duration::from_secs(timeout_secs))
         .timeout_write(Duration::from_secs(timeout_secs))
         .build();
+
+    if local_fixture {
+        let response = agent.get(url).timeout(remaining()?).call()
+            .map_err(|e| format!("Локальная подписка: {e}"))?;
+        if response.status() == 200 {
+            let body = response.into_string().map_err(|e| e.to_string())?;
+            if is_clash_yaml(&body) {
+                return Ok((body, true));
+            }
+        }
+        return Err("Локальная подписка должна вернуть Clash YAML с HTTP 200".into());
+    }
 
     let (hwid, dev_os, ver_os, model) = detect_device_headers();
     let first = agent
@@ -445,7 +462,24 @@ pub fn inject_custom_rules(yaml: &str, custom_rules_text: &str) -> String {
     out
 }
 
-fn save_config(paths: &Paths, files: Vec<(PathBuf, String)>) -> Result<(), String> {
+fn build_profile(
+    clash_yaml: Option<&str>,
+    mode: &str,
+    secret: &str,
+    preset: &str,
+    custom_rules: Option<&str>,
+) -> Result<String, String> {
+    let yaml = match clash_yaml {
+        Some(raw) => transform_clash_yaml(raw, mode, secret, preset)?,
+        None => build_v2ray_config(mode, secret, preset),
+    };
+    Ok(match custom_rules {
+        Some(rules) => inject_custom_rules(&yaml, rules),
+        None => yaml,
+    })
+}
+
+pub(crate) fn save_config(paths: &Paths, files: Vec<(PathBuf, String)>) -> Result<(), String> {
     let dir = crate::paths::PrivateDir::new(&paths.cfg_dir).map_err(|e| e.to_string())?;
     let mut staged = Vec::new();
     for (i, (dest, body)) in files.into_iter().enumerate() {
@@ -481,12 +515,29 @@ fn save_config(paths: &Paths, files: Vec<(PathBuf, String)>) -> Result<(), Strin
     Ok(())
 }
 
+pub(crate) fn update_lock(paths: &Paths) -> Result<fs::File, String> {
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(paths.cfg_dir.join("update.lock")).map_err(|e| e.to_string())?;
+    lock.try_lock().map_err(|e| format!("Не удалось заблокировать обновление: {e}"))?;
+    Ok(lock)
+}
+
 pub fn update_cfg(
     paths: &Paths,
     new_url: Option<&str>,
     new_preset: Option<&str>,
     timeout_override: Option<u64>,
 ) -> Result<(), String> {
+    update_cfg_inner(paths, new_url, new_preset, timeout_override).map(|_| ())
+}
+
+// True when the active provider was already refreshed through the MeowZ API.
+fn update_cfg_inner(
+    paths: &Paths,
+    new_url: Option<&str>,
+    new_preset: Option<&str>,
+    timeout_override: Option<u64>,
+) -> Result<bool, String> {
     paths
         .ensure_cfg_dir()
         .map_err(|e| format!("Не удалось создать {}: {e}", paths.cfg_dir.display()))?;
@@ -510,13 +561,24 @@ pub fn update_cfg(
     if url.contains('\n') || url.contains('\r') {
         return Err("Ошибка: ссылка должна занимать одну строку".into());
     }
-    if !url.starts_with("https://") {
+    #[cfg(target_os = "macos")]
+    let local_fixture = crate::system::core_switch::smoke_profile(paths)
+        && url.strip_prefix("http://127.0.0.1:")
+            .and_then(|rest| rest.strip_suffix("/subscription"))
+            .is_some_and(|port| port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p > 0));
+    #[cfg(not(target_os = "macos"))]
+    let local_fixture = false;
+    if !local_fixture && !url.starts_with("https://") {
         return Err("Ошибка: подписка требует HTTPS. Укажите HTTPS-ссылку через vpn add".into());
     }
 
-    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
-        .open(paths.cfg_dir.join("update.lock")).map_err(|e| e.to_string())?;
-    lock.try_lock().map_err(|e| format!("Не удалось заблокировать обновление: {e}"))?;
+    let _lock = update_lock(paths)?;
+    #[cfg(target_os = "macos")]
+    let managed_meowz = crate::system::core_switch::managed(paths)? == crate::core::Core::MeowZ;
+    #[cfg(target_os = "macos")]
+    if managed_meowz {
+        crate::system::core_switch::check_provider_session(paths)?;
+    }
     let api_secret = ensure_secret(paths).map_err(|e| format!("Ошибка секрета API: {e}"))?;
     let timeout = timeout_override
         .or_else(|| env::var("VPN_UPDATE_TIMEOUT").ok().and_then(|v| v.parse().ok()))
@@ -529,24 +591,53 @@ pub fn update_cfg(
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let source = url.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(fetch_subscription(&source, timeout));
+            let _ = tx.send(fetch_subscription(&source, timeout, local_fixture));
         });
         rx.recv_timeout(Duration::from_secs(timeout))
             .map_err(|_| "Истекло время загрузки подписки")??
     } else {
-        fetch_subscription(&url, timeout)?
+        fetch_subscription(&url, timeout, local_fixture)?
     };
 
-    let mut cfg_yaml = if is_clash {
-        transform_clash_yaml(&raw_body, &saved_mode, &api_secret, &preset)?
-    } else {
+    // The smoke fixture supplies a YAML file provider instead of URI links.
+    let file_fixture = local_fixture && raw_body.starts_with("proxies:\n") && !raw_body.contains("proxy-groups:");
+    let is_clash = is_clash && !file_fixture;
+    if file_fixture {
+        println!("Обновляю тестовый файловый провайдер sub");
+    } else if !is_clash {
         println!("Обнаружена V2Ray/base64 подписка — собираю конфиг (пресет: {preset})...");
-        build_v2ray_config(&saved_mode, &api_secret, &preset)
-    };
-
-    if let Ok(custom_text) = fs::read_to_string(paths.custom_rules()) {
-        cfg_yaml = inject_custom_rules(&cfg_yaml, &custom_text);
     }
+    let custom = fs::read_to_string(paths.custom_rules()).ok();
+    let cfg_yaml = build_profile(
+        is_clash.then_some(raw_body.as_str()), &saved_mode, &api_secret, &preset, custom.as_deref(),
+    )?;
+    let cfg_yaml = if file_fixture {
+        format!(r#"mixed-port: 7890
+allow-lan: false
+bind-address: 127.0.0.1
+external-controller: 127.0.0.1:9090
+secret: "{api_secret}"
+mode: rule
+tun: {{enable: true, stack: system, auto-route: true}}
+dns: {{enable: false}}
+proxy-providers:
+  sub:
+    type: file
+    path: ./sub.txt
+proxy-groups:
+  - {{name: Smoke, type: select, use: [sub]}}
+rules:
+  - IP-CIDR,192.0.2.1/32,Smoke,no-resolve
+  - MATCH,REJECT
+"#)
+    } else if local_fixture {
+        cfg_yaml.lines()
+            .filter(|line| !line.starts_with("external-ui:") && !line.starts_with("external-ui-url:"))
+            .map(|line| format!("{line}\n"))
+            .collect()
+    } else {
+        cfg_yaml
+    };
 
     // Validate via mihomo -t in temp directory
     let work = crate::paths::PrivateDir::new(&env::temp_dir())
@@ -615,17 +706,39 @@ pub fn update_cfg(
         return Err("Проверка не прошла! Старый конфиг и ссылка сохранены.".into());
     }
 
+    // Both update and on use this path. A preview must never replace mihomo's YAML.
+    #[cfg(target_os = "macos")]
+    if !managed_meowz && matches!(crate::core::Core::preference(paths), Ok(crate::core::Core::MeowZ)) {
+        let remaining = timeout_override.map_or(Duration::from_secs(15), |seconds| {
+            Duration::from_secs(seconds).saturating_sub(started.elapsed())
+        });
+        if let Err(reason) = crate::system::core_switch::preview(
+            paths, &cfg_yaml, (!is_clash).then_some(raw_body.as_str()), remaining,
+        ) {
+            eprintln!("Не удалось подготовить профиль MeowZ ({reason}). Обновляется только mihomo.");
+        }
+    }
+
     let mut files = Vec::new();
     if paths.config_yaml().try_exists().map_err(|e| e.to_string())? {
         let old = fs::read_to_string(paths.config_yaml()).map_err(|e| e.to_string())?;
         files.push((paths.cfg_dir.join("config.yaml.bak"), old));
     }
     if !is_clash {
-        files.push((paths.sub_txt(), raw_body));
+        files.push((paths.sub_txt(), raw_body.clone()));
     }
     files.push((paths.subscription_url(), format!("{url}\n")));
     if let Some(p) = new_preset.filter(|s| !s.is_empty()) {
         files.push((paths.preset_txt(), format!("{p}\n")));
+    }
+    #[cfg(target_os = "macos")]
+    if managed_meowz {
+        files.push((paths.config_yaml(), cfg_yaml.clone()));
+        crate::system::core_switch::update_profile(
+            paths, &cfg_yaml, (!is_clash).then_some(raw_body.as_str()), files,
+        )?;
+        println!("Профиль MeowZ обновлён");
+        return Ok(true);
     }
     files.push((paths.config_yaml(), cfg_yaml));
     save_config(paths, files)?;
@@ -637,7 +750,7 @@ pub fn update_cfg(
         );
     }
     println!("Конфиг обновлён успешно!");
-    Ok(())
+    Ok(false)
 }
 
 pub fn update_and_reload(
@@ -645,15 +758,23 @@ pub fn update_and_reload(
     new_url: Option<&str>,
     new_preset: Option<&str>,
 ) -> i32 {
-    if let Err(e) = update_cfg(paths, new_url, new_preset, None) {
-        eprintln!("{e}");
-        return 1;
+    match update_cfg_inner(paths, new_url, new_preset, None) {
+        Ok(true) => return 0,
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
     }
     if is_mihomo_running() && !reload_mihomo(paths, mihomo_ram_mb()) {
         return 1;
     }
     0
 }
+
+#[cfg(test)]
+#[path = "../experiments/meow/fixtures.rs"]
+mod meow_fixtures;
 
 #[cfg(test)]
 mod tests {

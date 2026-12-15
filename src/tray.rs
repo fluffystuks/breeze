@@ -46,16 +46,24 @@ mod native {
         api_get, api_request, last_delay, percent_encode, resolve_active_chain, resolve_group_name, tray_get,
     };
     use crate::config::update_and_reload;
+    #[cfg(target_os = "macos")]
+    use crate::{core::Core, system::core_switch::{self, CoreInfo}};
     use crate::paths::{Paths, VERSION};
     use crate::presets::save_mode;
     use crate::system::{
-        cmd_off, cmd_on, fetch_remote_version, is_mihomo_running, is_update_check_enabled,
+        cmd_off, cmd_on, fetch_remote_version, is_update_check_enabled,
         is_version_greater, now_unix_secs, open_web_ui, read_update_state,
         set_update_check_enabled, write_update_state, UpdateState,
     };
 
     #[derive(Debug, Clone, PartialEq)]
     struct TrayState {
+        #[cfg(target_os = "macos")]
+        cores: Option<CoreInfo>,
+        #[cfg(target_os = "macos")]
+        core_error: Option<String>,
+        #[cfg(target_os = "macos")]
+        process_error: Option<String>,
         running: bool,
         api_ok: bool,
         mode: String,
@@ -70,6 +78,12 @@ mod native {
     impl Default for TrayState {
         fn default() -> Self {
             Self {
+                #[cfg(target_os = "macos")]
+                cores: None,
+                #[cfg(target_os = "macos")]
+                core_error: None,
+                #[cfg(target_os = "macos")]
+                process_error: None,
                 running: false,
                 api_ok: false,
                 mode: "off".to_string(),
@@ -92,6 +106,10 @@ mod native {
 
     impl TrayState {
         fn indicator(&self) -> (Indicator, String) {
+            #[cfg(target_os = "macos")]
+            if let Some(e) = &self.process_error {
+                return (Indicator::Paused, format!("mihomo-lite: {e}"));
+            }
             if !self.running {
                 (Indicator::Off, "mihomo-lite: Выключен".into())
             } else if !self.api_ok {
@@ -252,18 +270,40 @@ mod native {
     }
 
     fn fetch_state(paths: &Paths, update: &str) -> TrayState {
-        read_state(paths, update, tray_get(paths, "/configs"))
+        poll(paths, update, None).expect("a full poll always returns state")
     }
 
-    fn read_state(paths: &Paths, update: &str, config: Option<Mode>) -> TrayState {
+    fn poll(paths: &Paths, update: &str, previous: Option<&TrayState>) -> Option<TrayState> {
         let mut st = TrayState {
+            #[cfg(target_os = "macos")]
+            cores: Some(CoreInfo::read(paths)),
             available_update: update.to_string(),
             ..TrayState::default()
         };
-        let Some(config) = config else {
-            st.running = is_mihomo_running();
-            return st;
+        #[cfg(target_os = "macos")]
+        if let Some(info) = &st.cores {
+            match core_switch::observed(paths).and_then(|process| info.running(process)) {
+                Ok(Some(_)) => st.running = true,
+                Ok(None) => return Some(st),
+                Err(e) => {
+                    st.process_error = Some(e);
+                    return Some(st);
+                }
+            }
+        }
+        let Some(config) = tray_get::<Mode>(paths, "/configs") else {
+            #[cfg(windows)]
+            { st.running = crate::system::is_mihomo_running(); }
+            return Some(st);
         };
+        #[cfg(target_os = "macos")]
+        let previous = previous.filter(|old| old.cores == st.cores && old.core_error.is_none());
+        if let Some(old) = previous.filter(|old| can_reuse_nodes(old, &config.mode, update)) {
+            let path = format!("/proxies/{}", percent_encode(&old.group));
+            if tray_get::<Selection>(paths, &path).is_some_and(|s| s.now == old.current) {
+                return None;
+            }
+        }
         st.running = true;
         st.api_ok = true;
         st.mode = config.mode.to_lowercase();
@@ -298,18 +338,7 @@ mod native {
             }
         }
 
-        st
-    }
-
-    fn poll(paths: &Paths, previous: &TrayState, update: &str, full: bool) -> Option<TrayState> {
-        let config = tray_get::<Mode>(paths, "/configs");
-        if !full && config.as_ref().is_some_and(|cfg| can_reuse_nodes(previous, &cfg.mode, update)) {
-            let path = format!("/proxies/{}", percent_encode(&previous.group));
-            if tray_get::<Selection>(paths, &path).is_some_and(|s| s.now == previous.current) {
-                return None;
-            }
-        }
-        Some(read_state(paths, update, config))
+        Some(st)
     }
 
     fn check_update_if_due(paths: &Paths, manual: bool) -> String {
@@ -346,8 +375,74 @@ mod native {
         String::new()
     }
 
+    #[cfg(target_os = "macos")]
+    fn append_cores(menu: &Menu, state: &TrayState) {
+        let Some(info) = &state.cores else { return };
+        let name = info.managed.as_ref().map(|core| core.name()).unwrap_or("ошибка чтения");
+        let choices = Submenu::new(format!("Ядро клиента ({name})"), true);
+        let _ = choices.append(&MenuItem::with_id("core_hint", "Предпочтение без переключения VPN", false, None));
+        for (core, label) in [(Core::Mihomo, "mihomo"), (Core::MeowZ, "MeowZ (экспериментально)")] {
+            let checked = info.preferred == Ok(core);
+            let _ = choices.append(&CheckMenuItem::with_id(
+                format!("core:{}", core.name()), label, info.managed.is_ok() && !checked, checked, None,
+            ));
+        }
+        let note = if let Some(error) = &state.core_error {
+            error.as_str()
+        } else if info.managed.is_err() {
+            "Ошибка чтения managed-core.txt"
+        } else if info.preferred.is_err() {
+            "Ошибка чтения core.txt — выберите ядро"
+        } else if !info.installed {
+            "MeowZ не установлен"
+        } else {
+            "Активация MeowZ в TUN пока недоступна"
+        };
+        let _ = choices.append(&MenuItem::with_id("core_note", note, false, None));
+        let _ = menu.append(&choices);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn select_core(paths: &Paths, id: &str) -> Result<(), String> {
+        let core = Core::parse(id).ok_or("Неизвестное ядро")?;
+        core_switch::select(paths, core)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tray_and_cli_share_preference_without_changing_the_managed_core() {
+        let dir = crate::paths::PrivateDir::new(&std::env::temp_dir()).unwrap();
+        let paths = Paths { cfg_dir: dir.0.clone(), mihomo_bin: dir.0.join("mihomo") };
+        let initial = CoreInfo::read(&paths);
+        assert!(select_core(&paths, "invalid").is_err());
+        assert_eq!(CoreInfo::read(&paths), initial);
+        select_core(&paths, "meowz").unwrap();
+        let selected = CoreInfo::read(&paths);
+        assert_ne!(selected, initial);
+        assert_eq!(selected.preferred, Ok(Core::MeowZ));
+        assert_eq!(selected.managed, Ok(Core::Mihomo));
+        assert_eq!(selected.summary(), "Ядро клиента: mihomo | Предпочтение: meowz");
+        assert_eq!(selected.running(None), Ok(None));
+        assert_eq!(selected.running(Some(Core::Mihomo)), Ok(Some(Core::Mihomo)));
+        assert!(selected.running(Some(Core::MeowZ)).is_err());
+        let lock = crate::config::update_lock(&paths).unwrap();
+        assert!(select_core(&paths, "mihomo").is_err());
+        assert_eq!(CoreInfo::read(&paths), selected);
+        drop(lock);
+        Core::Mihomo.save_preference(&paths).unwrap();
+        assert_eq!(CoreInfo::read(&paths), initial);
+    }
+
     fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool) -> Menu {
         let menu = Menu::new();
+
+        #[cfg(target_os = "macos")]
+        if let Some(error) = &st.process_error {
+            let _ = menu.append(&MenuItem::with_id("hdr", error, false, None));
+            append_cores(&menu, st);
+            let _ = menu.append(&MenuItem::with_id("quit", "Закрыть иконку", true, None));
+            return menu;
+        }
 
         let status_label = if !st.running {
             "○ VPN: Выключен".to_string()
@@ -373,6 +468,9 @@ mod native {
         } else {
             let _ = menu.append(&MenuItem::with_id("mode:direct", "⏸ Пауза (Direct)", true, None));
         }
+
+        #[cfg(target_os = "macos")]
+        append_cores(&menu, st);
 
         if st.running && !st.group.is_empty() && !st.nodes.is_empty() {
             let srv_menu = Submenu::new(format!("Сменить сервер ({})", st.group), true);
@@ -510,7 +608,7 @@ mod native {
                         ..(*previous).clone()
                     })
                 } else {
-                    poll(&poll_paths, &previous, &update, ticks % 5 == 0)
+                    poll(&poll_paths, &update, (ticks % 5 != 0).then_some(previous.as_ref()))
                 };
                 if let Some(next) = next.filter(|next| next != previous.as_ref()) {
                     if poll_proxy.send_event(UserEvent::Polled(previous, next)).is_err() {
@@ -567,6 +665,16 @@ mod native {
                         let act_upd = last_state.available_update.clone();
 
                         thread::spawn(move || {
+                            #[cfg(target_os = "macos")]
+                            if let Some(id) = action_id.strip_prefix("core:") {
+                                let result = select_core(&act_paths, id);
+                                let mut fresh = fetch_state(&act_paths, &act_upd);
+                                if let Err(e) = result {
+                                    fresh.core_error = Some(format!("Выбор не сохранён: {e}"));
+                                }
+                                let _ = act_proxy.send_event(UserEvent::StateUpdated(fresh));
+                                return;
+                            }
                             if action_id == "vpn_on" {
                                 cmd_on(&act_paths, false);
                             } else if action_id == "vpn_off" {

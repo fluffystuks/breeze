@@ -1,6 +1,7 @@
 mod api;
 mod completions;
 mod config;
+mod core;
 mod paths;
 mod presets;
 mod rules;
@@ -23,7 +24,7 @@ use crate::presets::{get_preset, save_mode, save_preset};
 use crate::rules::cmd_rule;
 use crate::system::{
     cmd_autostart, cmd_autoupdate, cmd_doctor, cmd_off, cmd_on, cmd_restart, cmd_status, cmd_tray,
-    cmd_uninstall, cmd_update_check, cmd_upgrade, is_mihomo_running, open_web_ui, show_help,
+    cmd_uninstall, cmd_update_check, cmd_upgrade, managed_core_running, open_web_ui, show_help,
 };
 
 fn main() {
@@ -56,6 +57,7 @@ fn main() {
                 .any(|a| a == "--no-update" || a == "-n");
             cmd_on(&paths, no_update)
         }
+        "core" => core::cmd_core(&paths, &args[1..]),
         "off" => cmd_off(&paths),
         "restart" => cmd_restart(&paths),
         "status" => cmd_status(&paths, args.iter().skip(1).any(|a| a == "--ping")),
@@ -134,7 +136,14 @@ fn main() {
                 0
             }
             Some(m @ ("rule" | "global" | "direct")) => {
-                if is_mihomo_running() {
+                let running = match managed_core_running(&paths) {
+                    Ok(running) => running,
+                    Err(e) => {
+                        eprintln!("Не удалось подтвердить ядро для смены режима: {e}");
+                        process::exit(1);
+                    }
+                };
+                if running {
                     if let Err(e) = api_request(
                         &paths,
                         "PATCH",

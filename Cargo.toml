@@ -9,6 +9,10 @@ license = "MIT"
 name = "vpn"
 path = "src/main.rs"
 
+[features]
+macos-vm-handover = []
+macos-host-smoke = []
+
 [dependencies]
 ring = "0.17"
 ureq = { version = "2", default-features = false, features = ["tls", "json", "gzip"] }

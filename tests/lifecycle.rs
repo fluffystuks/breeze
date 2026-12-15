@@ -29,12 +29,26 @@ fn offline_start_and_service_failures() {
     assert!(!run(&["on"]).status.success());
     assert!(!dir.join("calls").exists());
     fs::write(dir.join("config.yaml"), "mode: rule").unwrap();
+    // A preference alone must never redirect a service operation.
+    fs::write(dir.join("core.txt"), "meowz\n").unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        stub("pgrep", r#"[ "$1" = -x ] && [ "$2" = meowz ]"#);
+        let blocked = run(&["on"]);
+        assert!(!blocked.status.success());
+        assert!(String::from_utf8_lossy(&blocked.stderr).contains("MeowZ уже запущен"));
+        assert!(!dir.join("calls").exists());
+        stub("pgrep", "exit 1");
+    }
     let result = run(&["on"]);
     assert!(result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("текущий конфиг"));
     assert_eq!(fs::read_to_string(dir.join("config.yaml")).unwrap(), "mode: rule");
     assert!(run(&["off"]).status.success());
-    assert_eq!(fs::read_to_string(dir.join("calls")).unwrap().lines().count(), 2);
+    let services = fs::read_to_string(dir.join("calls")).unwrap();
+    assert_eq!(services.lines().count(), 2);
+    assert!(services.lines().all(|line| line.contains("mihomo") && !line.contains("meowz")));
+    assert_eq!(fs::read_to_string(dir.join("core.txt")).unwrap(), "meowz\n");
     for mode in ["on", "off"] {
         assert!(run(&["autostart", mode]).status.success());
     }

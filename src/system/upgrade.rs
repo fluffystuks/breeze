@@ -219,6 +219,14 @@ fn switch_core(paths: &Paths, candidate: &std::path::Path, work: crate::paths::P
 pub fn upgrade_core(paths: &Paths) -> i32 {
     #[cfg(target_os = "macos")]
     {
+        match crate::system::core_switch::managed(paths) {
+            Ok(crate::core::Core::MeowZ) => {
+                eprintln!("Для MeowZ используйте experiments/meowz/install-macos.sh с проверенной сборкой.");
+                return 1;
+            }
+            Ok(crate::core::Core::Mihomo) => {}
+            Err(e) => { eprintln!("{e}"); return 1; }
+        }
         if paths.mihomo_bin != std::path::Path::new(crate::paths::MAC_CORE) {
             let status = Command::new("brew").args(["upgrade", "mihomo"]).status();
             return i32::from(!status.is_ok_and(|s| s.success()));
