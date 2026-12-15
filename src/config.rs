@@ -656,6 +656,10 @@ pub fn update_and_reload(
 }
 
 #[cfg(test)]
+#[path = "../experiments/meow/fixtures.rs"]
+mod meow_fixtures;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
