@@ -481,11 +481,22 @@ fn build_profile(
 
 pub(crate) fn save_config(paths: &Paths, files: Vec<(PathBuf, String)>) -> Result<(), String> {
     let dir = crate::paths::PrivateDir::new(&paths.cfg_dir).map_err(|e| e.to_string())?;
-    let mut staged = Vec::new();
+    let mut prepared = Vec::new();
     for (i, (dest, body)) in files.into_iter().enumerate() {
         let new = dir.0.join(format!("new-{i}"));
-        let old = dir.0.join(format!("old-{i}"));
         write_utf8_file(&new, &body).map_err(|e| format!("{}: {e}", dest.display()))?;
+        prepared.push((dest, new));
+    }
+    commit_files(dir, prepared)
+}
+
+pub(crate) fn commit_files(
+    dir: crate::paths::PrivateDir,
+    files: Vec<(PathBuf, PathBuf)>,
+) -> Result<(), String> {
+    let mut staged = Vec::new();
+    for (i, (dest, new)) in files.into_iter().enumerate() {
+        let old = dir.0.join(format!("old-{i}"));
         let backup = if dest.try_exists().map_err(|e| e.to_string())? {
             fs::copy(&dest, &old).map_err(|e| format!("{}: {e}", dest.display()))?;
             Some(old)
@@ -542,6 +553,7 @@ fn update_cfg_inner(
         .ensure_cfg_dir()
         .map_err(|e| format!("Не удалось создать {}: {e}", paths.cfg_dir.display()))?;
 
+    let _lock = update_lock(paths)?;
     let preset = new_preset
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
@@ -572,12 +584,9 @@ fn update_cfg_inner(
         return Err("Ошибка: подписка требует HTTPS. Укажите HTTPS-ссылку через vpn add".into());
     }
 
-    let _lock = update_lock(paths)?;
-    #[cfg(target_os = "macos")]
     let managed_meowz = crate::system::core_switch::managed(paths)? == crate::core::Core::MeowZ;
-    #[cfg(target_os = "macos")]
     if managed_meowz {
-        crate::system::core_switch::check_provider_session(paths)?;
+        crate::system::core_switch::check_provider_session(paths, &preset)?;
     }
     let api_secret = ensure_secret(paths).map_err(|e| format!("Ошибка секрета API: {e}"))?;
     let timeout = timeout_override
@@ -707,7 +716,6 @@ rules:
     }
 
     // Both update and on use this path. A preview must never replace mihomo's YAML.
-    #[cfg(target_os = "macos")]
     if !managed_meowz && matches!(crate::core::Core::preference(paths), Ok(crate::core::Core::MeowZ)) {
         let remaining = timeout_override.map_or(Duration::from_secs(15), |seconds| {
             Duration::from_secs(seconds).saturating_sub(started.elapsed())
@@ -731,7 +739,6 @@ rules:
     if let Some(p) = new_preset.filter(|s| !s.is_empty()) {
         files.push((paths.preset_txt(), format!("{p}\n")));
     }
-    #[cfg(target_os = "macos")]
     if managed_meowz {
         files.push((paths.config_yaml(), cfg_yaml.clone()));
         crate::system::core_switch::update_profile(
@@ -779,6 +786,23 @@ mod meow_fixtures;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_core_install_restores_wintun() {
+        let home = crate::paths::PrivateDir::new(&env::temp_dir()).unwrap();
+        let stage = crate::paths::PrivateDir::new(&home.0).unwrap();
+        let dll = home.0.join("wintun.dll");
+        let replacement = stage.0.join("wintun.dll");
+        fs::write(&dll, [0xff, 1]).unwrap();
+        fs::write(&replacement, [0xff, 2]).unwrap();
+        let files = vec![
+            (dll.clone(), replacement),
+            (home.0.join("meowz.exe"), stage.0.join("missing.exe")),
+        ];
+        assert!(commit_files(stage, files).is_err());
+        assert_eq!(fs::read(dll).unwrap(), [0xff, 1]);
+        assert!(!home.0.join("meowz.exe").exists());
+    }
 
     #[test]
     fn failed_commit_restores_subscription() {

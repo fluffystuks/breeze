@@ -87,6 +87,10 @@ pub fn spawn_tray_detached() -> io::Result<()> {
 
 pub fn cmd_tray(paths: &Paths, args: &[String]) -> i32 {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("on");
+    #[cfg(all(target_os = "linux", not(feature = "linux-tray")))]
+    if matches!(sub, "run" | "on") {
+        return crate::tray::run_tray(paths);
+    }
     match sub {
         "run" => crate::tray::run_tray(paths),
         "on" => {
@@ -232,7 +236,12 @@ pub fn cmd_tray(paths: &Paths, args: &[String]) -> i32 {
                 }
             }
 
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", feature = "linux-tray"))]
+            match linux_autostart(args.get(1).map(String::as_str).unwrap_or("status")) {
+                Ok(()) => 0,
+                Err(e) => { eprintln!("{e}"); 1 }
+            }
+            #[cfg(all(target_os = "linux", not(feature = "linux-tray")))]
             {
                 eprintln!("Автозапуск трея на Linux не поддерживается в headless-сборке");
                 1
@@ -265,5 +274,36 @@ mod tests {
         let header = u32::from_le_bytes(pe[60..64].try_into().unwrap()) as usize;
         assert_eq!(&pe[header + 92..header + 94], &2u16.to_le_bytes());
         assert!(!Command::new(launcher).status().unwrap().success());
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-tray"))]
+fn linux_autostart(action: &str) -> io::Result<()> {
+    use std::{fs, path::PathBuf};
+    let config = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::home_dir().map(|p| p.join(".config")))
+        .ok_or_else(|| io::Error::other("Нет каталога XDG"))?;
+    let dir = config.join("autostart");
+    let file = dir.join("mihomo-lite.desktop");
+    match action {
+        "on" => {
+            let exe = env::current_exe()?.into_os_string().into_string()
+                .map_err(|_| io::Error::other("Путь к vpn должен быть в UTF-8"))?;
+            if exe.contains(['\n', '\r']) {
+                return Err(io::Error::other("Перенос строки в пути к vpn"));
+            }
+            let quoted = exe.replace('\\', r"\\\\").replace('"', r#"\\""#)
+                .replace('$', r"\\$").replace('`', r"\\`").replace('%', "%%");
+            fs::create_dir_all(dir)?;
+            fs::write(file, format!("[Desktop Entry]\nType=Application\nName=mihomo-lite\nExec=\"{quoted}\" tray on\nTerminal=false\n"))
+        }
+        "off" if !file.try_exists()? => Ok(()),
+        "off" => fs::remove_file(file),
+        "status" => {
+            println!("Автозапуск трея: {}", if file.try_exists()? { "включён" } else { "выключен" });
+            Ok(())
+        }
+        _ => Err(io::Error::other("vpn tray autostart [on|off|status]")),
     }
 }

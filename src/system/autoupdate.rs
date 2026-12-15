@@ -9,7 +9,7 @@ use crate::paths::{read_trimmed, write_utf8_file, Paths};
 #[cfg(windows)]
 use crate::windows::install_launcher;
 
-pub(super) const MAX_HOURS: u64 = if cfg!(windows) { 23 } else { 168 };
+pub(super) const MAX_HOURS: u64 = 168;
 
 #[derive(Debug, PartialEq)]
 enum AutoUpdate {
@@ -145,11 +145,22 @@ fn disable_subscription_updates() -> io::Result<()> {
 
 #[cfg(target_os = "windows")]
 fn enable_subscription_updates(paths: &Paths, exe: &std::path::Path, hours: u64) -> io::Result<()> {
+    use base64::Engine;
+
     let launcher = install_launcher(paths)?;
-    update_scheduler_command(Command::new("schtasks.exe").args([
-        "/Create", "/F", "/SC", "HOURLY", "/MO", &hours.to_string(),
-        "/TN", "mihomo-lite-autoupdate", "/TR", &format!(r#""{}" update "{}""#, launcher.display(), exe.display()),
-    ]))
+    let script = include_str!("../../windows/autoupdate.ps1");
+    let encoded = base64::engine::general_purpose::STANDARD
+        .encode(script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+    let output = crate::windows::hidden("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+        .env("MIHOMO_LAUNCHER", launcher)
+        .env("MIHOMO_CLIENT", exe)
+        .env("MIHOMO_UPDATE_HOURS", hours.to_string())
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -253,9 +264,9 @@ mod tests {
     }
 
     #[test]
-    fn enforces_platform_limits_in_both_forms() {
-        let max = if cfg!(windows) { 23 } else { 168 };
-        for hours in [1, max] {
+    fn enforces_weekly_limit_in_both_forms() {
+        let max = 168;
+        for hours in [1, 23, 24, 25, 167, max] {
             let text = hours.to_string();
             assert_eq!(parse(&[&text]), Ok(AutoUpdate::On(hours)));
             assert_eq!(parse(&["on", &text]), Ok(AutoUpdate::On(hours)));

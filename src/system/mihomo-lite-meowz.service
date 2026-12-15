@@ -1,0 +1,19 @@
+# Installed by mihomo-lite
+[Unit]
+Description=MeowZ for mihomo-lite
+After=network-online.target
+Wants=network-online.target
+Conflicts=mihomo.service
+ConditionPathIsExecutable=/usr/local/bin/meowz
+ConditionPathExists=/etc/mihomo/meowz/config.yaml
+
+[Service]
+Type=simple
+WorkingDirectory=/etc/mihomo/meowz
+ExecStart=/usr/local/bin/meowz -d /etc/mihomo/meowz -f /etc/mihomo/meowz/config.yaml
+Restart=on-failure
+RestartSec=3
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

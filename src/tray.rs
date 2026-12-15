@@ -1,12 +1,12 @@
 use crate::paths::Paths;
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", windows, feature = "linux-tray")))]
 pub fn run_tray(_paths: &Paths) -> i32 {
-    eprintln!("Системный трей поддерживается на macOS и Windows.");
+    eprintln!("Для системного трея на Linux нужна сборка с --features linux-tray.");
     1
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", windows, feature = "linux-tray"))]
 pub fn run_tray(paths: &Paths) -> i32 {
     // Older Run entries launch "vpn.exe tray run" directly in a console.
     #[cfg(windows)]
@@ -27,7 +27,7 @@ pub fn run_tray(paths: &Paths) -> i32 {
     native::run(paths.clone())
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", windows, feature = "linux-tray"))]
 mod native {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
@@ -46,7 +46,6 @@ mod native {
         api_get, api_request, last_delay, percent_encode, resolve_active_chain, resolve_group_name, tray_get,
     };
     use crate::config::update_and_reload;
-    #[cfg(target_os = "macos")]
     use crate::{core::Core, system::core_switch::{self, CoreInfo}};
     use crate::paths::{Paths, VERSION};
     use crate::presets::save_mode;
@@ -58,12 +57,10 @@ mod native {
 
     #[derive(Debug, Clone, PartialEq)]
     struct TrayState {
-        #[cfg(target_os = "macos")]
         cores: Option<CoreInfo>,
-        #[cfg(target_os = "macos")]
         core_error: Option<String>,
-        #[cfg(target_os = "macos")]
         process_error: Option<String>,
+        tun_enabled: Option<bool>,
         running: bool,
         api_ok: bool,
         mode: String,
@@ -78,12 +75,10 @@ mod native {
     impl Default for TrayState {
         fn default() -> Self {
             Self {
-                #[cfg(target_os = "macos")]
                 cores: None,
-                #[cfg(target_os = "macos")]
                 core_error: None,
-                #[cfg(target_os = "macos")]
                 process_error: None,
+                tun_enabled: None,
                 running: false,
                 api_ok: false,
                 mode: "off".to_string(),
@@ -106,7 +101,6 @@ mod native {
 
     impl TrayState {
         fn indicator(&self) -> (Indicator, String) {
-            #[cfg(target_os = "macos")]
             if let Some(e) = &self.process_error {
                 return (Indicator::Paused, format!("mihomo-lite: {e}"));
             }
@@ -224,6 +218,12 @@ mod native {
     #[derive(serde::Deserialize)]
     struct Mode {
         mode: String,
+        tun: Option<TunConfig>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct TunConfig {
+        enable: Option<bool>,
     }
 
     #[derive(serde::Deserialize)]
@@ -275,12 +275,10 @@ mod native {
 
     fn poll(paths: &Paths, update: &str, previous: Option<&TrayState>) -> Option<TrayState> {
         let mut st = TrayState {
-            #[cfg(target_os = "macos")]
             cores: Some(CoreInfo::read(paths)),
             available_update: update.to_string(),
             ..TrayState::default()
         };
-        #[cfg(target_os = "macos")]
         if let Some(info) = &st.cores {
             match core_switch::observed(paths).and_then(|process| info.running(process)) {
                 Ok(Some(_)) => st.running = true,
@@ -292,12 +290,16 @@ mod native {
             }
         }
         let Some(config) = tray_get::<Mode>(paths, "/configs") else {
-            #[cfg(windows)]
-            { st.running = crate::system::is_mihomo_running(); }
             return Some(st);
         };
-        #[cfg(target_os = "macos")]
-        let previous = previous.filter(|old| old.cores == st.cores && old.core_error.is_none());
+        let previous = {
+            st.tun_enabled = config.tun.and_then(|tun| tun.enable);
+            previous.filter(|old| {
+                old.cores == st.cores
+                    && old.core_error.is_none()
+                    && old.tun_enabled == st.tun_enabled
+            })
+        };
         if let Some(old) = previous.filter(|old| can_reuse_nodes(old, &config.mode, update)) {
             let path = format!("/proxies/{}", percent_encode(&old.group));
             if tray_get::<Selection>(paths, &path).is_some_and(|s| s.now == old.current) {
@@ -375,16 +377,24 @@ mod native {
         String::new()
     }
 
-    #[cfg(target_os = "macos")]
     fn append_cores(menu: &Menu, state: &TrayState) {
         let Some(info) = &state.cores else { return };
         let name = info.managed.as_ref().map(|core| core.name()).unwrap_or("ошибка чтения");
         let choices = Submenu::new(format!("Ядро клиента ({name})"), true);
-        let _ = choices.append(&MenuItem::with_id("core_hint", "Предпочтение без переключения VPN", false, None));
         for (core, label) in [(Core::Mihomo, "mihomo"), (Core::MeowZ, "MeowZ (экспериментально)")] {
             let checked = info.preferred == Ok(core);
             let _ = choices.append(&CheckMenuItem::with_id(
-                format!("core:{}", core.name()), label, info.managed.is_ok() && !checked, checked, None,
+                format!("core:{}", core.name()), label, info.managed.is_ok() && (!checked || info.managed != Ok(core)), checked, None,
+            ));
+        }
+        if !info.installed {
+            let label = if cfg!(windows) {
+                "Установить MeowZ 1.4.1 и Wintun"
+            } else {
+                "Установить MeowZ 1.4.1"
+            };
+            let _ = choices.append(&MenuItem::with_id(
+                "core:install", label, true, None,
             ));
         }
         let note = if let Some(error) = &state.core_error {
@@ -393,22 +403,42 @@ mod native {
             "Ошибка чтения managed-core.txt"
         } else if info.preferred.is_err() {
             "Ошибка чтения core.txt — выберите ядро"
+        } else if info.managed == Ok(Core::MeowZ) {
+            match (state.running, state.tun_enabled) {
+                (_, Some(true)) => "MeowZ: TUN включён",
+                (_, Some(false)) => "MeowZ: TUN выключен",
+                (true, None) => "MeowZ запущен. Статус TUN неизвестен",
+                (false, None) if state.process_error.is_some() => "Статус MeowZ неизвестен",
+                (false, None) => "Выбран MeowZ. VPN выключен",
+            }
         } else if !info.installed {
             "MeowZ не установлен"
         } else {
-            "Активация MeowZ в TUN пока недоступна"
+            "MeowZ с TUN доступен для smart-ru-lite"
         };
         let _ = choices.append(&MenuItem::with_id("core_note", note, false, None));
         let _ = menu.append(&choices);
     }
 
-    #[cfg(target_os = "macos")]
     fn select_core(paths: &Paths, id: &str) -> Result<(), String> {
+        if id == "install" {
+            return crate::system::install_official_meowz(paths);
+        }
         let core = Core::parse(id).ok_or("Неизвестное ядро")?;
         core_switch::select(paths, core)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
+    #[test]
+    fn tray_install_rejects_non_service_directory_without_switching() {
+        let dir = crate::paths::PrivateDir::new(&std::env::temp_dir()).unwrap();
+        let paths = Paths { cfg_dir: dir.0.clone(), mihomo_bin: dir.0.join("mihomo") };
+        let initial = CoreInfo::read(&paths);
+        let error = select_core(&paths, "install").unwrap_err();
+        assert!(error.contains("системной службе"), "{error}");
+        assert_eq!(CoreInfo::read(&paths), initial);
+    }
+
     #[test]
     fn tray_and_cli_share_preference_without_changing_the_managed_core() {
         let dir = crate::paths::PrivateDir::new(&std::env::temp_dir()).unwrap();
@@ -436,7 +466,6 @@ mod native {
     fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool) -> Menu {
         let menu = Menu::new();
 
-        #[cfg(target_os = "macos")]
         if let Some(error) = &st.process_error {
             let _ = menu.append(&MenuItem::with_id("hdr", error, false, None));
             append_cores(&menu, st);
@@ -469,7 +498,6 @@ mod native {
             let _ = menu.append(&MenuItem::with_id("mode:direct", "⏸ Пауза (Direct)", true, None));
         }
 
-        #[cfg(target_os = "macos")]
         append_cores(&menu, st);
 
         if st.running && !st.group.is_empty() && !st.nodes.is_empty() {
@@ -665,12 +693,11 @@ mod native {
                         let act_upd = last_state.available_update.clone();
 
                         thread::spawn(move || {
-                            #[cfg(target_os = "macos")]
                             if let Some(id) = action_id.strip_prefix("core:") {
                                 let result = select_core(&act_paths, id);
                                 let mut fresh = fetch_state(&act_paths, &act_upd);
                                 if let Err(e) = result {
-                                    fresh.core_error = Some(format!("Выбор не сохранён: {e}"));
+                                    fresh.core_error = Some(e);
                                 }
                                 let _ = act_proxy.send_event(UserEvent::StateUpdated(fresh));
                                 return;
@@ -708,12 +735,15 @@ mod native {
                                 let _ = act_proxy.send_event(UserEvent::StateUpdated(fresh));
                                 return;
                             } else if action_id == "upgrade_client" {
-                                #[cfg(windows)]
+                                #[cfg(any(windows, target_os = "linux"))]
                                 if let Ok(exe) = std::env::current_exe() {
                                     // The updater stops the tray before replacing vpn.exe.
+                                    #[cfg(target_os = "linux")]
+                                    let _ = std::process::Command::new(exe).env("MIHOMO_TRAY_UPGRADE", "1").args(["upgrade", "client"]).spawn();
+                                    #[cfg(windows)]
                                     let _ = crate::windows::hidden(exe).args(["upgrade", "client"]).spawn();
                                 }
-                                #[cfg(not(windows))]
+                                #[cfg(target_os = "macos")]
                                 let _ = crate::system::upgrade_client(&act_paths);
                                 return;
                             }

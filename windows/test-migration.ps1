@@ -43,3 +43,13 @@ if ($update.Execute -ne $env:MIHOMO_LAUNCHER -or $update.Arguments -ne ('update 
 if ($state.Tray -ne ('"{0}" tray "{1}"' -f $env:MIHOMO_LAUNCHER, $env:MIHOMO_CLIENT)) { throw 'Wrong tray command' }
 & $migrate
 if ($state.Writes -ne 3) { throw 'Repeated migration changed existing entries' }
+
+# The selected core and its profile must survive a launcher repair.
+$env:MIHOMO_CORE = "$env:MIHOMO_CONFIG_DIR\meowz.exe"
+$env:MIHOMO_CONFIG_DIR = "$env:MIHOMO_CONFIG_DIR\meowz"
+& $migrate
+$action = $state.Tasks['mihomo-lite-autostart'].Actions[0]
+if ($action.Arguments -ne ('core "{0}"' -f $env:MIHOMO_CORE) -or
+    $action.WorkingDirectory -ne $env:MIHOMO_CONFIG_DIR) { throw 'Wrong MeowZ profile' }
+& $migrate
+if ($state.Writes -ne 4) { throw 'MeowZ migration was not idempotent' }

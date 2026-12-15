@@ -33,7 +33,9 @@ impl Core {
                 return crate::system::core_switch::smoke_binary(paths).unwrap_or_else(|| {
                     PathBuf::from(crate::paths::MAC_CORE).with_file_name(self.name())
                 });
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "linux")]
+                return PathBuf::from("/usr/local/bin/meowz");
+                #[cfg(windows)]
                 paths
                     .cfg_dir
                     .join(self.name())
@@ -54,10 +56,10 @@ impl Core {
     }
 
     pub fn save_preference(self, paths: &Paths) -> io::Result<()> {
-        if self == Self::MeowZ && !cfg!(target_os = "macos") {
+        if self == Self::MeowZ && !cfg!(any(unix, all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "MeowZ доступен только на macOS",
+                "MeowZ доступен на Linux, macOS и Windows amd64/ARM64",
             ));
         }
         write_utf8_file(&paths.core_txt(), &format!("{}\n", self.name()))
@@ -82,10 +84,7 @@ pub fn cmd_core(paths: &Paths, args: &[String]) -> i32 {
                 eprintln!("Использование: vpn core [mihomo|meowz]");
                 return 1;
             };
-            #[cfg(target_os = "macos")]
             let result = crate::system::core_switch::select(paths, core);
-            #[cfg(not(target_os = "macos"))]
-            let result = core.save_preference(paths).map_err(|e| e.to_string());
             if let Err(e) = result {
                 eprintln!("Не удалось выбрать ядро ({e}).");
                 return 1;
@@ -93,7 +92,6 @@ pub fn cmd_core(paths: &Paths, args: &[String]) -> i32 {
             core
         }
     };
-    #[cfg(target_os = "macos")]
     let managed = match crate::system::core_switch::managed(paths) {
         Ok(core) => core,
         Err(e) => {
@@ -101,18 +99,15 @@ pub fn cmd_core(paths: &Paths, args: &[String]) -> i32 {
             return 1;
         }
     };
-    #[cfg(not(target_os = "macos"))]
-    let managed = Core::Mihomo;
     println!("Ядро клиента: {}", managed.name());
     println!("Предпочтение: {}", choice.name());
-    #[cfg(target_os = "macos")]
     match crate::system::core_switch::observed(paths) {
         Ok(Some(core)) => println!("Обнаружен процесс: {}", core.name()),
         Ok(None) => println!("Процессы ядер не обнаружены."),
         Err(e) => eprintln!("Не удалось определить процесс ({e})."),
     }
     if choice == Core::MeowZ && managed != choice {
-        println!("Запуск MeowZ пока недоступен. Команда vpn on запускает mihomo.");
+        println!("Сохранено предпочтение MeowZ. Команда vpn on сейчас запускает mihomo.");
     }
     0
 }
@@ -145,7 +140,7 @@ mod tests {
         }
         Core::Mihomo.save_preference(&paths).unwrap();
         let result = Core::MeowZ.save_preference(&paths);
-        if cfg!(target_os = "macos") {
+        if cfg!(any(unix, all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))) {
             result.unwrap();
             assert_eq!(Core::preference(&paths).unwrap(), Core::MeowZ);
             Core::Mihomo.save_preference(&paths).unwrap();

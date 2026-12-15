@@ -56,16 +56,21 @@ def online():
 with http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandler) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{server.server_port}/dist"
+    develop = os.environ.get("GITHUB_REF") == "refs/heads/develop"
     if windows:
         source = Path("windows/install.ps1").read_text(encoding="utf-8-sig")
         source = source.replace("https://github.com/fluffystuks/mihomo-lite/releases/latest/download", url)
+        source = source.replace("https://github.com/fluffystuks/mihomo-lite/releases/download/develop", url)
         script = Path(os.environ["RUNNER_TEMP"]) / "setup.ps1"
         script.write_text(source, encoding="utf-8-sig")
         install = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script]
     else:
         source = Path("install.sh").read_text()
         source = source.replace("https://github.com/$GITHUB_REPO/releases/latest/download", url)
-        install = ["bash", "-c", source]
+        source = source.replace("https://github.com/$GITHUB_REPO/releases/download/develop", url)
+        install = ["bash", "-c", source, "install.sh"]
+    if develop:
+        install.append("-Develop" if windows else "--develop")
     run(*install)
     assert hashlib.sha256(vpn.read_bytes()).hexdigest() == digest
     run(vpn, "version")
@@ -83,6 +88,9 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPReq
         old.mkdir()
         for folder in ["src", "windows"]:
             shutil.copytree(folder, old / folder)
+        if mac:
+            (old / "experiments/meowz").mkdir(parents=True)
+            shutil.copy("experiments/meowz/install-macos.sh", old / "experiments/meowz")
         for file in ["Cargo.lock", "build.rs"]:
             shutil.copy(file, old)
         version = Path("VERSION").read_text().strip()
@@ -123,6 +131,17 @@ wait_for(lambda: not online())
 for feature in ["autostart", "autoupdate"]:
     run(vpn, feature, "on")
     run(vpn, feature, "status")
+    if feature == "autoupdate":
+        for hours in (24, 25, 168):
+            run(vpn, feature, "on", str(hours))
+            assert (cfg / "autoupdate.hours").read_text().strip() == str(hours)
+            if windows:
+                run("powershell.exe", "-NoProfile", "-Command",
+                    "$ErrorActionPreference = 'Stop'; "
+                    "$job = Get-ScheduledTask -TaskName mihomo-lite-autoupdate; "
+                    "$repeat = $job.Triggers[0].Repetition; "
+                    f"if ([Xml.XmlConvert]::ToTimeSpan($repeat.Interval).TotalHours -ne {hours} "
+                    "-or $repeat.Duration) { throw 'Incorrect repetition' }")
     run(vpn, feature, "off")
 run(vpn, "uninstall", input=b"y\n")
 wait_for(lambda: not cfg.exists() and not vpn.exists())

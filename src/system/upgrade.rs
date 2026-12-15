@@ -17,16 +17,16 @@ fn release_asset_name() -> &'static str {
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     { "mihomo-lite-darwin-amd64" }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    { "mihomo-lite-linux-amd64" }
+    { if cfg!(feature = "linux-tray") { "mihomo-lite-linux-amd64-tray" } else { "mihomo-lite-linux-amd64" } }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    { "mihomo-lite-linux-arm64" }
+    { if cfg!(feature = "linux-tray") { "mihomo-lite-linux-arm64-tray" } else { "mihomo-lite-linux-arm64" } }
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     { "mihomo-lite-windows-amd64.exe" }
     #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
     { "mihomo-lite-windows-arm64.exe" }
 }
 
-fn verify_sha256(data: &[u8], expected: &str) -> Result<(), String> {
+pub(super) fn verify_sha256(data: &[u8], expected: &str) -> Result<(), String> {
     let digest = ring::digest::digest(&ring::digest::SHA256, data);
     let actual: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
     if data.is_empty() || !actual.eq_ignore_ascii_case(expected) {
@@ -161,7 +161,13 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
 
 fn install_binary(src: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
     #[cfg(unix)]
-    if !Command::new("sudo").args(["install", "-m", "755"]).arg(src).arg(dest)
+    let elevate = if cfg!(target_os = "linux") && env::var("MIHOMO_TRAY_UPGRADE").as_deref() == Ok("1") {
+        "pkexec"
+    } else {
+        "sudo"
+    };
+    #[cfg(unix)]
+    if !Command::new(elevate).args(["/usr/bin/install", "-m", "755"]).arg(src).arg(dest)
         .status().is_ok_and(|s| s.success()) {
         return Err(format!("Не удалось установить {}", dest.display()));
     }
@@ -216,7 +222,26 @@ fn switch_core(paths: &Paths, candidate: &std::path::Path, work: crate::paths::P
     Ok(())
 }
 
+pub(crate) fn install_official_meowz(paths: &Paths) -> Result<(), String> {
+    #[cfg(windows)]
+    { super::core_switch::windows_backend::install_meowz(paths) }
+    #[cfg(unix)]
+    { meowz::official(paths) }
+}
+
+fn install_meowz(paths: &Paths) -> i32 {
+    match install_official_meowz(paths) {
+        Ok(()) => 0,
+        Err(e) => { eprintln!("{e}"); 1 }
+    }
+}
+
 pub fn upgrade_core(paths: &Paths) -> i32 {
+    match super::core_switch::managed(paths) {
+        Ok(crate::core::Core::MeowZ) => return install_meowz(paths),
+        Ok(crate::core::Core::Mihomo) => {}
+        Err(e) => { eprintln!("{e}"); return 1; }
+    }
     #[cfg(target_os = "macos")]
     {
         match crate::system::core_switch::managed(paths) {
@@ -430,7 +455,28 @@ pub fn upgrade_core(paths: &Paths) -> i32 {
     }
 }
 
-pub fn cmd_upgrade(paths: &Paths, target: &str) -> i32 {
+pub(super) mod meowz;
+
+pub fn cmd_upgrade(paths: &Paths, args: &[String]) -> i32 {
+    let target = args.first().map(String::as_str).unwrap_or("");
+    if matches!(target, "meowz" | "core") && args.len() > 1 {
+        let [_, source, sha] = args else {
+            eprintln!("Использование: vpn upgrade meowz <файл|HTTPS-URL> <SHA256>");
+            return 1;
+        };
+        if target == "core" && !matches!(super::core_switch::managed(paths), Ok(crate::core::Core::MeowZ)) {
+            eprintln!("Для установки MeowZ используйте vpn upgrade meowz");
+            return 1;
+        }
+        return match meowz::install(paths, source, sha) {
+            Ok(()) => 0,
+            Err(e) => { eprintln!("{e}"); 1 }
+        };
+    }
+    if args.len() > 1 {
+        eprintln!("Использование: vpn upgrade [client|core|meowz]");
+        return 1;
+    }
     let mode = if target.is_empty() { "all" } else { target };
     match mode {
         "client" => match upgrade_client(paths) {
@@ -440,6 +486,7 @@ pub fn cmd_upgrade(paths: &Paths, target: &str) -> i32 {
                 1
             }
         },
+        "meowz" => install_meowz(paths),
         "core" => upgrade_core(paths),
         "all" => {
             let mut rc = 0;
@@ -447,13 +494,17 @@ pub fn cmd_upgrade(paths: &Paths, target: &str) -> i32 {
                 eprintln!("{e}");
                 rc = 1;
             }
+            if matches!(super::core_switch::managed(paths), Ok(crate::core::Core::MeowZ)) {
+                println!("Для установки официального MeowZ выполните vpn upgrade core");
+                return rc;
+            }
             if upgrade_core(paths) != 0 {
                 rc = 1;
             }
             rc
         }
         _ => {
-            eprintln!("Использование: vpn upgrade [client|core]");
+            eprintln!("Использование: vpn upgrade [client|core|meowz]");
             1
         }
     }

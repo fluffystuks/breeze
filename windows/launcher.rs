@@ -3,18 +3,82 @@
 use std::os::windows::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn AllocConsole() -> i32;
+    fn AttachConsole(pid: u32) -> i32;
+    fn GetConsoleWindow() -> isize;
+    fn GetConsoleProcessList(buffer: *mut u32, length: u32) -> u32;
+    fn SetConsoleCtrlHandler(handler: usize, ignore: i32) -> i32;
+    fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn ShowWindow(window: isize, command: i32) -> i32;
+}
+
+// MeowZ listens for Ctrl+C. Only signal its private console, never a user's shell.
+fn interrupt(pid: u32) -> bool {
+    let mut processes = [0u32; 2];
+    // SAFETY: this short-lived GUI helper has no console. The buffer holds two PIDs.
+    unsafe {
+        AttachConsole(pid) != 0
+            && GetConsoleProcessList(processes.as_mut_ptr(), 2) == 2
+            && processes.contains(&pid)
+            && processes.contains(&std::process::id())
+            && SetConsoleCtrlHandler(0, 1) != 0
+            && GenerateConsoleCtrlEvent(0, 0) != 0
+    }
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    let (Some(mode), Some(binary), None) = (args.next(), args.next(), args.next()) else {
+    let (Some(mode), Some(binary)) = (args.next(), args.next()) else {
         return ExitCode::FAILURE;
     };
+    if mode == "interrupt" {
+        let pid = binary.to_str().and_then(|value| value.parse::<u32>().ok());
+        return if args.next().is_none() && pid.is_some_and(interrupt) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    let meowz = (mode == "core" || mode == "core-config")
+        && std::path::Path::new(&binary)
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("meowz.exe"));
     let mut child = Command::new(binary);
-    if mode == "core" {
+    if mode == "core-config" {
+        let (Some(dir), Some(config), None) = (args.next(), args.next(), args.next()) else {
+            return ExitCode::FAILURE;
+        };
+        if !std::path::Path::new(&dir).is_absolute() || !std::path::Path::new(&config).is_absolute()
+        {
+            return ExitCode::FAILURE;
+        }
+        child
+            .env("GOGC", "50")
+            .env("GOMEMLIMIT", "64MiB")
+            .arg("-d")
+            .arg(dir)
+            .arg("-f")
+            .arg(config);
+    } else if args.next().is_some() {
+        return ExitCode::FAILURE;
+    } else if mode == "core" {
         // Task Scheduler sets the working directory to the configuration directory.
         let Ok(dir) = std::env::current_dir() else {
             return ExitCode::FAILURE;
         };
-        child.env("GOGC", "50").env("GOMEMLIMIT", "64MiB").arg("-d").arg(dir);
+        child
+            .env("GOGC", "50")
+            .env("GOMEMLIMIT", "64MiB")
+            .arg("-d")
+            .arg(&dir)
+            .arg("-f")
+            .arg(dir.join("config.yaml"));
     } else if mode == "tray" {
         child.args(["tray", "on"]);
     } else if mode == "update" {
@@ -23,8 +87,18 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     const CREATE_NO_WINDOW: u32 = 0x08000000;
+    if meowz {
+        // SAFETY: the launcher owns this console. Its child inherits it until shutdown.
+        unsafe {
+            if AllocConsole() == 0 {
+                return ExitCode::FAILURE;
+            }
+            ShowWindow(GetConsoleWindow(), 0);
+        }
+    } else {
+        child.creation_flags(CREATE_NO_WINDOW);
+    }
     child
-        .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

@@ -1,0 +1,354 @@
+use super::*;
+use crate::windows::{hidden, install_launcher};
+use base64::{engine::general_purpose::STANDARD, Engine};
+
+fn literal(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "''"))
+}
+
+fn absolute(path: &Path) -> Result<std::path::PathBuf> {
+    std::path::absolute(path).map_err(|e| e.to_string())
+}
+
+fn powershell(script: &str) -> Command {
+    let utf16: Vec<_> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut command = hidden("powershell.exe");
+    command.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-EncodedCommand",
+        &STANDARD.encode(utf16),
+    ]);
+    command
+}
+
+fn elevated(script: &str) -> Result<()> {
+    let utf16: Vec<_> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = STANDARD.encode(utf16);
+    let status = powershell(&format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -PassThru \
+           -ArgumentList '-NoProfile -NonInteractive -EncodedCommand {encoded}'; $p.WaitForExit(); exit $p.ExitCode"
+    ))
+    .status()
+    .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("Ошибка повышенного запуска ({status})"))
+    }
+}
+
+pub(in crate::system) fn check_native_pe(path: &Path) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let read_header = || -> io::Result<bool> {
+        let mut file = fs::File::open(path)?;
+        let mut dos = [0; 64];
+        file.read_exact(&mut dos)?;
+        let offset = u32::from_le_bytes(dos[60..64].try_into().unwrap());
+        file.seek(SeekFrom::Start(u64::from(offset)))?;
+        let mut pe = [0; 6];
+        file.read_exact(&mut pe)?;
+        let machine = if cfg!(target_arch = "aarch64") {
+            0xaa64
+        } else {
+            0x8664
+        };
+        Ok(dos.starts_with(b"MZ")
+            && &pe[..4] == b"PE\0\0"
+            && u16::from_le_bytes([pe[4], pe[5]]) == machine)
+    };
+    match read_header() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!(
+            "Архитектура PE не совпадает с клиентом: {}",
+            path.display()
+        )),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+const STARTUP_TASK: &str = "mihomo-lite-autostart";
+
+fn startup_registered() -> Result<bool> {
+    let status = powershell(&format!(
+        "$ErrorActionPreference = 'Stop'; if (Get-ScheduledTask -TaskPath '\\' | \
+         Where-Object TaskName -eq '{STARTUP_TASK}') {{ exit 2 }}"
+    ))
+    .status()
+    .map_err(|e| e.to_string())?;
+    match status.code() {
+        Some(0) => Ok(false),
+        Some(2) => Ok(true),
+        _ => Err("Не удалось проверить автозапуск Windows".into()),
+    }
+}
+
+pub(in crate::system) fn check_switch() -> Result<()> {
+    if startup_registered()? {
+        return Err("Перед переключением выполните vpn autostart off".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn autostart(paths: &Paths, sub: &str) -> Result<()> {
+    paths.ensure_cfg_dir().map_err(|e| e.to_string())?;
+    let _lock = update_lock(paths)?;
+    match sub {
+        "status" => {
+            let state = if startup_registered()? {
+                "включён"
+            } else {
+                "выключен"
+            };
+            println!("Автозапуск VPN: {state}");
+        }
+        "off" => {
+            if startup_registered()? {
+                elevated(&format!(
+                    "$ErrorActionPreference = 'Stop'; Unregister-ScheduledTask -TaskPath '\\' \
+                     -TaskName '{STARTUP_TASK}' -Confirm:$false"
+                ))?;
+                check_switch()?;
+            }
+            println!("Автозапуск VPN выключен");
+        }
+        "on" => {
+            let core = managed(paths)?;
+            let home = match core {
+                Core::Mihomo => paths.cfg_dir.clone(),
+                Core::MeowZ => {
+                    check_trial(paths)?;
+                    let home = paths.cfg_dir.join("meowz");
+                    validate(&core.binary(paths), &home, Duration::from_secs(15))?;
+                    home
+                }
+            };
+            let launcher = install_launcher(paths).map_err(|e| e.to_string())?;
+            let binary = absolute(&core.binary(paths))?;
+            let args = format!("core \"{}\"", binary.display()).replace('\'', "''");
+            elevated(&format!(
+                "$ErrorActionPreference = 'Stop'; \
+                 $a = New-ScheduledTaskAction -Execute {} -Argument '{args}' -WorkingDirectory {}; \
+                 $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name; \
+                 $t = New-ScheduledTaskTrigger -AtLogOn -User $user; $t.Delay = 'PT5S'; \
+                 $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero); \
+                 $p = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest; \
+                 Register-ScheduledTask -TaskName '{STARTUP_TASK}' -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null",
+                literal(&launcher), literal(&absolute(&home)?)
+            ))?;
+            if !startup_registered()? {
+                return Err("Не удалось подтвердить автозапуск VPN".into());
+            }
+            println!("Автозапуск VPN включён ({})", core.name());
+        }
+        _ => return Err("Использование: vpn autostart <on|off|status>".into()),
+    }
+    Ok(())
+}
+
+pub(in crate::system) fn check_architecture() -> Result<()> {
+    let native = if cfg!(target_arch = "aarch64") {
+        "ARM64"
+    } else {
+        "AMD64"
+    };
+    if std::env::var_os("PROCESSOR_ARCHITEW6432").is_some()
+        || std::env::var("PROCESSOR_ARCHITECTURE")
+            .is_ok_and(|arch| !arch.eq_ignore_ascii_case(native))
+    {
+        return Err("Для MeowZ нужен клиент под архитектуру Windows".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn install_meowz(paths: &Paths) -> Result<()> {
+    check_architecture()?;
+    paths.ensure_cfg_dir().map_err(|e| e.to_string())?;
+    let (arch, digest) = if cfg!(target_arch = "aarch64") {
+        (
+            "aarch64",
+            "83eea7a1fd5932d0974ac89c85ba0c6cc99fbe5b429e928f4bf0668e68d1a505",
+        )
+    } else {
+        (
+            "x86_64",
+            "26147733796408600f7a299a8007fd576d4b2fd4aa0fe2a5f06926a8ca81f907",
+        )
+    };
+    let folder = format!("meowz-v1.4.1-{arch}-pc-windows-msvc");
+    let url = format!("https://github.com/BryanHeBY/meowz/releases/download/v1.4.1/{folder}.zip");
+    let work = PrivateDir::new(&paths.cfg_dir).map_err(|e| e.to_string())?;
+    let archive = work.0.join("meowz.zip");
+    let data = crate::system::upgrade::meowz::artifact(&url, digest)?;
+    fs::write(&archive, data).map_err(|e| e.to_string())?;
+    let unpack = work.0.join("unpacked");
+    let status = powershell(&format!(
+        "$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath {} -DestinationPath {}",
+        literal(&archive),
+        literal(&unpack)
+    ))
+    .status()
+    .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err("Ошибка распаковки MeowZ".into());
+    }
+    let source = unpack.join(folder);
+    let binary = source.join("meowz.exe");
+    check_native_pe(&binary)?;
+    check_native_pe(&source.join("wintun.dll"))?;
+    let _lock = update_lock(paths)?;
+    if PlatformService(paths).running()? == Some(Core::MeowZ) {
+        return Err("Перед заменой MeowZ выполните vpn off".into());
+    }
+    let home = paths.cfg_dir.join("meowz");
+    if managed(paths)? == Core::MeowZ {
+        check_switch()?;
+        validate(&binary, &home, Duration::from_secs(15))?;
+    }
+    let files = ["LICENSE.wintun.txt", "wintun.dll", "meowz.exe"]
+        .into_iter()
+        .map(|name| (paths.cfg_dir.join(name), source.join(name)))
+        .collect();
+    crate::config::commit_files(work, files)?;
+    println!("Установлены MeowZ v1.4.1 и Wintun ({arch})");
+    Ok(())
+}
+
+pub(crate) fn check_trial(paths: &Paths) -> Result<()> {
+    check_architecture()?;
+    if !tun_enabled(paths, &get_preset(paths)) {
+        return Err("Пробный запуск MeowZ доступен для smart-ru-lite".into());
+    }
+    for path in [Core::MeowZ.binary(paths), paths.cfg_dir.join("wintun.dll")] {
+        check_native_pe(&path)?;
+    }
+    let status = powershell(
+        "$ErrorActionPreference = 'Stop'; \
+         if (Get-CimInstance Win32_Service | Where-Object { $_.PathName -match 'meowz[.]exe' }) { exit 3 }",
+    )
+    .status()
+    .map_err(|e| e.to_string())?;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(3) => Err("Для ручного запуска требуется удалить SCM-службу MeowZ".into()),
+        _ => Err("Не удалось проверить автозапуск и службы Windows".into()),
+    }
+}
+
+pub(crate) fn lifecycle(paths: &Paths, start: bool) -> Result<()> {
+    paths.ensure_cfg_dir().map_err(|e| e.to_string())?;
+    let _lock = update_lock(paths)?;
+    let core = managed(paths)?;
+    let mut service = PlatformService(paths);
+    let running = CoreInfo::read(paths).running(service.running()?)?;
+    match (start, running) {
+        (true, None) => {
+            if let Err(cause) = service.start(core) {
+                if let Err(error) = service.stop(core) {
+                    return Err(format!("{cause}. Не удалось остановить ядро: {error}"));
+                }
+                return Err(cause);
+            }
+            Ok(())
+        }
+        (false, Some(_)) => service.stop(core),
+        _ => Ok(()),
+    }
+}
+
+impl PlatformService<'_> {
+    pub(super) fn platform_running(&self) -> Result<Option<Core>> {
+        let output = powershell(
+            "$ErrorActionPreference = 'Stop'; (Get-Process mihomo,meowz -ErrorAction SilentlyContinue).ProcessName",
+        )
+        .output()
+        .map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err("Не удалось проверить процессы ядер Windows".into());
+        }
+        match String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            [] => Ok(None),
+            [name] if name.eq_ignore_ascii_case("mihomo") => Ok(Some(Core::Mihomo)),
+            [name] if name.eq_ignore_ascii_case("meowz") => Ok(Some(Core::MeowZ)),
+            _ => Err("Обнаружены несколько процессов ядер Windows".into()),
+        }
+    }
+
+    pub(super) fn platform_stop(&mut self, core: Core) -> Result<()> {
+        if self.running()? != Some(core) {
+            return Ok(());
+        }
+        let bin = literal(&absolute(&core.binary(self.0))?);
+        let stop = match core {
+            Core::Mihomo => "Stop-Process -InputObject $p[0] -Force".to_owned(),
+            Core::MeowZ => {
+                let launcher = install_launcher(self.0).map_err(|e| e.to_string())?;
+                format!(
+                    "$signal = Start-Process -FilePath {} -ArgumentList @('interrupt', $p[0].Id) -PassThru; \
+                     $signal.WaitForExit(); if ($signal.ExitCode -ne 0) {{ exit 4 }}",
+                    literal(&launcher)
+                )
+            }
+        };
+        elevated(&format!(
+            "$ErrorActionPreference = 'Stop'; \
+             $p = @(Get-Process {} -ErrorAction SilentlyContinue); \
+             if ($p.Count -eq 0) {{ exit 0 }}; \
+             if ($p.Count -ne 1 -or $p[0].Path -ne {bin}) {{ exit 2 }}; \
+             {stop}; \
+             if (!$p[0].WaitForExit(10000)) {{ exit 3 }}",
+            core.name(),
+        ))?;
+        if self.running()?.is_some() {
+            return Err("Процесс ядра остался после остановки".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn platform_start(&mut self, core: Core) -> Result<()> {
+        if core == Core::MeowZ {
+            check_trial(self.0)?;
+        }
+        let home = match core {
+            Core::Mihomo => self.0.cfg_dir.clone(),
+            Core::MeowZ => self.0.cfg_dir.join("meowz"),
+        };
+        let home = absolute(&home)?;
+        let config = home.join("config.yaml");
+        let binary = absolute(&core.binary(self.0))?;
+        if !config.is_file() || !binary.is_file() {
+            return Err(format!(
+                "Требуются {} и {}",
+                binary.display(),
+                config.display()
+            ));
+        }
+        let api = std::net::SocketAddr::from(([127, 0, 0, 1], 9090));
+        if std::net::TcpStream::connect_timeout(&api, Duration::from_millis(300)).is_ok() {
+            return Err("Порт API 127.0.0.1:9090 уже занят".into());
+        }
+        let launcher = install_launcher(self.0).map_err(|e| e.to_string())?;
+        elevated(&format!(
+            "$ErrorActionPreference = 'Stop'; \
+             if (Get-Process mihomo,meowz -ErrorAction SilentlyContinue) {{ exit 2 }}; \
+             $p = Start-Process -FilePath {} -WorkingDirectory {} -PassThru \
+                -ArgumentList ('core-config \"{{0}}\" \"{{1}}\" \"{{2}}\"' -f {}, {}, {}); \
+             $p.WaitForExit(); exit $p.ExitCode",
+            literal(&absolute(&launcher)?),
+            literal(&home),
+            literal(&binary),
+            literal(&home),
+            literal(&config),
+        ))?;
+        if !wait_for_api(self.0) || self.running()? != Some(core) {
+            return Err(format!("{} не подтвердил готовность API", core.name()));
+        }
+        Ok(())
+    }
+}

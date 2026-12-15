@@ -194,7 +194,7 @@ fn main() {
         "autoupdate" => cmd_autoupdate(&paths, &args[1..]),
         "update-check" => cmd_update_check(&paths, args.get(1).map(|s| s.as_str()).unwrap_or("")),
         "tray" => cmd_tray(&paths, &args[1..]),
-        "upgrade" => cmd_upgrade(&paths, args.get(1).map(|s| s.as_str()).unwrap_or("")),
+        "upgrade" => cmd_upgrade(&paths, &args[1..]),
         "uninstall" => cmd_uninstall(&paths),
         "completions" => cmd_completions(args.get(1).map(|s| s.as_str()).unwrap_or("")),
         "version" | "-v" | "--version" => {

@@ -28,17 +28,12 @@ fn core_selection_only_changes_preference() {
         assert_eq!(fs::read_to_string(&choice).unwrap(), "invalid");
     }
     let result = run(&["core", "meowz"]);
-    if cfg!(target_os = "macos") {
-        assert!(result.status.success());
-        assert!(String::from_utf8_lossy(&result.stdout).contains("пока недоступен"));
-        let status = run(&["core"]);
-        let text = String::from_utf8_lossy(&status.stdout);
-        assert!(text.contains("Ядро клиента: mihomo"));
-        assert!(text.contains("Предпочтение: meowz"));
-    } else {
-        assert!(!result.status.success());
-        assert_eq!(fs::read_to_string(&choice).unwrap(), "invalid");
-    }
+    assert!(result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("сейчас запускает mihomo"));
+    let status = run(&["core"]);
+    let text = String::from_utf8_lossy(&status.stdout);
+    assert!(text.contains("Ядро клиента: mihomo"));
+    assert!(text.contains("Предпочтение: meowz"));
     assert!(run(&["core", "mihomo"]).status.success());
     assert_eq!(fs::read_to_string(&choice).unwrap(), "mihomo\n");
     let mut files: Vec<_> = fs::read_dir(&dir)
@@ -46,14 +41,10 @@ fn core_selection_only_changes_preference() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     files.sort();
-    #[cfg(target_os = "macos")]
     assert_eq!(files, ["core.txt", "update.lock"]);
-    #[cfg(not(target_os = "macos"))]
-    assert_eq!(files, ["core.txt"]);
     fs::remove_dir_all(dir).unwrap();
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn incompatible_selection_preserves_files() {
     let dir = std::env::temp_dir().join(format!("vpn-adapter-{}", std::process::id()));
@@ -89,7 +80,7 @@ rules: [INVALID-RULE]";
     fs::remove_dir_all(dir).unwrap();
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[test]
 fn managed_meowz_cannot_trigger_mihomo_operations() {
     let dir = std::env::temp_dir().join(format!("vpn-managed-{}", std::process::id()));
@@ -103,7 +94,7 @@ fn managed_meowz_cannot_trigger_mihomo_operations() {
         (&["off"][..], "Каталог профиля"),
         (&["update"][..], "до допуска профиля"),
         (&["autostart", "on"][..], "Каталог профиля"),
-        (&["upgrade", "core"][..], "install-macos.sh"),
+        (&["upgrade", "core"][..], "Каталог профиля"),
         (&["rule", "apply"][..], "до допуска профиля"),
         (&["uninstall"][..], "Каталог профиля"),
     ] {
@@ -120,6 +111,24 @@ fn managed_meowz_cannot_trigger_mihomo_operations() {
         fs::read_to_string(dir.join("config.yaml")).unwrap(),
         "mode: rule\n"
     );
+    assert!(!dir.join("api.secret").exists());
+    fs::write(dir.join("preset.txt"), "smart-ru-lite\n").unwrap();
+    for (args, diagnostic) in [
+        (&["on", "--no-update"][..], "Каталог профиля"),
+        (&["restart"][..], "Каталог профиля"),
+        (&["update"][..], "Каталог профиля"),
+        (&["preset", "custom"][..], "до допуска профиля"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vpn"))
+            .env("MIHOMO_DIR", &dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(diagnostic), "{args:?}: {stderr}");
+    }
+    assert_eq!(fs::read_to_string(dir.join("preset.txt")).unwrap(), "smart-ru-lite\n");
     assert!(!dir.join("api.secret").exists());
     fs::remove_dir_all(dir).unwrap();
 }

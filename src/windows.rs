@@ -40,6 +40,11 @@ pub fn sync_launcher(paths: &Paths, force: bool) -> io::Result<()> {
         fs::remove_file(&marker)?;
     }
     let launcher = install_launcher(paths)?;
+    let core = crate::system::core_switch::managed(paths).map_err(io::Error::other)?;
+    let home = match core {
+        crate::core::Core::MeowZ => paths.cfg_dir.join("meowz"),
+        crate::core::Core::Mihomo => paths.cfg_dir.clone(),
+    };
     let script = include_str!("../windows/migrate.ps1");
     let encoded = base64::engine::general_purpose::STANDARD
         .encode(script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
@@ -47,8 +52,8 @@ pub fn sync_launcher(paths: &Paths, force: bool) -> io::Result<()> {
         .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
         .env("MIHOMO_LAUNCHER", launcher)
         .env("MIHOMO_CLIENT", env::current_exe()?)
-        .env("MIHOMO_CONFIG_DIR", std::path::absolute(&paths.cfg_dir)?)
-        .env("MIHOMO_CORE", std::path::absolute(&paths.mihomo_bin)?)
+        .env("MIHOMO_CONFIG_DIR", std::path::absolute(home)?)
+        .env("MIHOMO_CORE", std::path::absolute(core.binary(paths))?)
         .status()?;
     if !status.success() {
         return Err(io::Error::other("не удалось обновить настройки планировщика или трея"));

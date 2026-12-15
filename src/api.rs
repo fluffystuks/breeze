@@ -66,7 +66,7 @@ fn local_request(agent: &ureq::Agent, paths: &Paths, method: &str, path: &str) -
     req
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, feature = "linux-tray"))]
 pub fn tray_get<T: serde::de::DeserializeOwned>(paths: &Paths, path: &str) -> Option<T> {
     // Reuse connections, but always read the current controller secret.
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();

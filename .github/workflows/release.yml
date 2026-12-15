@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - develop
     tags:
       - "v*"
   workflow_dispatch:
@@ -76,6 +77,15 @@ jobs:
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
 
+      - name: Build Linux desktop client
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
+          cargo test --locked --features linux-tray
+          cargo build --locked --release --features linux-tray --target ${{ matrix.target }}
+          cp "target/${{ matrix.target }}/release/vpn" "dist/${{ matrix.asset }}-tray"
+
       - name: Exercise install, offline startup, crash recovery and uninstall
         if: matrix.os == 'ubuntu-latest' || matrix.os == 'windows-latest' || matrix.target == 'aarch64-apple-darwin'
         shell: bash
@@ -89,14 +99,17 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}*
 
   release:
     permissions:
       contents: write
     name: Publish GitHub Release
     needs: build
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: false
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -107,6 +120,9 @@ jobs:
           [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
           grep -Fx "version = \"$version\"" Cargo.toml
           tag="v$version"
+          if [[ "$GITHUB_REF" == refs/heads/develop ]]; then
+            tag=develop
+          fi
           if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "$tag" ]]; then
             exit 1
           fi
@@ -124,12 +140,34 @@ jobs:
           cd dist
           sha256sum mihomo-lite-* > SHA256SUMS.txt
 
+      - name: Check preview branch tip
+        if: github.ref == 'refs/heads/develop'
+        id: preview
+        run: |
+          head=$(git ls-remote origin refs/heads/develop | cut -f1)
+          [[ -n "$head" ]]
+          if [[ "$head" == "$GITHUB_SHA" ]]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Create Release
+        if: github.ref != 'refs/heads/develop' || steps.preview.outputs.current == 'true'
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
           tag_name: ${{ steps.channel.outputs.tag }}
-          overwrite_files: false
+          overwrite_files: ${{ github.ref == 'refs/heads/develop' }}
+          make_latest: ${{ github.ref != 'refs/heads/develop' }}
+          fail_on_unmatched_files: true
+          body: ${{ github.ref == 'refs/heads/develop' && format('Develop build from {0}', github.sha) || '' }}
           target_commitish: ${{ github.sha }}
-          prerelease: false
-          generate_release_notes: true
+          prerelease: ${{ github.ref == 'refs/heads/develop' }}
+          generate_release_notes: ${{ github.ref != 'refs/heads/develop' }}
+
+      - name: Move preview tag to the published commit
+        if: github.ref == 'refs/heads/develop' && steps.preview.outputs.current == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/develop" \
+            -f sha="$GITHUB_SHA" -F force=true --silent

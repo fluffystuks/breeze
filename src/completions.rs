@@ -1,5 +1,7 @@
 pub fn cmd_completions(shell: &str) -> i32 {
-    let cores = if cfg!(target_os = "macos") { "mihomo meowz" } else { "mihomo" };
+    let cores = if cfg!(any(unix, all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))) { "mihomo meowz" } else { "mihomo" };
+    let hours = "2 6 12 24 48 168";
+    let upgrades = "client core meowz";
     match shell.to_lowercase().as_str() {
         "zsh" => {
             println!(
@@ -21,13 +23,16 @@ _vpn_zsh_complete() {{
       preset) compadd -a presets ;;
       mode) compadd -a modes ;;
       rule|rules) compadd -a rules ;;
-      autostart|autoupdate|update-check) compadd -a toggles ;;
+      autoupdate) compadd on off status {hours} ;;
+      autostart|update-check) compadd -a toggles ;;
       tray) compadd on off status autostart ;;
-      upgrade) compadd client core ;;
+      upgrade) compadd {upgrades} ;;
       completions) compadd zsh bash powershell ;;
     esac
   elif [ "$CURRENT" -eq 4 ] && {{ [ "${{words[2]}}" = "rule" ] || [ "${{words[2]}}" = "rules" ]; }} && [ "${{words[3]}}" = "add" ]; then
     compadd direct vpn block ai yt tg ds games torrent
+  elif [ "$CURRENT" -eq 4 ] && [ "${{words[2]}}" = "autoupdate" ] && [ "${{words[3]}}" = "on" ]; then
+    compadd {hours}
   elif [ "$CURRENT" -eq 4 ] && [ "${{words[2]}}" = "tray" ] && [ "${{words[3]}}" = "autostart" ]; then
     compadd -a toggles
   fi
@@ -52,13 +57,16 @@ fi"#
       preset) COMPREPLY=($(compgen -W "smart-ru smart-ru-lite custom provider" -- "$cur")) ;;
       mode) COMPREPLY=($(compgen -W "rule global direct" -- "$cur")) ;;
       rule|rules) COMPREPLY=($(compgen -W "list add rm edit apply" -- "$cur")) ;;
-      autostart|autoupdate|update-check) COMPREPLY=($(compgen -W "on off status" -- "$cur")) ;;
+      autoupdate) COMPREPLY=($(compgen -W "on off status {hours}" -- "$cur")) ;;
+      autostart|update-check) COMPREPLY=($(compgen -W "on off status" -- "$cur")) ;;
       tray) COMPREPLY=($(compgen -W "on off status autostart" -- "$cur")) ;;
-      upgrade) COMPREPLY=($(compgen -W "client core" -- "$cur")) ;;
+      upgrade) COMPREPLY=($(compgen -W "{upgrades}" -- "$cur")) ;;
       completions) COMPREPLY=($(compgen -W "zsh bash powershell" -- "$cur")) ;;
     esac
   elif [ "$COMP_CWORD" -eq 3 ] && [ "${{COMP_WORDS[2]}}" = "add" ]; then
     COMPREPLY=($(compgen -W "direct vpn block ai yt tg ds games torrent" -- "$cur"))
+  elif [ "$COMP_CWORD" -eq 3 ] && [ "${{COMP_WORDS[1]}}" = "autoupdate" ] && [ "${{COMP_WORDS[2]}}" = "on" ]; then
+    COMPREPLY=($(compgen -W "{hours}" -- "$cur"))
   elif [ "$COMP_CWORD" -eq 3 ] && [ "${{COMP_WORDS[1]}}" = "tray" ] && [ "${{COMP_WORDS[2]}}" = "autostart" ]; then
     COMPREPLY=($(compgen -W "on off status" -- "$cur"))
   fi
@@ -87,15 +95,17 @@ complete -F _vpn_bash_complete vpn"#
       "rule"         {{ $list = @("list","add","rm","edit","apply") }}
       "rules"        {{ $list = @("list","add","rm","edit","apply") }}
       "autostart"    {{ $list = @("on","off","status") }}
-      "autoupdate"   {{ $list = @("on","off","status") }}
+      "autoupdate"   {{ $list = "on off status {hours}".Split(" ") }}
       "update-check" {{ $list = @("on","off","status") }}
       "tray"         {{ $list = @("on","off","status","autostart") }}
-      "upgrade"      {{ $list = @("client","core") }}
+      "upgrade"      {{ $list = "{upgrades}".Split(" ") }}
       "completions"  {{ $list = @("zsh","bash","powershell") }}
     }}
   }} elseif ($idx -eq 4) {{
     if ($tokens[1] -in @("rule","rules") -and $tokens[2] -eq "add") {{
       $list = @("direct","vpn","block","ai","yt","tg","ds","games","torrent")
+    }} elseif ($tokens[1] -eq "autoupdate" -and $tokens[2] -eq "on") {{
+      $list = "{hours}".Split(" ")
     }} elseif ($tokens[1] -eq "tray" -and $tokens[2] -eq "autostart") {{
       $list = @("on","off","status")
     }}

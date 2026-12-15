@@ -1,9 +1,11 @@
 #!/bin/bash
 # Stage the tested arm64 helper only. Never bootstrap it or enable autostart.
 set -euo pipefail
-[[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || exit 1
+[[ $(uname -s) == Darwin ]] || exit 1
+[[ $(uname -m) == arm64 || ${1:-} == --verified ]] || exit 1
 case "${1:-}" in
   --check|'') ;;
+  --verified) [[ $# == 3 && $3 =~ ^[a-fA-F0-9]{64}$ ]] || exit 2 ;;
   *) echo "Usage: $0 [--check]" >&2; exit 2 ;;
 esac
 helper=/Library/PrivilegedHelperTools/mihomo-lite
@@ -16,8 +18,13 @@ cleanup() {
   /bin/rm -rf "$work"
 }
 trap cleanup EXIT
-cp "$(dirname "$0")/../../MeowZ-Mac/VPN/meowz" "$work/meowz"
-expected=be9324ea079742cab85e63d561b60100065630639ac73c07c66d9e996f1b82cd
+if [[ ${1:-} == --verified ]]; then
+  cp "$2" "$work/meowz"
+  expected=$(printf '%s' "$3" | tr A-F a-f)
+else
+  cp "$(dirname "$0")/../../MeowZ-Mac/VPN/meowz" "$work/meowz"
+  expected=be9324ea079742cab85e63d561b60100065630639ac73c07c66d9e996f1b82cd
+fi
 [[ $(shasum -a 256 "$work/meowz" | cut -d ' ' -f1) == "$expected" ]] || {
   echo "MeowZ: SHA-256 не совпадает" >&2
   exit 1

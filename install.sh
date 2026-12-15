@@ -81,7 +81,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 Environment=GOGC=50 GOMEMLIMIT=64MiB
-ExecStart=$MIHOMO_BIN -d $MIHOMO_DIR
+ExecStart=$MIHOMO_BIN -d $MIHOMO_DIR -f $MIHOMO_DIR/config.yaml
 Restart=on-failure
 RestartSec=3
 
@@ -95,10 +95,50 @@ fi
 # Install mihomo-lite binary (vpn)
 TMP_VPN="$TMP_DIR/vpn"
 BASE="https://github.com/$GITHUB_REPO/releases/latest/download"
-curl -fsSL --retry 2 "$BASE/$ASSET" -o "$TMP_VPN"
+if [[ "${1:-}" == --develop ]]; then
+  BASE="https://github.com/$GITHUB_REPO/releases/download/develop"
+fi
 curl -fsSL --retry 2 "$BASE/SHA256SUMS.txt" -o "$TMP_DIR/sums"
-EXPECTED_SHA="$(awk -v a="$ASSET" '$2 == a {print $1}' "$TMP_DIR/sums")"
-check_sha "$TMP_VPN" "$EXPECTED_SHA"
+
+choose_linux_tray() {
+  local answer
+  case "${MIHOMO_LINUX_TRAY:-auto}" in
+    1) return 0 ;;
+    auto) ;;
+    *) return 1 ;;
+  esac
+  [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" && -t 2 ]] || return 1
+  awk -v a="$ASSET-tray" '$2 == a {found=1} END {exit !found}' "$TMP_DIR/sums" || return 1
+  # stdin may contain this script (curl | bash).
+  if { read -r -p "Установить версию с треем (GTK 3 и AppIndicator)? [y/N] " answer </dev/tty; }; then
+    case "$answer" in [yY]|[yY][eE][sS]|д|Д|да|Да|ДА) return 0 ;; esac
+  fi
+  return 1
+}
+
+download_client() {
+  local expected
+  expected="$(awk -v a="$1" '$2 == a {print $1}' "$TMP_DIR/sums")"
+  [[ -n "$expected" ]] || { echo "В релизе отсутствует $1" >&2; exit 1; }
+  curl -fsSL --retry 2 "$BASE/$1" -o "$TMP_VPN"
+  check_sha "$TMP_VPN" "$expected"
+}
+
+if [[ "$OS" == Linux ]] && choose_linux_tray; then
+  download_client "$ASSET-tray"
+  chmod +x "$TMP_VPN"
+  if "$TMP_VPN" version >/dev/null; then
+    echo "После установки запустите трей командой vpn tray on"
+  elif [[ "${MIHOMO_LINUX_TRAY:-auto}" == 1 ]]; then
+    echo "Не удалось запустить сборку с треем. Проверьте библиотеки GTK 3, AppIndicator и libxdo." >&2
+    exit 1
+  else
+    echo "Сборка с треем не запускается. Устанавливаю консольную версию." >&2
+    download_client "$ASSET"
+  fi
+else
+  download_client "$ASSET"
+fi
 
 if [ "$OS" = Darwin ]; then
   if [ ! -x "$HELPER/mihomo" ] && [ ! -x /opt/homebrew/bin/mihomo ] && [ ! -x /usr/local/bin/mihomo ]; then
@@ -141,6 +181,9 @@ else
 fi
 rm -f "$TMP_VPN"
 echo "Установлен: $TARGET_VPN"
+if [ "${MIHOMO_INSTALL_MEOWZ:-0}" = 1 ]; then
+  "$TARGET_VPN" upgrade meowz
+fi
 
 case "${SHELL:-}" in
   */zsh)

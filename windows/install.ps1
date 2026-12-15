@@ -1,4 +1,6 @@
-﻿& {
+﻿param([switch]$Develop)
+
+& {
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $ProgressPreference = 'SilentlyContinue'
@@ -28,6 +30,9 @@ function Get-VerifiedFile($url, $path, $hash) {
 }
 
 $base = "https://github.com/fluffystuks/mihomo-lite/releases/latest/download"
+if ($Develop) {
+    $base = "https://github.com/fluffystuks/mihomo-lite/releases/download/develop"
+}
 $asset = "mihomo-lite-windows-$arch.exe"
 $tmp = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path $tmp | Out-Null
@@ -61,6 +66,10 @@ try {
         $env:MIHOMO_SYNC_LAUNCHER = $previousSync
     }
     if ($tray) { & $vpnExe tray on }
+    if ($env:MIHOMO_INSTALL_MEOWZ -eq '1') {
+        & $vpnExe upgrade meowz
+        if ($LASTEXITCODE -ne 0) { throw 'MeowZ installation failed' }
+    }
 } finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force
 }

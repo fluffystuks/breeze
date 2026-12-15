@@ -72,3 +72,33 @@ fn offline_start_and_service_failures() {
     assert!(!run(&["autostart", "on"]).status.success());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_tray_autostart_is_isolated_from_system_services() {
+    let dir = std::env::temp_dir().join(format!("vpn-xdg-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let run = |action: &str| {
+        Command::new(env!("CARGO_BIN_EXE_vpn"))
+            .env_clear()
+            .env("HOME", &dir)
+            .env("MIHOMO_DIR", &dir)
+            .env("XDG_CONFIG_HOME", dir.join("Мой конфиг"))
+            .args(["tray", "autostart", action])
+            .output()
+            .unwrap()
+    };
+    let entry = dir.join("Мой конфиг/autostart/mihomo-lite.desktop");
+    let result = run("on");
+    assert_eq!(result.status.success(), cfg!(feature = "linux-tray"));
+    if cfg!(feature = "linux-tray") {
+        let desktop = fs::read_to_string(&entry).unwrap();
+        assert!(desktop.contains("Type=Application\n"));
+        assert!(desktop.contains("\" tray on\n"));
+        assert!(run("status").status.success());
+        assert!(run("off").status.success());
+        assert!(run("off").status.success());
+    }
+    assert!(!entry.exists());
+    fs::remove_dir_all(dir).unwrap();
+}

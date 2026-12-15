@@ -1,8 +1,9 @@
-//! macOS core handover. The original mihomo profile is never replaced.
+//! Core handover. The original mihomo profile is never replaced.
 use crate::api::{api_get, api_request, percent_encode, wait_for_api};
 use crate::config::{meowz, save_config, update_lock};
 use crate::core::Core;
 use crate::paths::{write_utf8_file, Paths, PrivateDir};
+use crate::presets::get_preset;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -13,13 +14,17 @@ use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, String>;
 type Groups = BTreeMap<String, Option<String>>;
+#[cfg(target_os = "macos")]
 const PLIST: &str = "/Library/PrivilegedHelperTools/mihomo-lite/meowz.plist";
+#[cfg(target_os = "macos")]
 const AUTOSTART: &str = "/Library/LaunchDaemons/io.mihomo-lite.meowz.plist";
+#[cfg(target_os = "macos")]
 const JOB: &str = "system/io.mihomo-lite.meowz";
 
 #[cfg(feature = "macos-host-smoke")]
 const SMOKE_HOME: &str = "/Library/PrivilegedHelperTools/io.mihomo-lite.meowz-client-test";
 
+#[cfg(target_os = "macos")]
 pub(crate) fn smoke_profile(_paths: &Paths) -> bool {
     #[cfg(feature = "macos-host-smoke")]
     return _paths.cfg_dir == Path::new(SMOKE_HOME).join("profile");
@@ -27,6 +32,7 @@ pub(crate) fn smoke_profile(_paths: &Paths) -> bool {
     false
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn smoke_binary(_paths: &Paths) -> Option<std::path::PathBuf> {
     #[cfg(feature = "macos-host-smoke")]
     if smoke_profile(_paths) {
@@ -35,6 +41,7 @@ pub(crate) fn smoke_binary(_paths: &Paths) -> Option<std::path::PathBuf> {
     None
 }
 
+#[cfg(target_os = "macos")]
 fn runtime_service(paths: &Paths) -> Result<(&'static str, &'static str)> {
     #[cfg(feature = "macos-host-smoke")]
     if smoke_binary(paths).is_some() {
@@ -106,25 +113,28 @@ pub(crate) fn managed(paths: &Paths) -> Result<Core> {
     }
 }
 
-#[cfg(feature = "macos-vm-handover")]
+#[cfg(target_os = "macos")]
 fn disposable_vm_trial() -> bool {
-    std::env::var("MIHOMO_VM_HANDOVER").as_deref() == Ok("disposable")
+    cfg!(feature = "macos-vm-handover")
+        && std::env::var("MIHOMO_VM_HANDOVER").as_deref() == Ok("disposable")
         && Command::new("/usr/sbin/sysctl")
             .args(["-n", "hw.model"])
             .output()
             .is_ok_and(|output| output.status.success() && output.stdout.starts_with(b"VirtualMac"))
 }
 
-// Validation alone cannot certify TUN routing. No macOS profile has passed P0 yet.
-fn approved_for_tun(_profile: &str) -> bool {
-    #[cfg(feature = "macos-vm-handover")]
-    if disposable_vm_trial() {
+// Explicit selection enables a trial for this preset. P0 parity is still open.
+fn tun_enabled(paths: &Paths, preset: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    if smoke_profile(paths) || disposable_vm_trial() {
         return true;
     }
-    false
+    let _ = paths;
+    preset == "smart-ru-lite" && cfg!(any(unix, all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))))
 }
 
-fn require_service_home(paths: &Paths) -> Result<()> {
+#[cfg(target_os = "macos")]
+pub(super) fn require_service_home(paths: &Paths) -> Result<()> {
     let service_home = if Path::new("/opt/homebrew").is_dir() {
         "/opt/homebrew/etc/mihomo"
     } else {
@@ -136,10 +146,12 @@ fn require_service_home(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn meowz_autostart() -> bool {
     Path::new(AUTOSTART).exists()
 }
 
+#[cfg(target_os = "macos")]
 fn mihomo_autostart() -> bool {
     if [
         super::MAC_AUTOSTART,
@@ -158,6 +170,7 @@ fn mihomo_autostart() -> bool {
     })
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn configure_autostart(paths: &Paths, action: &str) -> Result<()> {
     require_service_home(paths)?;
     let _lock = update_lock(paths)?;
@@ -178,9 +191,8 @@ pub(crate) fn configure_autostart(paths: &Paths, action: &str) -> Result<()> {
         }
         "off" => remove_system_files(&[AUTOSTART]),
         "on" => {
-            let profile = fs::read_to_string(paths.config_yaml()).map_err(|e| e.to_string())?;
-            if !smoke_profile(paths) && !approved_for_tun(&profile) {
-                return Err("Автозапуск MeowZ недоступен до допуска профиля к TUN".into());
+            if !tun_enabled(paths, &get_preset(paths)) {
+                return Err("Автозапуск MeowZ доступен для smart-ru-lite".into());
             }
             if mihomo_autostart() {
                 return Err("Сначала отключите автозапуск mihomo".into());
@@ -215,6 +227,7 @@ pub(crate) fn configure_autostart(paths: &Paths, action: &str) -> Result<()> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn remove_system_files(files: &[&str]) -> Result<()> {
     let status = Command::new("/usr/bin/sudo")
         .args(["/bin/rm", "-f"])
@@ -228,6 +241,7 @@ fn remove_system_files(files: &[&str]) -> Result<()> {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn check_uninstall(paths: &Paths) -> Result<()> {
     if managed(paths)? == Core::MeowZ
         || Path::new(PLIST).exists()
@@ -239,6 +253,7 @@ pub(crate) fn check_uninstall(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn uninstall_helper(paths: &Paths) -> Result<()> {
     check_uninstall(paths)?;
     let binary = Core::MeowZ.binary(paths);
@@ -246,7 +261,7 @@ pub(crate) fn uninstall_helper(paths: &Paths) -> Result<()> {
         return Ok(());
     }
     let _lock = update_lock(paths)?;
-    MacService(paths).stop(Core::MeowZ)?;
+    PlatformService(paths).stop(Core::MeowZ)?;
     remove_system_files(&[
         AUTOSTART,
         PLIST,
@@ -254,17 +269,21 @@ pub(crate) fn uninstall_helper(paths: &Paths) -> Result<()> {
     ])
 }
 
+#[cfg(unix)]
 pub(crate) fn start_meowz(paths: &Paths, restart: bool) -> Result<()> {
     let _lock = update_lock(paths)?;
     if managed(paths)? != Core::MeowZ {
         return Err("Ядро изменилось. Повторите команду.".into());
     }
-    let profile = fs::read_to_string(paths.config_yaml()).map_err(|e| e.to_string())?;
-    if smoke_binary(paths).is_none() && !approved_for_tun(&profile) {
+    if !tun_enabled(paths, &get_preset(paths)) {
         return Err("Запуск MeowZ через TUN пока недоступен для этого профиля.".into());
     }
+    fs::metadata(paths.config_yaml()).map_err(|e| format!("config.yaml: {e}"))?;
+    #[cfg(target_os = "macos")]
     runtime_service(paths)?;
-    let mut service = MacService(paths);
+    #[cfg(target_os = "linux")]
+    linux_backend::check_home(paths)?;
+    let mut service = PlatformService(paths);
     let groups = match service.running()? {
         Some(Core::Mihomo) => return Err("mihomo ещё запущен".into()),
         Some(Core::MeowZ) if !restart => return Ok(()),
@@ -284,13 +303,15 @@ pub(crate) fn start_meowz(paths: &Paths, restart: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 pub(crate) fn stop_meowz(paths: &Paths) -> Result<()> {
     let _lock = update_lock(paths)?;
     if managed(paths)? != Core::MeowZ {
         return Err("Ядро изменилось. Повторите команду.".into());
     }
+    #[cfg(target_os = "macos")]
     runtime_service(paths)?;
-    MacService(paths).stop(Core::MeowZ)
+    PlatformService(paths).stop(Core::MeowZ)
 }
 
 pub(crate) fn select(paths: &Paths, target: Core) -> Result<()> {
@@ -300,6 +321,7 @@ pub(crate) fn select(paths: &Paths, target: Core) -> Result<()> {
     if source == target {
         return target.save_preference(paths).map_err(|e| e.to_string());
     }
+    #[cfg(target_os = "macos")]
     if source == Core::MeowZ && !smoke_profile(paths) && meowz_autostart() {
         return Err(
             "Перед возвратом на mihomo отключите автозапуск MeowZ через vpn autostart off".into(),
@@ -312,7 +334,7 @@ pub(crate) fn select(paths: &Paths, target: Core) -> Result<()> {
         }
         Err(e) => return Err(format!("config.yaml: {e}")),
     };
-    let mut service = MacService(paths);
+    let mut service = PlatformService(paths);
     let candidate = if target == Core::MeowZ {
         let yaml = meowz::adapt(&profile)?;
         let binary = target.binary(paths);
@@ -320,10 +342,24 @@ pub(crate) fn select(paths: &Paths, target: Core) -> Result<()> {
             eprintln!("MeowZ не установлен. Проверены только группы профиля.");
             return target.save_preference(paths).map_err(|e| e.to_string());
         }
+        #[cfg(windows)]
+        if tun_enabled(paths, &get_preset(paths)) {
+            windows_backend::check_trial(paths)?;
+        }
         let work = prepare(paths, &yaml, &binary, None, Duration::from_secs(15))?;
-        if !smoke_profile(paths) && !approved_for_tun(&profile) {
-            eprintln!("MeowZ принял конфигурацию. Совпадение маршрутизации и DNS в TUN пока не подтверждено.");
+        if !tun_enabled(paths, &get_preset(paths)) {
+            eprintln!("Экспериментальный запуск MeowZ доступен для пресета smart-ru-lite.");
             return target.save_preference(paths).map_err(|e| e.to_string());
+        }
+        #[cfg(target_os = "macos")]
+        let (plist, _) = runtime_service(paths)?;
+        #[cfg(target_os = "macos")]
+        if !Path::new(plist).is_file() {
+            return Err("Не найден файл службы MeowZ. Запустите experiments/meowz/install-macos.sh.".into());
+        }
+        #[cfg(target_os = "macos")]
+        if !smoke_profile(paths) && !disposable_vm_trial() && mihomo_autostart() {
+            return Err("Перед переключением отключите автозапуск mihomo через vpn autostart off.".into());
         }
         Some(work)
     } else {
@@ -334,7 +370,12 @@ pub(crate) fn select(paths: &Paths, target: Core) -> Result<()> {
         )?;
         None
     };
+    #[cfg(target_os = "macos")]
     runtime_service(paths)?;
+    #[cfg(target_os = "linux")]
+    linux_backend::check_switch(paths, source)?;
+    #[cfg(windows)]
+    windows_backend::check_switch()?;
     handover(paths, &mut service, source, target, candidate)
 }
 
@@ -414,18 +455,26 @@ fn prepare(
     Ok(dir)
 }
 
-fn validate(binary: &Path, home: &Path, timeout: Duration) -> Result<()> {
+pub(super) fn validate(binary: &Path, home: &Path, timeout: Duration) -> Result<()> {
     let logs = PrivateDir::new(&std::env::temp_dir()).map_err(|e| e.to_string())?;
     let log_path = logs.0.join("validation.log");
     let log = fs::File::create(&log_path).map_err(|e| e.to_string())?;
-    let mut child = Command::new(binary)
+    let binary = std::path::absolute(binary).map_err(|e| e.to_string())?;
+    let home = std::path::absolute(home).map_err(|e| e.to_string())?;
+    let mut command = Command::new(binary);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let mut child = command
         .arg("-t")
         .arg("-d")
-        .arg(home)
+        .arg(&home)
         .arg("-f")
         .arg(home.join("config.yaml"))
-        .env("MIHOMO_DIR", home)
-        .current_dir(home)
+        .env("MIHOMO_DIR", &home)
+        .current_dir(&home)
         .stdin(Stdio::null())
         .stdout(log.try_clone().map_err(|e| e.to_string())?)
         .stderr(log)
@@ -493,12 +542,15 @@ fn restore_groups(service: &mut impl Service, expected: &Groups) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn check_provider_session(paths: &Paths) -> Result<()> {
-    let original = fs::read_to_string(paths.config_yaml()).map_err(|e| e.to_string())?;
-    if !smoke_profile(paths) && !approved_for_tun(&original) {
+pub(crate) fn check_provider_session(paths: &Paths, preset: &str) -> Result<()> {
+    if !tun_enabled(paths, preset) {
         return Err("Обновление MeowZ недоступно до допуска профиля к TUN".into());
     }
-    runtime_service(paths).map(|_| ())
+    #[cfg(target_os = "macos")]
+    runtime_service(paths)?;
+    #[cfg(target_os = "linux")]
+    linux_backend::check_home(paths)?;
+    Ok(())
 }
 
 pub(crate) fn update_profile(
@@ -507,19 +559,42 @@ pub(crate) fn update_profile(
     raw: Option<&str>,
     files: Vec<(std::path::PathBuf, String)>,
 ) -> Result<()> {
+    #[cfg(target_os = "macos")]
     runtime_service(paths)?;
     let home = paths.cfg_dir.join("meowz");
+    if PlatformService(paths).running()?.is_none() {
+        let candidate = meowz::adapt(yaml)?;
+        let staged = prepare(paths, &candidate, &Core::MeowZ.binary(paths), raw, Duration::from_secs(15))?;
+        let mut files = files;
+        files.push((home.join("config.yaml"), candidate));
+        if let Some(raw) = raw {
+            files.push((home.join("sub.txt"), raw.to_owned()));
+        }
+        let rules = staged.0.join("rule-sets");
+        if rules.is_dir() {
+            for entry in fs::read_dir(rules).map_err(|e| e.to_string())? {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let dest = home.join("rule-sets").join(entry.file_name());
+                if !dest.is_file() || fs::read(entry.path()).map_err(|e| e.to_string())?
+                    != fs::read(&dest).map_err(|e| e.to_string())?
+                {
+                    return Err("Набор правил MeowZ изменился. Заново подготовьте профиль через vpn core mihomo и vpn core meowz.".into());
+                }
+            }
+        }
+        return save_config(paths, files);
+    }
     let active = fs::read_to_string(home.join("config.yaml")).map_err(|e| e.to_string())?;
     let candidate = meowz::adapt(yaml)?;
     let rules_changed = rules_only_reload(&active, &candidate)?;
     let source = home.join("sub.txt");
-    let config = home.join("config.yaml");
+    let config = std::path::absolute(home.join("config.yaml")).map_err(|e| e.to_string())?;
     if rules_changed
         && raw.is_some_and(|new| fs::read_to_string(&source).as_deref().ok() != Some(new))
     {
         return Err("Одновременное изменение правил и подписки MeowZ пока недоступно".into());
     }
-    let mut service = MacService(paths);
+    let mut service = PlatformService(paths);
     if service.running()? != Some(Core::MeowZ) {
         return Err(
             "Для проверки выбора серверов при обновлении запустите управляемый MeowZ".into(),
@@ -798,12 +873,13 @@ fn snapshot(data: &Value) -> Result<Groups> {
     Ok(groups)
 }
 
-struct MacService<'a>(&'a Paths);
+struct PlatformService<'a>(&'a Paths);
 
 pub(crate) fn observed(paths: &Paths) -> Result<Option<Core>> {
-    MacService(paths).running()
+    PlatformService(paths).running()
 }
 
+#[cfg(target_os = "macos")]
 fn process(core: Core) -> Result<bool> {
     match Command::new("/usr/bin/pgrep")
         .args(["-x", core.name()])
@@ -818,6 +894,7 @@ fn process(core: Core) -> Result<bool> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn launchctl(action: &str, args: &[&str]) -> Result<()> {
     let status = Command::new("/usr/bin/sudo")
         .args(["/bin/launchctl", action])
@@ -831,6 +908,7 @@ fn launchctl(action: &str, args: &[&str]) -> Result<()> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn stop_job(job: &str) -> Result<()> {
     // Bootstrap can leave a registered job without a PID.
     if Command::new("/bin/launchctl")
@@ -845,8 +923,9 @@ fn stop_job(job: &str) -> Result<()> {
     Ok(())
 }
 
-impl Service for MacService<'_> {
-    fn running(&self) -> Result<Option<Core>> {
+#[cfg(target_os = "macos")]
+impl PlatformService<'_> {
+    fn platform_running(&self) -> Result<Option<Core>> {
         match (process(Core::Mihomo)?, process(Core::MeowZ)?) {
             (false, false) => Ok(None),
             (true, false) => Ok(Some(Core::Mihomo)),
@@ -855,7 +934,7 @@ impl Service for MacService<'_> {
         }
     }
 
-    fn stop(&mut self, core: Core) -> Result<()> {
+    fn platform_stop(&mut self, core: Core) -> Result<()> {
         match core {
             #[cfg(feature = "macos-host-smoke")]
             Core::Mihomo if smoke_profile(self.0) => stop_job(SMOKE_MIHOMO_JOB)?,
@@ -878,7 +957,7 @@ impl Service for MacService<'_> {
         Err(format!("{} не завершился", core.name()))
     }
 
-    fn start(&mut self, core: Core) -> Result<()> {
+    fn platform_start(&mut self, core: Core) -> Result<()> {
         match core {
             #[cfg(feature = "macos-host-smoke")]
             Core::Mihomo if smoke_profile(self.0) => {
@@ -907,6 +986,21 @@ impl Service for MacService<'_> {
         Ok(())
     }
 
+}
+
+impl Service for PlatformService<'_> {
+    fn running(&self) -> Result<Option<Core>> {
+        self.platform_running()
+    }
+
+    fn start(&mut self, core: Core) -> Result<()> {
+        self.platform_start(core)
+    }
+
+    fn stop(&mut self, core: Core) -> Result<()> {
+        self.platform_stop(core)
+    }
+
     fn groups(&self) -> Result<Groups> {
         snapshot(&api_get(self.0, "/proxies", 3)?)
     }
@@ -923,5 +1017,13 @@ impl Service for MacService<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(windows)]
+pub(crate) mod windows_backend;
+#[cfg(windows)]
+pub(crate) use windows_backend::lifecycle as windows_lifecycle;
+
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_backend;

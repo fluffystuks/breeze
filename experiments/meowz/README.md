@@ -790,3 +790,128 @@ MEOW_AB_PROFILES=/private/tmp/meowz-client-tun.PYa7mr97/profiles \
 - В отчёте указана успешная загрузка подписки с HWID. Этот запуск не устанавливает причину curl 35 в предыдущем прогоне.
 
 Изолированное сравнение IPv4 для прогретых имён пройдено. Следующий шаг — подготовить ограниченный пробный переход рабочего smart-ru-lite с отключённым IPv6 и автоматическим возвратом при отказе. Штатный клиент пока сохраняет выбор MeowZ как предпочтение. Проверки IPv6, QUIC и DNS на фактической рабочей подписке остаются открытыми.
+
+### Ручной запуск smart-ru-lite через vpn
+
+15.12.2026, macOS 26.3 arm64, rustc 1.100.1, клиент 1.0.10, mihomo 1.19.35, MeowZ 1.4.1 с патчами. По запросу открыт ручной переход `vpn core meowz` для `smart-ru-lite`. При работающем VPN клиент берёт выбор групп из API и проверяет его после замены службы. Откат при отказе запуска или проверки API использует исходный профиль mihomo. Для выключенного VPN команда сохраняет активное ядро для следующего `vpn on`. Параметры DNS, IPv6 и правила профиля этим изменением не менялись.
+
+```sh
+cargo test --locked --offline
+cargo test --locked --offline --features macos-host-smoke,macos-vm-handover
+cargo build --locked --release --offline
+bash -n install.sh
+TEST_MIHOMO=/Library/PrivilegedHelperTools/mihomo-lite/mihomo \
+TEST_MEOWZ=/Library/PrivilegedHelperTools/mihomo-lite/meowz \
+  cargo test --locked --offline --bin vpn system::core_switch::tests::local_ -- --ignored
+```
+
+Прошли 39 тестов в каждой сборке, включая обе схемы генерации профиля, и 2 дополнительных теста с настоящими ядрами на loopback без TUN. Проверены возврат на mihomo, выбор группы и откат провайдера. Рабочая подписка и системные службы в этом прогоне не использовались. Для рабочего `smart-ru-lite` остаётся проверить маршруты и DNS с TUN.
+
+После установки клиентской сборки пользователь подтвердил успешный ручной тест MeowZ с TUN. На основном Mac `launchctl print system/io.mihomo-lite.meowz` показал работающую службу, а `netstat -rn -f inet` — маршрут `128.0/1` через `utun4`. Служба `io.mihomo-lite.core` в этот момент отсутствовала. Привязка интерфейса к PID и сравнение правил, выходов и DNS в этой проверке не выполнялись.
+
+## Ручной запуск на Windows amd64
+
+Клиент использует общий адаптер и транзакцию переключения. Windows-бэкенд передаёт лаунчеру абсолютные пути к рабочему каталогу и YAML, проверяет появление процесса и готовность API. При переключении запущенного VPN клиент восстанавливает выбранные ноды. При отказе он пытается остановить кандидата и вернуть прежнее ядро. После проверки пути клиент останавливает mihomo принудительно, а MeowZ передаёт Ctrl+C через отдельную консоль лаунчера. Восстановление маршрутов и DNS после такой остановки требует отдельной проверки.
+
+### Стенд
+
+Используйте одноразовую Windows amd64 с повышенным PowerShell. Проверьте два артефакта MeowZ 1.4.1 отдельными сериями, официальный и собранный из локального дерева с патчем. Зафиксируйте коммит и изменения исходников локальной сборки. Поместите `vpn.exe` в отдельную папку, а `mihomo.exe`, `meowz.exe` и `wintun.dll` amd64 в каталог стенда. Убедитесь, что в PATH отсутствует другой mihomo. Клиент проверяет PE-архитектуру пары MeowZ и Wintun. Снимок артефактов и исходных параметров серии:
+
+```powershell
+$env:MIHOMO_DIR = Join-Path $env:TEMP ('VPN тест ' + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $env:MIHOMO_DIR | Out-Null
+# После размещения артефактов стенда
+Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, OSArchitecture
+& .\vpn.exe version
+& (Join-Path $env:MIHOMO_DIR 'mihomo.exe') -v
+& (Join-Path $env:MIHOMO_DIR 'meowz.exe') -v
+Get-FileHash -Algorithm SHA256 -LiteralPath @(
+    (Join-Path $env:MIHOMO_DIR 'mihomo.exe'),
+    (Join-Path $env:MIHOMO_DIR 'meowz.exe'),
+    (Join-Path $env:MIHOMO_DIR 'wintun.dll')
+)
+```
+
+Используйте синтетическую тестовую подписку и отдельный API-секрет. Подготовьте одинаковый `smart-ru-lite` и убедитесь, что нет других процессов ядер, активного TUN, задания автозапуска mihomo или SCM-службы MeowZ. Снимите `Get-NetRoute` и `Get-DnsClientServerAddress` до запуска. Сначала вручную запустите каждое ядро из повышенного PowerShell с собственными абсолютными `-d` и `-f`, по одному за раз. Затем повторите через клиент. На включённом mihomo выберите тестовую ноду, выполните `vpn core meowz`, сверяйте выбранное правило, группу, фактический выход и системный DNS для свежего и прогретого имени. Повторите после `vpn core mihomo`. Проверьте `vpn off`, выбор ядра в остановленном состоянии, `vpn on`, `vpn restart`, обновление через `vpn update` и обновление перед запуском. С отдельной копией кандидата, которая проходит проверку YAML, но не открывает API, проверьте автоматический возврат процесса, выбора ноды и сети. Снова снимите маршруты и DNS после остановки. Любой неожиданный DIRECT блокирует допуск.
+
+### Результаты подготовки
+
+- macOS arm64, Rust 1.100.1, клиент 1.0.10. `cargo test --offline` прошёл, 39 тестов, 4 пропущены. `cargo build --release --offline`, `bash -n install.sh` и `git diff --check` прошли. BOM в `windows/install.ps1` сохранён.
+- Windows amd64. `rustc --edition 2021 --target x86_64-pc-windows-msvc --emit=metadata windows/launcher.rs` прошёл. `cargo check --offline --target x86_64-pc-windows-msvc` на Mac остановился при сборке `ring` без заголовков Windows SDK. Затем на macOS arm64 удалось собрать клиент 1.0.10 с cargo-xwin 0.25.0, Windows SDK 10.0.26100 и статической CRT. Команда `RUSTFLAGS="-C target-feature=+crt-static" cargo xwin build --release --locked --offline --target x86_64-pc-windows-msvc --xwin-arch x86_64` использовала локальную обёртку rust-lld для передачи `-flavor link` ровно один раз. Сборка прошла с пятью предупреждениями. `vpn.exe` занимает 2 455 552 байта, SHA-256 `4ec1b6d3df298024ada9d6468c7f238a217f44ff8ca11d9ddc2e41d2700435ce`. Проверены заголовки PE amd64 клиента и встроенного лаунчера, байты лаунчера совпали с результатом его сборки. `llvm-readobj --coff-imports` показал только системные DLL. Запуск на Windows и A/B с Wintun остаются открытыми.
+- Для Windows ARM64 требуется отдельная серия с Wintun.
+
+
+## Интеграция Windows x64 и ARM64
+
+Клиент 1.0.10, MeowZ 1.4.1, пресет `smart-ru-lite`. CLI и меню используют общий выбор. При отсутствии профиля или бинарника сохраняется предпочтение. По умолчанию клиент управляет mihomo. Для смены активного ядра отключите автозапуск. При следующем `vpn autostart on` планировщик получает выбранный бинарник и каталог его профиля. При обновлении лаунчера клиент повторно читает выбор.
+
+На macOS arm64 проверены официальные ZIP из [релиза 1.4.1](https://github.com/BryanHeBY/meowz/releases/tag/v1.4.1). Команда `shasum -a 256 meowz-v1.4.1-*-pc-windows-msvc.zip` и чтение заголовков PE из ZIP дают следующие результаты.
+
+| Архитектура | SHA-256 архива | Machine у meowz.exe и wintun.dll |
+| --- | --- | --- |
+| x64 | `26147733796408600f7a299a8007fd576d4b2fd4aa0fe2a5f06926a8ca81f907` | 0x8664 |
+| ARM64 | `83eea7a1fd5932d0974ac89c85ba0c6cc99fbe5b429e928f4bf0668e68d1a505` | 0xaa64 |
+
+PowerShell 7.5.4 на macOS разобрал `windows/install.ps1`. Команда `pwsh -NoProfile -File windows/test-migration.ps1` прошла с имитацией реестра и планировщика. Повторная миграция сохранила действие для MeowZ и отдельный рабочий каталог. Тест `failed_core_install_restores_wintun` проверяет возврат DLL при ошибке установки EXE.
+
+Сборка на macOS arm64 с Rust 1.100.1, cargo-xwin 0.25.0 и Windows SDK 10.0.26100. Прошли `cargo test --offline` (40 тестов, 4 пропущены), `cargo build --release --offline`, `bash -n install.sh` и `git diff --check`. Для x64 прошла также компиляция тестов через `cargo xwin test --no-run --release --locked --offline --target x86_64-pc-windows-msvc --xwin-arch x86_64`.
+
+Для каждой архитектуры выполнена команда `RUSTFLAGS="-C target-feature=+crt-static" cargo xwin build --release --locked --offline --target "$arch-pc-windows-msvc" --xwin-arch "$arch"` с локальным lld-link. Для aarch64 использовались отдельный sysroot Rust и обёртка clang, переводящая /imsvc в -isystem для ring. Обе сборки завершились с предупреждениями, включая отсутствие отладочных PDB у статической CRT. Проверены архитектура PE и совпадение встроенного лаунчера с собранным файлом.
+
+| arch | Байт в vpn.exe | SHA-256 |
+| --- | ---: | --- |
+| x86_64 | 2 474 496 | `48422a55b9a780e87bf746210ee3d7dbe70dc3e78e9a04925b24c57f667cb0b1` |
+| aarch64 | 2 227 200 | `c9e87bfd47b1ad91cb0e4fbdf04a1a92e017750e3261413fef65c09932e6304f` |
+
+Для каждой архитектуры нужен отдельный прогон на одноразовой Windows по [сценарию стенда](#стенд). В изолированном MIHOMO_DIR сравните установку через `vpn upgrade meowz` и через меню. Проверьте переключение в обе стороны из CLI и меню, паузу, выбор ноды, пинг, trace, обновление перед стартом и через `vpn update`. После `vpn autostart on` повторите вход в систему и проверьте единственный процесс с ожидаемым профилем. Выполните `vpn autostart off`, проверьте остановку, возврат на mihomo и восстановление сети. Для обеих сборок ядра остаётся открытой сверка правила, группы, фактического выхода и системного DNS.
+
+## Linux systemd и трей
+
+15 декабря 2026, ветка `mihomo-rs-lite`, клиент 1.0.10, хост macOS arm64, rustc 1.100.1. По умолчанию клиент управляет mihomo. Для ручного выбора MeowZ с TUN открыт только `smart-ru-lite`. Linux использует `mihomo.service` и `mihomo-lite-meowz.service`. Команда `vpn upgrade meowz` устанавливает официальный MeowZ 1.4.1 с проверкой SHA-256 архива. Для отдельного бинарника с патчами нужны путь или HTTPS URL и SHA-256 самого файла.
+
+Проверки на macOS
+
+- `cargo test --locked --offline` прошёл, 40 тестов, 4 пропущены.
+- `TEST_MIHOMO=/opt/homebrew/bin/mihomo TEST_MEOWZ="$PWD/MeowZ-Mac/VPN/meowz" cargo test --offline --locked system::core_switch::tests::local_ -- --ignored --test-threads=1` прошёл, 2 из 2. Использованы mihomo 1.19.35 и локальный MeowZ 1.4.1 с патчами, временные профили и loopback без TUN. Проверены переключение и откат при отказе обновления. Результат не распространяется на официальную сборку.
+- `cargo build --release --offline --locked`, `bash -n install.sh`, `bash -n experiments/meowz/install-macos.sh`, `bash experiments/meowz/install-macos.sh --check` и `git diff --check` прошли. Проверен BOM в windows/install.ps1.
+
+Кросс-сборки клиента и SHA-256 на момент проверки
+
+| Платформа | Команда | SHA-256 |
+| --- | --- | --- |
+| Linux x64 CLI | `cargo build --release --locked --target x86_64-unknown-linux-musl` с Zig и rust-lld | `2675f5e76f45995789db2a23e0b69a37a29b4bf6172e169cf0f068056468014b` |
+| Windows x64 | `cargo xwin build --release --locked --offline --target x86_64-pc-windows-msvc --xwin-arch x86_64` с crt-static | `48422a55b9a780e87bf746210ee3d7dbe70dc3e78e9a04925b24c57f667cb0b1` |
+| macOS arm64 | `cargo build --release --offline --locked` | `0da556bef9d6eb923d78cf48fcf2a4d9452e494ea43b470e6c4d382ae8cb0cf5` |
+
+`cargo check --locked --tests --target x86_64-unknown-linux-musl` прошёл с `--features linux-tray` и без него. Для GTK отключён поиск нативных библиотек через pkg-config. На Linux ещё нужны нативная линковка, запуск тестов, проверка меню AppIndicator, запроса прав pkexec и автозапуска XDG. В CI добавлены нативные сборки Linux GNU x64 и ARM64 с треем и без него.
+
+На одноразовой Linux VM с systemd подготовить отдельный тестовый профиль smart-ru-lite в /etc/mihomo. Проверить `vpn upgrade meowz`, `vpn autostart off`, последовательный запуск mihomo → MeowZ → mihomo с одним TUN, сверить правило, группу, фактический выход и DNS. Отдельно проверить возврат после отказа API и автозапуск каждого ядра после перезагрузки. Системные проверки Linux и Windows с Wintun в этот прогон не входили.
+
+Дополнительно проверен формат PE32+ Aarch64 результата `cargo xwin build --release --locked --target aarch64-pc-windows-msvc --xwin-arch aarch64`, SHA-256 клиента `c9e87bfd47b1ad91cb0e4fbdf04a1a92e017750e3261413fef65c09932e6304f`. На macOS в пустом временном MIHOMO_DIR команды `vpn core`, `vpn core meowz`, `vpn core mihomo` сохранили и вернули предпочтение без смены службы. В этой среде pgrep не получил список процессов, поэтому обнаружение рабочего ядра не проверено.
+
+## Готовность к main
+
+15 декабря 2026, macOS 26.3 arm64, Rust и Cargo 1.100.1, клиент 1.0.10. `git ls-remote --heads origin main mihomo-rs-lite` показал `49f0243` в `main` и `d7f3306` в `mihomo-rs-lite`. У локальной копии HEAD `2c7dc68` и незакоммиченная интеграция ручного запуска для macOS, Linux и Windows. В опубликованном коммите `d7f3306` рабочая сборка macOS сохраняет предпочтение, а TUN-допуск есть только у стенда в одноразовой VM. Проверки выполнены отдельно для чистого клона `d7f3306` и локальной копии.
+
+| Набор | Опубликованный `d7f3306` | Локальная копия |
+| --- | --- | --- |
+| `cargo test --locked --offline` в клоне и `cargo test --offline` локально | 39 прошли, 4 пропущены | 40 прошли, 4 пропущены |
+| `cargo build --release --locked --offline` в клоне и `cargo build --release --offline` локально | Прошла | Прошла |
+| `bash -n install.sh` | Прошла | Прошла |
+| `cargo test --offline --locked --bin vpn system::core_switch::tests::local_ -- --ignored --test-threads=1` | 2 из 2 | 2 из 2 |
+
+Последняя строка использует mihomo 1.19.35 и MeowZ 1.4.1 с патчами. Проверены переключение и откат провайдера на синтетических профилях через loopback без TUN. `git diff --check` локальных правок прошёл. В полном сравнении с `main` проверка указывает на пустую строку в копии `switch.py` и пробелы в строках контекста двух файлов патчей.
+
+`gh run list --branch mihomo-rs-lite --limit 5` вернул пустой список. Публикация из `main` использует `VERSION`, где всё ещё указана выпущенная `1.0.10`. Перед публикацией нужен зафиксированный кандидат с полной релизной матрицей и увеличенной версией. Для допуска MeowZ ещё нужно сравнить DNS, IPv6 и QUIC на рабочем профиле macOS и проверить TUN, DNS, автозапуск и откат в Linux и Windows. [План](../../MEOW_PLAN.md#p3-решение-о-переключении).
+
+## Установка MeowZ из трея на Unix
+
+15.12.2026, macOS 26.3 arm64, клиент 1.0.10 из рабочей ветки, Cargo 1.100.1. Пункт первой установки MeowZ 1.4.1 вызывает тот же установщик, что и `vpn upgrade meowz`. Для установки службы из меню используются системный диалог macOS и `pkexec` на Linux. Установка сама по себе не переключает ядро.
+
+С временным `MIHOMO_DIR` выполнены `cargo test --offline` (41 пройден, 4 пропущены), `cargo build --release --offline`, `bash -n install.sh` и `git diff --check`. Проверен отказ установки из трея с нестандартным каталогом без изменения выбора ядра. AppleScript скомпилирован через `osacompile`, передача пути с пробелами и апострофом проверена без повышения прав. В Bash на macOS проверены девять сценариев выбора Linux-сборки с имитацией X11, Wayland и консольного запуска. `cargo check --offline --target x86_64-pc-windows-msvc` остановился при сборке ring 0.17.14 из-за отсутствия assert.h для Windows.
+
+Бинарники ядер, TUN и подписка в этом прогоне не использовались для сетевых проверок. На отдельных macOS и Linux с графической сессией остаётся проверить отказ и подтверждение запроса прав, появление службы и сохранение выбранного ядра. На Windows остаётся проверить интервалы 24, 25 и 168 часов в планировщике через `tests/release_smoke.py` на одноразовой машине CI.
+
+### Сборка для develop
+
+15.12.2026, macOS 26.3 arm64. Повторный прогон `cargo test --offline --locked` в отдельной копии develop с временным `MIHOMO_DIR` прошёл, 41 тест пройден и 4 пропущены. Установщики ветки скачивают ассеты предрелиза develop и проверяют SHA-256. В CI проверяются реальные установщики для канала develop на одноразовых машинах, сборки для всех шести целей и Linux-трей.

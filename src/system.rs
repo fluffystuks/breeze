@@ -1,5 +1,4 @@
 mod autoupdate;
-#[cfg(target_os = "macos")]
 pub(crate) mod core_switch;
 mod tray_process;
 mod update_check;
@@ -7,22 +6,25 @@ mod upgrade;
 
 pub use autoupdate::cmd_autoupdate;
 pub use tray_process::cmd_tray;
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(target_os = "linux"), feature = "linux-tray"))]
 use tray_process::stop_tray;
 pub use update_check::cmd_update_check;
 use update_check::show_update_hint;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, feature = "linux-tray"))]
 pub use update_check::{
     fetch_remote_version, is_update_check_enabled, is_version_greater, now_unix_secs,
     read_update_state, set_update_check_enabled, write_update_state, UpdateState,
 };
 pub use upgrade::cmd_upgrade;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, feature = "linux-tray"))]
+pub(crate) use upgrade::install_official_meowz;
+#[cfg(target_os = "macos")]
 pub use upgrade::upgrade_client;
 
 #[cfg(windows)]
-use crate::windows::{hidden, install_launcher};
+use crate::windows::hidden;
 use std::env;
+#[cfg(unix)]
 use std::fs;
 use std::io::{self, Write};
 #[cfg(unix)]
@@ -47,7 +49,7 @@ pub fn show_help() {
   off                         Остановить VPN
   restart                     Перезапустить VPN (сброс памяти)
   status [--ping]             Статус и память. --ping измеряет задержку активного узла
-  core [mihomo|meowz]         Показать ядро или сохранить выбор без переключения (MeowZ только на macOS)
+  core [mihomo|meowz]         Показать или выбрать ядро (MeowZ экспериментально на Linux, macOS и Windows amd64/ARM64 с smart-ru-lite)
   add <URL>                   Добавить или заменить HTTPS-ссылку подписки
   update                      Обновить подписку и перезагрузить конфиг
   ui                          Открыть веб-панель (с автоподстановкой токена)
@@ -74,7 +76,9 @@ pub fn show_help() {
                                       Обновлять подписку каждые 1–{max_hours} ч. (по умолчанию 2 ч.)
   update-check [on|off|status]         Автопроверка обновлений клиента в трее
   tray [on|off|status|autostart]       Иконка в системном трее / Menu Bar
-  upgrade [client|core]                Обновить клиент mihomo-lite и ядро mihomo
+  upgrade [client|core]                Обновить клиент или ядро
+  upgrade meowz                        Установить официальный MeowZ 1.4.1
+  upgrade meowz <файл|HTTPS-URL> <SHA256>  Установить или заменить MeowZ
   uninstall                            Удалить задачи, конфиги и автозапуск
   completions <zsh|bash|powershell>    Вывести скрипт автодополнения
   version                              Показать версию клиента
@@ -163,7 +167,7 @@ fn memory_label(_core: Core) -> String {
         return format!(" | RSS: {rss:.1} МиБ");
     }
     #[cfg(windows)]
-    if let Some(mb) = mihomo_ram_mb() {
+    if let Some(mb) = windows_ram_mb(_core) {
         return format!(" | Рабочий набор: {mb:.1} МиБ");
     }
     String::new()
@@ -177,25 +181,18 @@ pub fn mihomo_ram_mb() -> Option<f64> {
     }
 
     #[cfg(windows)]
-    {
-        let out = hidden("tasklist")
-            .args(["/FI", "IMAGENAME eq mihomo.exe", "/FO", "CSV", "/NH"])
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            if !line.to_lowercase().contains("mihomo.exe") {
-                continue;
-            }
-            if let Some(mem_col) = line.rsplit(',').next() {
-                let digits: String = mem_col.chars().filter(|c| c.is_ascii_digit()).collect();
-                if let Ok(kb) = digits.parse::<f64>() {
-                    return Some(kb / 1024.0);
-                }
-            }
-        }
-        None
-    }
+    windows_ram_mb(Core::Mihomo)
+}
+
+#[cfg(windows)]
+fn windows_ram_mb(core: Core) -> Option<f64> {
+    let command = format!(
+        "(Get-Process -Name {} -ErrorAction Stop | Select-Object -First 1).WorkingSet64",
+        core.name()
+    );
+    let output = hidden("powershell.exe").args(["-NoProfile", "-Command", &command]).output().ok()?;
+    let bytes = String::from_utf8_lossy(&output.stdout).trim().parse::<u64>().ok()?;
+    Some(bytes as f64 / 1048576.0)
 }
 
 pub fn open_web_ui(paths: &Paths) -> i32 {
@@ -303,8 +300,8 @@ fn mac_mihomo_service(start: bool, paths: &Paths) -> bool {
     cmd.status().is_ok_and(|s| s.success())
 }
 
-#[cfg(target_os = "macos")]
-fn mac_lifecycle(paths: &Paths, action: impl FnOnce() -> Result<(), String>, success: &str) -> Option<i32> {
+#[cfg(unix)]
+fn unix_lifecycle(paths: &Paths, action: impl FnOnce() -> Result<(), String>, success: &str) -> Option<i32> {
     let result = match core_switch::managed(paths) {
         Ok(Core::Mihomo) => return None,
         Ok(Core::MeowZ) => action(),
@@ -322,13 +319,55 @@ fn mac_lifecycle(paths: &Paths, action: impl FnOnce() -> Result<(), String>, suc
     })
 }
 
+#[cfg(windows)]
+fn windows_lifecycle(paths: &Paths, start: bool) -> i32 {
+    match core_switch::windows_lifecycle(paths, start) {
+        Ok(()) => {
+            println!("{}", if start { "VPN включён" } else { "VPN выключен" });
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
-    #[cfg(target_os = "macos")]
-    if let Some(code) = mac_lifecycle(paths, || core_switch::start_meowz(paths, false), "VPN включён (MeowZ)") {
+    #[cfg(unix)]
+    if let Some(code) = unix_lifecycle(paths, || {
+        if !no_update && paths.subscription_url().exists() && core_switch::observed(paths)?.is_none() {
+            if let Err(error) = update_cfg(paths, None, None, Some(5)) {
+                if !paths.cfg_dir.join("meowz/config.yaml").is_file() {
+                    return Err(error);
+                }
+                eprintln!("Не удалось обновить подписку ({error}). Запускаю текущий профиль MeowZ.");
+            }
+        }
+        core_switch::start_meowz(paths, false)
+    }, "VPN включён (MeowZ)") {
         return code;
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    if is_core_running(Core::MeowZ) {
+        eprintln!("MeowZ уже запущен. Проверьте vpn core.");
+        return 1;
+    }
+    #[cfg(windows)]
+    match managed_core_running(paths) {
+        Ok(true) => {
+            println!("VPN уже включён");
+            return 0;
+        }
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     if is_mihomo_running() {
         println!("VPN уже включён");
         return 0;
@@ -375,61 +414,19 @@ pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
 
     #[cfg(target_os = "linux")]
     {
-        let status = Command::new("sudo")
-            .args(["systemctl", "start", "mihomo"])
-            .status();
-        match status {
-            Ok(s) if s.success() => {
-                println!("VPN включён (systemd mihomo)");
-                0
-            }
-            _ => {
-                eprintln!("Не удалось запустить systemd-сервис mihomo");
-                1
-            }
+        match core_switch::linux_backend::control_mihomo(paths, "start") {
+            Ok(()) => { println!("VPN включён (systemd mihomo)"); 0 }
+            Err(e) => { eprintln!("{e}"); 1 }
         }
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        if is_mihomo_running() {
-            println!("VPN уже включён");
-            return 0;
-        }
-        let bin = paths.mihomo_bin.to_string_lossy().replace('\'', "''");
-        let dir = paths.cfg_dir.to_string_lossy().replace('\'', "''");
-        let launcher = match install_launcher(paths) {
-            Ok(path) => path.to_string_lossy().replace('\'', "''"),
-            Err(e) => {
-                eprintln!("Не удалось установить vpn-launcher.exe: {e}");
-                return 1;
-            }
-        };
-        let ps_cmd = format!(
-            "$ErrorActionPreference = 'Stop'; Start-Process -FilePath '{launcher}' -WorkingDirectory '{dir}' -ArgumentList 'core \"{bin}\"' -Verb RunAs -WindowStyle Hidden"
-        );
-        let status = hidden("powershell.exe")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cmd])
-            .status();
-        match status {
-            Ok(s) if s.success() && (0..15).any(|_| {
-                std::thread::sleep(Duration::from_millis(100));
-                is_mihomo_running()
-            }) => {
-                println!("VPN включён (mihomo TUN)");
-                0
-            }
-            _ => {
-                eprintln!("Не удалось запустить mihomo.exe");
-                1
-            }
-        }
-    }
+    #[cfg(windows)]
+    windows_lifecycle(paths, true)
 }
 
 pub fn cmd_off(_paths: &Paths) -> i32 {
-    #[cfg(target_os = "macos")]
-    if let Some(code) = mac_lifecycle(_paths, || core_switch::stop_meowz(_paths), "VPN выключен") {
+    #[cfg(unix)]
+    if let Some(code) = unix_lifecycle(_paths, || core_switch::stop_meowz(_paths), "VPN выключен") {
         return code;
     }
 
@@ -445,40 +442,21 @@ pub fn cmd_off(_paths: &Paths) -> i32 {
 
     #[cfg(target_os = "linux")]
     {
-        if !Command::new("sudo").args(["systemctl", "stop", "mihomo"])
-            .status().is_ok_and(|s| s.success()) {
-            eprintln!("Не удалось остановить службу mihomo");
+        if let Err(e) = core_switch::linux_backend::control_mihomo(_paths, "stop") {
+            eprintln!("{e}");
             return 1;
         }
         println!("VPN выключен");
         0
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        if is_mihomo_running() {
-            let result = hidden("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-Command",
-                    "$ErrorActionPreference = 'Stop'; $p = Start-Process -FilePath 'taskkill.exe' -ArgumentList '/F /IM mihomo.exe' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode",
-                ])
-                .status();
-            if !result.is_ok_and(|s| s.success()) && is_mihomo_running() {
-                eprintln!("Не удалось остановить mihomo.exe");
-                return 1;
-            }
-        }
-        println!("VPN выключен");
-        0
-    }
+    #[cfg(windows)]
+    windows_lifecycle(_paths, false)
 }
 
 pub fn cmd_restart(paths: &Paths) -> i32 {
-    #[cfg(target_os = "macos")]
-    if let Some(code) = mac_lifecycle(paths, || core_switch::start_meowz(paths, true), "VPN перезапущен (MeowZ)") {
+    #[cfg(unix)]
+    if let Some(code) = unix_lifecycle(paths, || core_switch::start_meowz(paths, true), "VPN перезапущен (MeowZ)") {
         return code;
     }
 
@@ -490,24 +468,15 @@ pub fn cmd_restart(paths: &Paths) -> i32 {
 }
 
 pub fn managed_core_running(paths: &Paths) -> Result<bool, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let info = core_switch::CoreInfo::read(paths);
-        let observed = core_switch::observed(paths)?;
-        info.running(observed).map(|core| core.is_some())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = paths;
-        Ok(is_mihomo_running())
-    }
+    let info = core_switch::CoreInfo::read(paths);
+    let observed = core_switch::observed(paths)?;
+    info.running(observed).map(|core| core.is_some())
 }
 
 pub fn cmd_status(paths: &Paths, measure: bool) -> i32 {
     let preset = get_preset(paths);
     let saved_mode = get_mode(paths);
 
-    #[cfg(target_os = "macos")]
     let active = {
         let info = core_switch::CoreInfo::read(paths);
         println!("{}", info.summary());
@@ -519,8 +488,6 @@ pub fn cmd_status(paths: &Paths, measure: bool) -> i32 {
             }
         }
     };
-    #[cfg(not(target_os = "macos"))]
-    let active = is_mihomo_running().then_some(Core::Mihomo);
     let Some(core) = active else {
         println!("Статус: ВЫКЛЮЧЕН");
         println!("Пресет: {preset} | Режим: {saved_mode}");
@@ -586,7 +553,6 @@ pub fn cmd_doctor(paths: &Paths) -> i32 {
 
     println!("=== mihomo-lite doctor (v{VERSION}) ===");
     println!("Конфиг-директория: {}", paths.cfg_dir.display());
-    #[cfg(target_os = "macos")]
     let (core, active) = {
         let info = core_switch::CoreInfo::read(paths);
         println!("{}", info.summary());
@@ -609,8 +575,6 @@ pub fn cmd_doctor(paths: &Paths) -> i32 {
             }
         }
     };
-    #[cfg(not(target_os = "macos"))]
-    let (core, active) = (Core::Mihomo, is_mihomo_running().then_some(Core::Mihomo));
     let name = core.name();
     if let Some(running) = active {
         let ram = memory_label(running);
@@ -705,7 +669,6 @@ pub fn cmd_doctor(paths: &Paths) -> i32 {
     0
 }
 
-#[cfg_attr(target_os = "linux", allow(unused_variables))]
 pub fn cmd_autostart(paths: &Paths, arg: &str) -> i32 {
     let sub = if arg.is_empty() { "status" } else { arg };
     #[cfg(target_os = "macos")]
@@ -772,118 +735,19 @@ pub fn cmd_autostart(paths: &Paths, arg: &str) -> i32 {
     }
 
     #[cfg(target_os = "linux")]
-    {
-        match sub {
-            "on" => {
-                if !Command::new("sudo").args(["systemctl", "enable", "mihomo"]).status()
-                    .is_ok_and(|s| s.success()) {
-                    eprintln!("Не удалось изменить автозапуск mihomo");
-                    return 1;
-                }
-                println!("Автозапуск VPN включён (systemd)");
-                0
-            }
-            "off" => {
-                if !Command::new("sudo").args(["systemctl", "disable", "mihomo"]).status()
-                    .is_ok_and(|s| s.success()) {
-                    eprintln!("Не удалось изменить автозапуск mihomo");
-                    return 1;
-                }
-                println!("Автозапуск VPN выключен");
-                0
-            }
-            "status" => {
-                let ok = Command::new("systemctl")
-                    .args(["is-enabled", "--quiet", "mihomo"])
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                println!("Автозапуск VPN: {}", if ok { "включён" } else { "выключен" });
-                0
-            }
-            _ => {
-                eprintln!("Использование: vpn autostart <on|off|status>");
-                1
-            }
-        }
+    match core_switch::linux_backend::autostart(paths, sub) {
+        Ok(()) => 0,
+        Err(e) => { eprintln!("{e}"); 1 }
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        let task = "mihomo-lite-autostart";
-        match sub {
-            "on" => {
-                use base64::Engine;
-
-                let bin = paths.mihomo_bin.to_string_lossy().replace('\'', "''");
-                let dir = paths.cfg_dir.to_string_lossy().replace('\'', "''");
-                let launcher = match install_launcher(paths) {
-                    Ok(path) => path.to_string_lossy().replace('\'', "''"),
-                    Err(e) => {
-                        eprintln!("Не удалось установить vpn-launcher.exe: {e}");
-                        return 1;
-                    }
-                };
-                let ps = format!(
-                    "$ErrorActionPreference = 'Stop'; \
-                     $a = New-ScheduledTaskAction -Execute '{launcher}' -Argument 'core \"{bin}\"' -WorkingDirectory '{dir}'; \
-                     $t = New-ScheduledTaskTrigger -AtLogOn; $t.Delay = 'PT5S'; \
-                     $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero); \
-                     $p = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Highest; \
-                     Register-ScheduledTask -TaskName '{task}' -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null"
-                );
-                let script_bytes: Vec<u8> = ps.encode_utf16().flat_map(u16::to_le_bytes).collect();
-                let encoded = base64::engine::general_purpose::STANDARD.encode(script_bytes);
-                let elevate = format!(
-                    "$ErrorActionPreference = 'Stop'; \
-                     $p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru \
-                     -ArgumentList '-NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}'; \
-                     exit $p.ExitCode"
-                );
-                let result = hidden("powershell.exe")
-                    .args(["-NoProfile", "-Command", &elevate])
-                    .status();
-                if !result.is_ok_and(|s| s.success()) {
-                    eprintln!("Не удалось включить автозапуск VPN");
-                    return 1;
-                }
-                println!("Автозапуск VPN включён");
-                0
-            }
-            "off" => {
-                if windows_task_exists(task) {
-                    let result = hidden("powershell.exe")
-                        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &format!("$ErrorActionPreference = 'Stop'; $p = Start-Process schtasks.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '/Delete /TN \"{task}\" /F'; exit $p.ExitCode")])
-                        .status();
-                    if !result.is_ok_and(|s| s.success()) {
-                        eprintln!("Не удалось выключить автозапуск VPN");
-                        return 1;
-                    }
-                }
-                println!("Автозапуск VPN выключен");
-                0
-            }
-            "status" => {
-                let ok = windows_task_exists(task);
-                println!("Автозапуск VPN: {}", if ok { "включён" } else { "выключен" });
-                0
-            }
-            _ => {
-                eprintln!("Использование: vpn autostart <on|off|status>");
-                1
-            }
+    #[cfg(windows)]
+    match core_switch::windows_backend::autostart(paths, sub) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            1
         }
     }
-}
-
-#[cfg(windows)]
-fn windows_task_exists(task: &str) -> bool {
-    Command::new("schtasks.exe")
-        .args(["/Query", "/TN", task])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
 }
 
 #[cfg(target_os = "macos")]
@@ -920,8 +784,11 @@ fn remove_unix_client() -> io::Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        let unit = "/etc/systemd/system/mihomo.service";
-        if fs::read_to_string(unit)?.lines().any(|line| line == "# Installed by mihomo-lite") {
+        for unit in ["/etc/systemd/system/mihomo.service", "/etc/systemd/system/mihomo-lite-meowz.service"] {
+            if !std::path::Path::new(unit).try_exists()? ||
+                !fs::read_to_string(unit)?.lines().any(|line| line == "# Installed by mihomo-lite") {
+                continue;
+            }
             if !Command::new("sudo").args(["rm", "-f", unit]).status()?.success()
                 || !Command::new("sudo").args(["systemctl", "daemon-reload"]).status()?.success() {
                 return Err(io::Error::other("Не удалось удалить службу"));
@@ -937,6 +804,13 @@ fn remove_unix_client() -> io::Result<()> {
 }
 
 pub fn cmd_uninstall(paths: &Paths) -> i32 {
+    #[cfg(target_os = "linux")]
+    if matches!(core_switch::managed(paths), Ok(Core::MeowZ)) {
+        if let Err(e) = core_switch::linux_backend::check_home(paths) {
+            eprintln!("{e}");
+            return 1;
+        }
+    }
     #[cfg(target_os = "macos")]
     if let Err(e) = core_switch::check_uninstall(paths) {
         eprintln!("{e}");
@@ -960,9 +834,9 @@ pub fn cmd_uninstall(paths: &Paths) -> i32 {
     if cmd_off(paths) != 0 {
         return 1;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(feature = "linux-tray")))]
     let tray = 0;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(not(target_os = "linux"), feature = "linux-tray"))]
     let tray = {
         stop_tray();
         cmd_tray(paths, &["autostart".to_string(), "off".to_string()])

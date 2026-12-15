@@ -187,7 +187,8 @@ fn lock_and_invalid_candidate_leave_state_untouched() {
     assert!(prepare(&p, "rules: []", Path::new("/usr/bin/false"), None, LIMIT).is_err());
     assert!(!p.cfg_dir.join("meowz").exists());
     assert_eq!(fs::read_to_string(p.config_yaml()).unwrap(), "original");
-    assert!(!approved_for_tun("any"));
+    assert!(!tun_enabled(&p, "provider"));
+    assert!(tun_enabled(&p, "smart-ru-lite"));
 }
 
 #[test]

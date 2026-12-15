@@ -406,6 +406,17 @@ pub fn get_preset(paths: &Paths) -> String {
 }
 
 pub fn save_preset(paths: &Paths, preset: &str) -> io::Result<()> {
+    let _lock = {
+        paths.ensure_cfg_dir()?;
+        let lock = crate::config::update_lock(paths).map_err(io::Error::other)?;
+        if crate::system::core_switch::managed(paths).map_err(io::Error::other)?
+            == crate::core::Core::MeowZ
+            && get_preset(paths) != preset
+        {
+            return Err(io::Error::other("Для смены пресета без подписки сначала выполните vpn core mihomo"));
+        }
+        lock
+    };
     write_utf8_file(&paths.preset_txt(), &format!("{preset}\n"))
 }
 
