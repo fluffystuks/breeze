@@ -62,7 +62,7 @@ fn fixture(preset: &str, clash: bool) -> Value {
 fn preset_matrix() {
     assert_eq!(fixture("provider", false), fixture("smart-ru", false));
     assert_eq!(
-        fixture("provider", true)["rules"][1],
+        fixture("provider", true)["rules"][if cfg!(windows) { 4 } else { 1 }],
         "DOMAIN,provider.test,REJECT"
     );
     for clash in [true, false] {
