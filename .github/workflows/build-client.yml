@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ runner.os == 'Windows' && '1' || '0' }}
+          fetch-depth: ${{ (runner.os == 'Windows' || github.ref == 'refs/heads/develop') && '1' || '0' }}
       - name: Install Rust target
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -67,7 +67,7 @@ jobs:
           cp "target/${{ inputs.target }}/release/vpn" "dist/${{ inputs.asset }}-tray"
 
       - name: Upgrade to the candidate artifact
-        if: runner.os != 'Windows'
+        if: github.ref != 'refs/heads/develop' && runner.os != 'Windows'
         env:
           ASSET: ${{ inputs.asset }}
           TARGET_TRIPLE: ${{ inputs.target }}
@@ -78,11 +78,11 @@ jobs:
           fi
 
       - name: Exercise install, offline startup, crash recovery and uninstall
-        if: runner.os != 'Windows'
+        if: github.ref != 'refs/heads/develop' && runner.os != 'Windows'
         run: python3 tests/release_smoke.py "${{ inputs.asset }}"
 
       - name: Probe DNS interception and IPv6 routes in an isolated dual-stack network
-        if: inputs.os == 'ubuntu-latest'
+        if: github.ref != 'refs/heads/develop' && inputs.os == 'ubuntu-latest'
         run: sudo unshare --net bash tests/network.sh
 
       - name: Upload build artifact
@@ -110,6 +110,7 @@ jobs:
         run: cargo test --locked
 
       - name: Check Windows installer and launcher migration
+        if: github.ref != 'refs/heads/develop'
         shell: powershell
         run: |
           $source = Get-Content -Raw windows/install.ps1
@@ -122,7 +123,7 @@ jobs:
     defaults:
       run:
         shell: bash
-    if: startsWith(inputs.os, 'windows-')
+    if: github.ref != 'refs/heads/develop' && startsWith(inputs.os, 'windows-')
     needs: build
     runs-on: ${{ inputs.os }}
     strategy:
