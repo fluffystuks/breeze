@@ -1,0 +1,189 @@
+#[cfg(target_os = "linux")]
+use crate::paths::read_trimmed;
+use base64::Engine;
+#[cfg(windows)]
+use std::env;
+#[cfg(not(windows))]
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+const URI_PREFIXES: &[&str] = &[
+    "vless://",
+    "vmess://",
+    "trojan://",
+    "ss://",
+    "ssr://",
+    "hy2://",
+    "hysteria2://",
+    "tuic://",
+];
+
+const FALLBACK_UAS: &[&str] = &[
+    "clash-verge/v2.0.0",
+    "mihomo/1.19.35",
+    "Happ/2.0",
+    "v2rayN/6.60",
+    "HiddifyNext/2.0.5",
+];
+
+fn is_clash_yaml(text: &str) -> bool {
+    text.lines()
+        .any(|l| l.starts_with("proxies:") || l.starts_with("proxy-providers:"))
+}
+
+fn is_uri_subscription(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed
+        .lines()
+        .any(|l| URI_PREFIXES.iter().any(|p| l.trim_start().starts_with(p)))
+    {
+        return true;
+    }
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    for engine in [
+        base64::engine::general_purpose::STANDARD,
+        base64::engine::general_purpose::STANDARD_NO_PAD,
+        base64::engine::general_purpose::URL_SAFE,
+        base64::engine::general_purpose::URL_SAFE_NO_PAD,
+    ] {
+        if let Ok(bytes) = engine.decode(&compact) {
+            if let Ok(decoded) = String::from_utf8(bytes) {
+                if decoded
+                    .lines()
+                    .any(|l| URI_PREFIXES.iter().any(|p| l.trim_start().starts_with(p)))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn detect_device_headers() -> (String, &'static str, String, &'static str) {
+    #[cfg(target_os = "macos")]
+    {
+        let hwid = Command::new("ioreg")
+            .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.contains("IOPlatformUUID"))
+                    .and_then(|l| l.split('"').nth(3))
+                    .map(|v| v.to_string())
+            })
+            .unwrap_or_default();
+        let ver = Command::new("sw_vers")
+            .arg("-productVersion")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "15.0".to_string());
+        (hwid, "macOS", ver, "MacBook")
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let hwid = read_trimmed(std::path::Path::new("/etc/machine-id"))
+            .or_else(|| read_trimmed(std::path::Path::new("/var/lib/dbus/machine-id")))
+            .unwrap_or_default();
+        let ver = Command::new("uname")
+            .arg("-r")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        (hwid, "Linux", ver, "Linux")
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let hwid = env::var("COMPUTERNAME").unwrap_or_default();
+        (hwid, "Windows", "10.0".to_string(), "PC")
+    }
+}
+
+pub(super) fn fetch_subscription(url: &str, timeout_secs: u64, local_fixture: bool) -> Result<(String, bool), String> {
+    let start = Instant::now();
+    let remaining = || Duration::from_secs(timeout_secs).checked_sub(start.elapsed())
+        .filter(|t| !t.is_zero()).ok_or("Истекло время загрузки подписки");
+    let mut builder = ureq::AgentBuilder::new().https_only(!local_fixture);
+    if local_fixture {
+        builder = builder.redirects(0).try_proxy_from_env(false);
+    }
+    let agent = builder
+        .timeout_connect(Duration::from_secs(timeout_secs.min(5)))
+        .timeout_read(Duration::from_secs(timeout_secs))
+        .timeout_write(Duration::from_secs(timeout_secs))
+        .build();
+
+    if local_fixture {
+        let response = agent.get(url).timeout(remaining()?).call()
+            .map_err(|e| format!("Локальная подписка: {e}"))?;
+        if response.status() == 200 {
+            let body = response.into_string().map_err(|e| e.to_string())?;
+            if is_clash_yaml(&body) {
+                return Ok((body, true));
+            }
+        }
+        return Err("Локальная подписка должна вернуть Clash YAML с HTTP 200".into());
+    }
+
+    let (hwid, dev_os, ver_os, model) = detect_device_headers();
+    let first = agent
+        .get(url)
+        .timeout(remaining()?)
+        .set(
+            "User-Agent",
+            "FlClashX/v0.5.0-pre.8 core/v1.19.34 Platform/macos",
+        )
+        .set("x-hwid", &hwid)
+        .set("x-device-os", dev_os)
+        .set("x-ver-os", &ver_os)
+        .set("x-device-model", model)
+        .call();
+
+    let mut last_body = String::new();
+    match first {
+        Ok(resp) => {
+            let body = resp.into_string().map_err(|e| format!("Ошибка чтения ответа: {e}"))?;
+            if is_clash_yaml(&body) {
+                return Ok((body, true));
+            }
+            last_body = body;
+        }
+        Err(ureq::Error::Transport(t)) => {
+            return Err(format!("Не удалось подключиться к серверу подписки: {t}"));
+        }
+        Err(_) => {}
+    }
+
+    for ua in FALLBACK_UAS {
+        match agent.get(url).timeout(remaining()?).set("User-Agent", ua).call() {
+            Ok(resp) => {
+                if let Ok(body) = resp.into_string() {
+                    if is_clash_yaml(&body) {
+                        return Ok((body, true));
+                    }
+                    if is_uri_subscription(&body) {
+                        return Ok((body, false));
+                    }
+                    last_body = body;
+                }
+            }
+            Err(ureq::Error::Transport(_)) => break,
+            Err(_) => {}
+        }
+    }
+
+    if is_uri_subscription(&last_body) {
+        return Ok((last_body, false));
+    }
+
+    Err("Ошибка: сервер не вернул ни Clash YAML, ни V2Ray/base64 подписку.".to_string())
+}

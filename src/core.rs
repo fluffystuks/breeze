@@ -108,6 +108,7 @@ pub fn cmd_core(paths: &Paths, args: &[String]) -> i32 {
     }
     if choice == Core::MeowZ && managed != choice {
         println!("Сохранено предпочтение MeowZ. Команда vpn on сейчас запускает mihomo.");
+        println!("После настройки smart-ru-lite повторите vpn core meowz.");
     }
     0
 }

@@ -1,16 +1,26 @@
 //! Core handover. The original mihomo profile is never replaced.
+mod reload;
+mod validation;
+
+pub(crate) use reload::{check_provider_session, update_profile};
+use validation::prepare;
+pub(crate) use validation::preview;
+pub(super) use validation::validate;
+
 use crate::api::{api_get, api_request, percent_encode, wait_for_api};
 use crate::config::{meowz, save_config, update_lock};
 use crate::core::Core;
-use crate::paths::{write_utf8_file, Paths, PrivateDir};
+use crate::paths::{Paths, PrivateDir};
 use crate::presets::get_preset;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::{Component, Path};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::process::Command;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+use std::process::Stdio;
+use std::time::Duration;
 
 type Result<T> = std::result::Result<T, String>;
 type Groups = BTreeMap<String, Option<String>>;
@@ -337,13 +347,17 @@ pub(crate) fn select(paths: &Paths, target: Core) -> Result<()> {
     let candidate = if target == Core::MeowZ {
         let yaml = meowz::adapt(&profile)?;
         let binary = target.binary(paths);
+        #[cfg(windows)]
+        if tun_enabled(paths, &get_preset(paths)) {
+            windows_backend::check_switch()?;
+            if !binary.try_exists().map_err(|e| e.to_string())? {
+                windows_backend::install_meowz_locked(paths)?;
+            }
+            windows_backend::check_trial(paths)?;
+        }
         if !binary.is_file() {
             eprintln!("MeowZ не установлен. Проверены только группы профиля.");
             return target.save_preference(paths).map_err(|e| e.to_string());
-        }
-        #[cfg(windows)]
-        if tun_enabled(paths, &get_preset(paths)) {
-            windows_backend::check_trial(paths)?;
         }
         let work = prepare(paths, &yaml, &binary, None, Duration::from_secs(15))?;
         if !tun_enabled(paths, &get_preset(paths)) {
@@ -354,7 +368,7 @@ pub(crate) fn select(paths: &Paths, target: Core) -> Result<()> {
         let (plist, _) = runtime_service(paths)?;
         #[cfg(target_os = "macos")]
         if !Path::new(plist).is_file() {
-            return Err("Не найден файл службы MeowZ. Запустите experiments/meowz/install-macos.sh.".into());
+            return Err("Не найден файл службы MeowZ. Выполните vpn upgrade meowz.".into());
         }
         #[cfg(target_os = "macos")]
         if !smoke_profile(paths) && !disposable_vm_trial() && mihomo_autostart() {
@@ -376,132 +390,6 @@ pub(crate) fn select(paths: &Paths, target: Core) -> Result<()> {
     #[cfg(windows)]
     windows_backend::check_switch()?;
     handover(paths, &mut service, source, target, candidate)
-}
-
-// A failed preview never replaces the live configuration or disables mihomo updates.
-pub(crate) fn preview(
-    paths: &Paths,
-    yaml: &str,
-    pending_sub: Option<&str>,
-    timeout: Duration,
-) -> Result<()> {
-    if timeout.is_zero() {
-        return Err("Исчерпан таймаут обновления".into());
-    }
-    let candidate = meowz::adapt(yaml)?;
-    let binary = Core::MeowZ.binary(paths);
-    if binary.is_file() {
-        prepare(paths, &candidate, &binary, pending_sub, timeout)?;
-    }
-    Ok(())
-}
-
-// Copy only referenced regular files. Do not copy the subscription URL, logs,
-// API state, caches or the contents of arbitrary paths from a provider.
-fn prepare(
-    paths: &Paths,
-    yaml: &str,
-    binary: &Path,
-    pending_sub: Option<&str>,
-    timeout: Duration,
-) -> Result<PrivateDir> {
-    let dir = PrivateDir::new(&paths.cfg_dir).map_err(|e| e.to_string())?;
-    let cfg: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml).map_err(|_| "Ошибка YAML")?;
-    for section in ["proxy-providers", "rule-providers"] {
-        let Some(items) = cfg.get(section) else {
-            continue;
-        };
-        for (_, spec) in items.as_mapping().ok_or("Некорректные провайдеры")?
-        {
-            let Some(file) = spec.get("path") else {
-                continue;
-            };
-            let rel = Path::new(file.as_str().ok_or("Некорректный путь провайдера")?);
-            let safe = rel.strip_prefix("./").unwrap_or(rel);
-            let parts: Vec<_> = safe.components().collect();
-            let allowed = match parts.as_slice() {
-                [Component::Normal(name)] => section == "proxy-providers" && *name == "sub.txt",
-                [Component::Normal(folder), Component::Normal(_)] => {
-                    section == "rule-providers" && *folder == "rule-sets"
-                }
-                _ => false,
-            };
-            if !allowed {
-                return Err(
-                    "Не поддерживается путь провайдера за пределами sub.txt и rule-sets".into(),
-                );
-            }
-            if section == "proxy-providers" {
-                if let Some(sub) = pending_sub {
-                    write_utf8_file(&dir.0.join(safe), sub).map_err(|e| e.to_string())?;
-                    continue;
-                }
-            }
-            let source = paths.cfg_dir.join(safe);
-            let meta =
-                fs::symlink_metadata(&source).map_err(|_| "Нет локального файла провайдера")?;
-            if !meta.is_file() || source.parent().unwrap().is_symlink() {
-                return Err("Ожидался обычный файл провайдера".into());
-            }
-            let dest = dir.0.join(safe);
-            fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
-            fs::copy(source, dest).map_err(|e| e.to_string())?;
-        }
-    }
-    write_utf8_file(&dir.0.join("config.yaml"), yaml).map_err(|e| e.to_string())?;
-    validate(binary, &dir.0, timeout)?;
-    write_utf8_file(&dir.0.join(".managed-by-vpn"), "meowz\n").map_err(|e| e.to_string())?;
-    Ok(dir)
-}
-
-pub(super) fn validate(binary: &Path, home: &Path, timeout: Duration) -> Result<()> {
-    let logs = PrivateDir::new(&std::env::temp_dir()).map_err(|e| e.to_string())?;
-    let log_path = logs.0.join("validation.log");
-    let log = fs::File::create(&log_path).map_err(|e| e.to_string())?;
-    let binary = std::path::absolute(binary).map_err(|e| e.to_string())?;
-    let home = std::path::absolute(home).map_err(|e| e.to_string())?;
-    let mut command = Command::new(binary);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let mut child = command
-        .arg("-t")
-        .arg("-d")
-        .arg(&home)
-        .arg("-f")
-        .arg(home.join("config.yaml"))
-        .env("MIHOMO_DIR", &home)
-        .current_dir(&home)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone().map_err(|e| e.to_string())?)
-        .stderr(log)
-        .spawn()
-        .map_err(|e| format!("Ошибка запуска проверки: {e}"))?;
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(s)) if s.success() => {
-                // Some versions skip an entire selector and still exit successfully.
-                let output = fs::read(&log_path).map_err(|e| e.to_string())?;
-                let text = String::from_utf8_lossy(&output).to_ascii_lowercase();
-                if text.contains("failed to parse proxy group")
-                    || text.contains("not found for group")
-                {
-                    return Err("При проверке ядро потеряло группу или её участника".into());
-                }
-                return Ok(());
-            }
-            Ok(Some(s)) => return Err(format!("Ядро отклонило конфигурацию ({s})")),
-            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("Не удалось дождаться проверки конфигурации".into());
-            }
-        }
-    }
 }
 
 trait Service {
@@ -537,214 +425,6 @@ fn restore_groups(service: &mut impl Service, expected: &Groups) -> Result<()> {
     let actual = service.groups()?;
     if expected.iter().any(|(k, v)| actual.get(k) != Some(v)) {
         return Err("Не подтверждены процесс или выбор групп".into());
-    }
-    Ok(())
-}
-
-pub(crate) fn check_provider_session(paths: &Paths, preset: &str) -> Result<()> {
-    if !tun_enabled(paths, preset) {
-        return Err("Обновление MeowZ недоступно до допуска профиля к TUN".into());
-    }
-    #[cfg(target_os = "macos")]
-    runtime_service(paths)?;
-    #[cfg(target_os = "linux")]
-    linux_backend::check_home(paths)?;
-    Ok(())
-}
-
-pub(crate) fn update_profile(
-    paths: &Paths,
-    yaml: &str,
-    raw: Option<&str>,
-    files: Vec<(std::path::PathBuf, String)>,
-) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    runtime_service(paths)?;
-    let home = paths.cfg_dir.join("meowz");
-    if PlatformService(paths).running()?.is_none() {
-        let candidate = meowz::adapt(yaml)?;
-        let staged = prepare(paths, &candidate, &Core::MeowZ.binary(paths), raw, Duration::from_secs(15))?;
-        let mut files = files;
-        files.push((home.join("config.yaml"), candidate));
-        if let Some(raw) = raw {
-            files.push((home.join("sub.txt"), raw.to_owned()));
-        }
-        let rules = staged.0.join("rule-sets");
-        if rules.is_dir() {
-            for entry in fs::read_dir(rules).map_err(|e| e.to_string())? {
-                let entry = entry.map_err(|e| e.to_string())?;
-                let dest = home.join("rule-sets").join(entry.file_name());
-                if !dest.is_file() || fs::read(entry.path()).map_err(|e| e.to_string())?
-                    != fs::read(&dest).map_err(|e| e.to_string())?
-                {
-                    return Err("Набор правил MeowZ изменился. Заново подготовьте профиль через vpn core mihomo и vpn core meowz.".into());
-                }
-            }
-        }
-        return save_config(paths, files);
-    }
-    let active = fs::read_to_string(home.join("config.yaml")).map_err(|e| e.to_string())?;
-    let candidate = meowz::adapt(yaml)?;
-    let rules_changed = rules_only_reload(&active, &candidate)?;
-    let source = home.join("sub.txt");
-    let config = std::path::absolute(home.join("config.yaml")).map_err(|e| e.to_string())?;
-    if rules_changed
-        && raw.is_some_and(|new| fs::read_to_string(&source).as_deref().ok() != Some(new))
-    {
-        return Err("Одновременное изменение правил и подписки MeowZ пока недоступно".into());
-    }
-    let mut service = PlatformService(paths);
-    if service.running()? != Some(Core::MeowZ) {
-        return Err(
-            "Для проверки выбора серверов при обновлении запустите управляемый MeowZ".into(),
-        );
-    }
-    let _staged = prepare(
-        paths,
-        &candidate,
-        &Core::MeowZ.binary(paths),
-        raw,
-        Duration::from_secs(15),
-    )?;
-    if rules_changed {
-        return reload_rules(
-            &mut service,
-            &config,
-            &candidate,
-            || {
-                api_request(
-                    paths,
-                    "PUT",
-                    "/configs?force=true",
-                    Some(&json!({"path":config})),
-                    5,
-                )
-                .map(|_| ())
-            },
-            || save_config(paths, files),
-        );
-    }
-    let Some(raw) = raw else {
-        return save_config(paths, files);
-    };
-    check_provider_update(&active, &candidate)?;
-    refresh_subscription(
-        &mut service,
-        &home.join("sub.txt"),
-        raw,
-        || api_request(paths, "PUT", "/providers/proxies/sub", None, 5).map(|_| ()),
-        || save_config(paths, files),
-    )
-}
-
-fn rules_only_reload(active: &str, candidate: &str) -> Result<bool> {
-    let parse = |yaml: &str| {
-        serde_yaml_ng::from_str::<serde_yaml_ng::Mapping>(yaml)
-            .map_err(|_| "Некорректный профиль MeowZ".to_string())
-    };
-    let mut before = parse(active)?;
-    let mut after = parse(candidate)?;
-    let old_rules = before.remove("rules");
-    let new_rules = after.remove("rules");
-    if before != after
-        || !new_rules
-            .as_ref()
-            .is_some_and(serde_yaml_ng::Value::is_sequence)
-    {
-        return Err(
-            "MeowZ пока поддерживает полную перезагрузку только при изменении списка rules".into(),
-        );
-    }
-    Ok(old_rules != new_rules)
-}
-
-fn reload_rules(
-    service: &mut impl Service,
-    path: &Path,
-    candidate: &str,
-    mut reload: impl FnMut() -> Result<()>,
-    commit: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let selected = service.groups()?;
-    replace_profile_file(
-        path,
-        candidate,
-        "конфигурация",
-        &mut || {
-            reload()?;
-            restore_groups(service, &selected)
-        },
-        commit,
-    )
-}
-
-fn refresh_subscription(
-    service: &mut impl Service,
-    path: &Path,
-    raw: &str,
-    mut reload: impl FnMut() -> Result<()>,
-    commit: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let selected = service.groups()?;
-    replace_subscription(
-        path,
-        raw,
-        &mut || {
-            reload()?;
-            restore_groups(service, &selected)
-        },
-        commit,
-    )
-}
-
-fn check_provider_update(active: &str, candidate: &str) -> Result<()> {
-    let parse = |yaml: &str| {
-        serde_yaml_ng::from_str::<serde_yaml_ng::Value>(yaml)
-            .map_err(|_| "Некорректный профиль MeowZ".to_string())
-    };
-    let active = parse(active)?;
-    let candidate = parse(candidate)?;
-    if active != candidate {
-        return Err(
-            "Обновление меняет конфигурацию MeowZ. Полная перезагрузка пока недоступна".into(),
-        );
-    }
-    let sub = &candidate["proxy-providers"]["sub"];
-    if sub["type"] != "file" || sub["path"] != "./sub.txt" {
-        return Err("Отсутствует файловый провайдер sub".into());
-    }
-    Ok(())
-}
-
-fn replace_subscription(
-    path: &Path,
-    raw: &str,
-    refresh: &mut impl FnMut() -> Result<()>,
-    commit: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    replace_profile_file(path, raw, "подписка", refresh, commit)
-}
-
-fn replace_profile_file(
-    path: &Path,
-    raw: &str,
-    subject: &str,
-    refresh: &mut impl FnMut() -> Result<()>,
-    commit: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let previous = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    if previous == raw {
-        return commit();
-    }
-    write_utf8_file(path, raw).map_err(|e| e.to_string())?;
-    if let Err(cause) = refresh().and_then(|_| commit()) {
-        let rollback = write_utf8_file(path, &previous)
-            .map_err(|e| e.to_string())
-            .and_then(|_| refresh());
-        return match rollback {
-            Ok(()) => Err(format!("{cause}. Прежняя {subject} восстановлена")),
-            Err(error) => Err(format!("{cause}. Откат не завершён: {error}")),
-        };
     }
     Ok(())
 }

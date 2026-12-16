@@ -1,3 +1,6 @@
+use super::reload::{
+    check_provider_update, refresh_subscription, reload_rules, replace_subscription, rules_only_reload,
+};
 use super::*;
 use Core::{MeowZ, Mihomo};
 const LIMIT: Duration = Duration::from_secs(10);
@@ -608,4 +611,49 @@ fn local_provider_rollback() {
         upstream_control.accept().unwrap_err().kind(),
         io::ErrorKind::WouldBlock
     );
+}
+
+#[test]
+fn managed_rules_survive_missing_mihomo_cache_and_untrusted_urls_are_rejected() {
+    let (_dir, p) = fixture();
+    let yaml = crate::presets::PRESET_SMART_RU_LITE_YAML;
+    let altered = yaml.replace("cdn.jsdelivr.net", "invalid.example");
+    let binary = Path::new("/usr/bin/true");
+    let error = prepare(&p, &altered, binary, None, LIMIT).err().unwrap();
+    assert!(error.contains("geosite-private.mrs"), "{error}");
+    let cfg: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml).unwrap();
+    let home = p.cfg_dir.join("meowz");
+    fs::create_dir_all(home.join("rule-sets")).unwrap();
+    fs::write(p.cfg_dir.join("managed-core.txt"), "meowz").unwrap();
+    for (_, spec) in cfg["rule-providers"].as_mapping().unwrap() {
+        let path = spec["path"].as_str().unwrap();
+        fs::write(home.join(path), path).unwrap();
+    }
+    let staged = prepare(&p, yaml, binary, None, LIMIT).unwrap();
+    for (_, spec) in cfg["rule-providers"].as_mapping().unwrap() {
+        let path = spec["path"].as_str().unwrap();
+        assert_eq!(fs::read_to_string(staged.0.join(path)).unwrap(), path);
+    }
+    assert!(!p.cfg_dir.join("rule-sets").exists());
+    let sub = "proxy-providers: {sub: {path: ./sub.txt}}";
+    assert!(prepare(&p, sub, binary, None, LIMIT).err().unwrap().contains("sub.txt"));
+}
+
+#[test]
+#[ignore = "downloads public smart-ru-lite lists and requires TEST_MEOWZ, no TUN"]
+fn cold_lite_profile() {
+    let (_dir, p) = fixture();
+    let binary = fs::canonicalize(std::env::var_os("TEST_MEOWZ").unwrap()).unwrap();
+    let profile = format!(
+        "tun: {{enable: false}}\nproxies: [{{name: sample, type: http, server: 127.0.0.1, port: 1}}]\n{}",
+        crate::presets::PRESET_SMART_RU_LITE_YAML
+    );
+    let yaml = meowz::adapt(&profile).unwrap();
+    let staged = prepare(&p, &yaml, &binary, None, Duration::from_secs(15)).unwrap();
+    let cfg: serde_yaml_ng::Value = serde_yaml_ng::from_str(&yaml).unwrap();
+    for (_, spec) in cfg["rule-providers"].as_mapping().unwrap() {
+        assert!(staged.0.join(spec["path"].as_str().unwrap()).is_file());
+    }
+    assert!(!p.cfg_dir.join("rule-sets").exists());
+    assert_eq!(fs::read_to_string(p.config_yaml()).unwrap(), "original");
 }

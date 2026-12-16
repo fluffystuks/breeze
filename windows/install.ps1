@@ -23,7 +23,8 @@ switch ($cpu) {
 }
 
 function Get-VerifiedFile($url, $path, $hash) {
-    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $path
+    Write-Host "Скачиваю $([IO.Path]::GetFileName($url))..."
+    Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -Uri $url -OutFile $path
     if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $hash) {
         throw "SHA-256 mismatch: $url"
     }
@@ -37,7 +38,8 @@ $asset = "mihomo-lite-windows-$arch.exe"
 $tmp = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
-    Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS.txt" -OutFile "$tmp\sums.txt"
+    Write-Host "Загружаю контрольные суммы для Windows $arch..."
+    Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 -Uri "$base/SHA256SUMS.txt" -OutFile "$tmp\sums.txt"
     $sums = Get-Content -Raw -LiteralPath "$tmp\sums.txt"
     if ($sums -notmatch "(?m)^([a-f0-9]{64}) +$([regex]::Escape($asset))\r?$") {
         throw "Missing SHA-256 for $asset"
@@ -52,6 +54,7 @@ try {
         if (!$core) { throw "Missing mihomo.exe in archive" }
         Copy-Item -LiteralPath $core.FullName -Destination $coreExe
     }
+    Write-Host "Устанавливаю vpn.exe и настраиваю запуск..."
     $tray = Get-CimInstance Win32_Process -Filter "Name='vpn.exe'" | Where-Object {
         $_.ExecutablePath -eq $vpnExe -and $_.CommandLine -like '*tray run*'
     }

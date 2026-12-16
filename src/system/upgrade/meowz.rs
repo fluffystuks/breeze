@@ -159,7 +159,7 @@ fn deploy(paths: &Paths, binary: &Path, _: &str) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn deploy(_: &Paths, binary: &Path, sha: &str) -> Result<(), String> {
-    let script = include_str!("../../../experiments/meowz/install-macos.sh");
+    let script = include_str!("install-macos.sh");
     let mut command = if std::env::args().nth(1).as_deref() == Some("tray") {
         // Keep paths and the embedded installer out of AppleScript source.
         let mut command = Command::new("/usr/bin/osascript");

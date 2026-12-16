@@ -1,15 +1,16 @@
 mod autoupdate;
 pub(crate) mod core_switch;
+mod diagnostics;
 mod tray_process;
 mod update_check;
 mod upgrade;
 
 pub use autoupdate::cmd_autoupdate;
+pub use diagnostics::{cmd_doctor, cmd_status, mihomo_ram_mb};
 pub use tray_process::cmd_tray;
 #[cfg(any(not(target_os = "linux"), feature = "linux-tray"))]
 use tray_process::stop_tray;
 pub use update_check::cmd_update_check;
-use update_check::show_update_hint;
 #[cfg(any(target_os = "macos", windows, feature = "linux-tray"))]
 pub use update_check::{
     fetch_remote_version, is_update_check_enabled, is_version_greater, now_unix_secs,
@@ -30,13 +31,12 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use crate::api::{api_get, get_secret, last_delay, resolve_active_chain, resolve_group_name, API_BASE};
+use crate::api::{get_secret, API_BASE};
 use crate::config::update_cfg;
 use crate::core::Core;
 #[cfg(target_os = "macos")]
 use crate::paths::write_utf8_file;
-use crate::paths::{Paths, VERSION};
-use crate::presets::{get_mode, get_preset};
+use crate::paths::Paths;
 
 pub fn show_help() {
     println!(
@@ -111,86 +111,6 @@ fn is_core_running(core: Core) -> bool {
             .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains(&image))
             .unwrap_or(false)
     }
-}
-
-#[cfg(unix)]
-fn process_memory(core: Core) -> Option<(i32, f64)> {
-    let out = Command::new("ps").args(["-A", "-o", "pid=,rss=,comm="]).output().ok()?;
-    String::from_utf8_lossy(&out.stdout).lines().find_map(|line| {
-        let mut parts = line.split_whitespace();
-        let pid = parts.next()?.parse().ok()?;
-        let rss_kib: f64 = parts.next()?.parse().ok()?;
-        let comm = parts.next()?;
-        (comm.rsplit('/').next() == Some(core.name())).then_some((pid, rss_kib / 1024.0))
-    })
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn parse_top_memory(output: &str, pid: i32) -> Option<String> {
-    output.lines().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        if fields.next()?.parse::<i32>().ok()? != pid {
-            return None;
-        }
-        let value = fields.next()?.trim_end_matches(['+', '-']);
-        let unit = match value.chars().last()? {
-            'K' => "КиБ",
-            'M' => "МиБ",
-            'G' => "ГиБ",
-            'B' => "Б",
-            _ => return None,
-        };
-        let number = &value[..value.len() - 1];
-        number.parse::<f64>().ok()?;
-        Some(format!("{number} {unit}"))
-    })
-}
-
-#[cfg(target_os = "macos")]
-fn mac_memory(pid: i32) -> Option<String> {
-    // macOS top can read MEM for the root-owned service without elevation.
-    let out = Command::new("/usr/bin/top")
-        .args(["-l", "1", "-pid", &pid.to_string(), "-stats", "pid,mem"])
-        .output().ok()?;
-    parse_top_memory(&String::from_utf8_lossy(&out.stdout), pid)
-}
-
-fn memory_label(_core: Core) -> String {
-    #[cfg(unix)]
-    if let Some((_pid, rss)) = process_memory(_core) {
-        #[cfg(target_os = "macos")]
-        if let Some(footprint) = mac_memory(_pid) {
-            return format!(" | Память macOS: {footprint} | RSS: {rss:.1} МиБ");
-        }
-        return format!(" | RSS: {rss:.1} МиБ");
-    }
-    #[cfg(windows)]
-    if let Some(mb) = windows_ram_mb(_core) {
-        return format!(" | Рабочий набор: {mb:.1} МиБ");
-    }
-    String::new()
-}
-
-// Keep the existing reload threshold based on RSS, independent of status formatting.
-pub fn mihomo_ram_mb() -> Option<f64> {
-    #[cfg(unix)]
-    {
-        process_memory(Core::Mihomo).map(|(_, rss)| rss)
-    }
-
-    #[cfg(windows)]
-    windows_ram_mb(Core::Mihomo)
-}
-
-#[cfg(windows)]
-fn windows_ram_mb(core: Core) -> Option<f64> {
-    let command = format!(
-        "(Get-Process -Name {} -ErrorAction Stop | Select-Object -First 1).WorkingSet64",
-        core.name()
-    );
-    let output = hidden("powershell.exe").args(["-NoProfile", "-Command", &command]).output().ok()?;
-    let bytes = String::from_utf8_lossy(&output.stdout).trim().parse::<u64>().ok()?;
-    Some(bytes as f64 / 1048576.0)
 }
 
 pub fn open_web_ui(paths: &Paths) -> i32 {
@@ -471,202 +391,6 @@ pub fn managed_core_running(paths: &Paths) -> Result<bool, String> {
     info.running(observed).map(|core| core.is_some())
 }
 
-pub fn cmd_status(paths: &Paths, measure: bool) -> i32 {
-    let preset = get_preset(paths);
-    let saved_mode = get_mode(paths);
-
-    let active = {
-        let info = core_switch::CoreInfo::read(paths);
-        println!("{}", info.summary());
-        match core_switch::observed(paths).and_then(|process| info.running(process)) {
-            Ok(core) => core,
-            Err(e) => {
-                eprintln!("Не удалось подтвердить состояние VPN. {e}");
-                return 1;
-            }
-        }
-    };
-    let Some(core) = active else {
-        println!("Статус: ВЫКЛЮЧЕН");
-        println!("Пресет: {preset} | Режим: {saved_mode}");
-        show_update_hint(paths);
-        return 0;
-    };
-
-    let ram_str = memory_label(core);
-    println!("Статус: ВКЛЮЧЁН ({}){ram_str}", core.name());
-
-    let mode = match api_get(paths, "/configs", 2) {
-        Ok(cfg) => {
-            let mode = cfg.get("mode").and_then(|v| v.as_str()).unwrap_or(&saved_mode);
-            println!("Пресет: {preset} | Режим: {mode}");
-            mode.to_owned()
-        }
-        Err(_) => {
-            println!("Пресет: {preset} | API недоступен ({API_BASE})");
-            show_update_hint(paths);
-            return 0;
-        }
-    };
-
-    if let Ok(root) = api_get(paths, "/proxies", 2) {
-        if let Some(proxies) = root.get("proxies").and_then(|v| v.as_object()) {
-            let group = match mode.as_str() {
-                "direct" => "DIRECT".to_owned(),
-                "global" => "GLOBAL".to_owned(),
-                _ => resolve_group_name(proxies, ""),
-            };
-            let chain = resolve_active_chain(proxies, &group);
-            let leaf = chain.last().unwrap_or(&group);
-            if chain.is_empty() {
-                println!("Маршрут: {group}");
-            } else {
-                println!("Сервер ({group}): {}", chain.join(" -> "));
-            }
-            if matches!(leaf.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP") {
-                println!("Пинг сервера неприменим для {leaf}");
-            } else if measure {
-                match crate::api::measure_delay(paths, leaf) {
-                    Ok(d) => println!("Пинг сейчас: {d} мс"),
-                    Err(e) => {
-                        eprintln!("Не удалось измерить пинг: {e}");
-                        return 1;
-                    }
-                }
-            } else if let Some(d) = last_delay(proxies, leaf) {
-                println!("Последний замер: {d} мс");
-            } else {
-                println!("Нет замера задержки. Проверить: vpn status --ping");
-            }
-        }
-    }
-
-    show_update_hint(paths);
-    0
-}
-
-pub fn cmd_doctor(paths: &Paths) -> i32 {
-    let preset = get_preset(paths);
-    let sec = get_secret(paths);
-
-    println!("=== mihomo-lite doctor (v{VERSION}) ===");
-    println!("Конфиг-директория: {}", paths.cfg_dir.display());
-    let (core, active) = {
-        let info = core_switch::CoreInfo::read(paths);
-        println!("{}", info.summary());
-        if let Err(e) = info.preferred.as_ref() {
-            println!("[WARN] Ошибка чтения core.txt ({e})");
-        }
-        if info.preferred == Ok(Core::MeowZ) || info.installed {
-            let state = if info.installed { "найден" } else { "не установлен" };
-            println!("MeowZ: {state} ({})", Core::MeowZ.binary(paths).display());
-            if info.preferred != info.managed {
-                println!("[WARN] Выбор ядра не применён. Для MeowZ ещё идёт проверка TUN.");
-            }
-        }
-        let process = core_switch::observed(paths).and_then(|process| info.running(process));
-        match (info.managed, process) {
-            (Ok(core), Ok(active)) => (core, active),
-            (Err(e), _) | (_, Err(e)) => {
-                println!("[FAIL] {e}");
-                return 1;
-            }
-        }
-    };
-    let name = core.name();
-    if let Some(running) = active {
-        let ram = memory_label(running);
-        println!("[OK] Процесс: {} запущен{ram}", running.name());
-    } else {
-        println!("[FAIL] Процесс {name} не запущен (выполните: vpn on)");
-    }
-
-    let home = match core {
-        Core::Mihomo => paths.cfg_dir.clone(),
-        Core::MeowZ => paths.cfg_dir.join("meowz"),
-    };
-    let config = home.join("config.yaml");
-    let binary = core.binary(paths);
-    if !binary.exists() {
-        println!("[FAIL] Ядро {name} не найдено: {}", binary.display());
-    } else if config.exists() {
-        let valid = Command::new(&binary)
-            .args(["-t", "-f"])
-            .arg(&config)
-            .arg("-d")
-            .arg(&home)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if valid {
-            println!(
-                "[OK] Конфиг валиден ({} | пресет: {preset})",
-                config.display()
-            );
-        } else {
-            println!("[FAIL] Ошибка в конфиге: {}", config.display());
-        }
-    } else {
-        println!(
-            "[FAIL] Конфиг не найден: {} (выполните: vpn add <URL>)",
-            config.display()
-        );
-    }
-
-    if active.is_some() {
-        match api_get(paths, "/version", 2) {
-            Ok(v) => {
-                let ver = v.get("version").and_then(|x| x.as_str()).unwrap_or("ok");
-                let auth_state = if sec.is_empty() {
-                    "без токена — выполните vpn update"
-                } else {
-                    "защищён токеном"
-                };
-                println!("[OK] API {API_BASE} отвечает ({name} {ver}, {auth_state})");
-                if let Ok(cfg) = api_get(paths, "/configs", 3) {
-                    let tun_on = cfg
-                        .get("tun")
-                        .and_then(|t| t.get("enable"))
-                        .and_then(|e| e.as_bool())
-                        .unwrap_or(false);
-                    let sniff_on = cfg
-                        .get("sniffing")
-                        .and_then(|s| s.as_bool())
-                        .unwrap_or(false);
-                    let mode = cfg.get("mode").and_then(|m| m.as_str()).unwrap_or("?");
-                    println!(
-                        "[{}] TUN: {} | Sniffer: {} | Режим: {mode}",
-                        if tun_on { "OK" } else { "FAIL" },
-                        if tun_on { "включён" } else { "выключен" },
-                        if sniff_on { "включён" } else { "выключен" }
-                    );
-                }
-            }
-            Err(_) => {
-                println!("[FAIL] API {API_BASE} недоступен (или неверный api.secret)");
-            }
-        }
-    }
-
-    let probe = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(4))
-        .timeout_read(Duration::from_secs(4))
-        .build();
-    if probe.head("https://ya.ru").call().is_ok() {
-        println!("[OK] Доступ к РФ-сайтам (ya.ru) работает");
-    } else {
-        println!("[WARN] ya.ru не ответил за 4с");
-    }
-    if probe.head("https://www.gstatic.com/generate_204").call().is_ok() {
-        println!("[OK] Доступ к зарубежным сайтам работает");
-    } else {
-        println!("[WARN] gstatic.com не ответил за 4с");
-    }
-    0
-}
-
 pub fn cmd_autostart(paths: &Paths, arg: &str) -> i32 {
     let sub = if arg.is_empty() { "status" } else { arg };
     #[cfg(target_os = "macos")]
@@ -927,18 +651,4 @@ pub fn cmd_uninstall(paths: &Paths) -> i32 {
         println!("mihomo-lite удалён.");
     }
     0
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_top_memory;
-
-    #[test]
-    fn memory_matches_only_the_requested_pid() {
-        let out = "Processes: 500 total\nPID MEM\n111 1G\n12 43M+\n";
-        assert_eq!(parse_top_memory(out, 12).as_deref(), Some("43 МиБ"));
-        assert_eq!(parse_top_memory(out, 111).as_deref(), Some("1 ГиБ"));
-        assert_eq!(parse_top_memory(out, 11), None);
-        assert_eq!(parse_top_memory("12 N/A", 12), None);
-    }
 }

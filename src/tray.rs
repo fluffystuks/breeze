@@ -29,6 +29,11 @@ pub fn run_tray(paths: &Paths) -> i32 {
 
 #[cfg(any(target_os = "macos", windows, feature = "linux-tray"))]
 mod native {
+    mod icon;
+    mod menu;
+
+    use icon::make_shield_icon;
+    use menu::build_menu;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -37,10 +42,8 @@ mod native {
     use serde_json::json;
     use tao::event::Event;
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
-    use tray_icon::menu::{
-        CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
-    };
-    use tray_icon::{Icon, TrayIconBuilder};
+    use tray_icon::menu::{MenuEvent, MenuId};
+    use tray_icon::TrayIconBuilder;
 
     use crate::api::{
         api_get, api_request, last_delay, percent_encode, resolve_active_chain, resolve_group_name, tray_get,
@@ -134,85 +137,6 @@ mod native {
         StateUpdated(TrayState),
         Polled(Arc<TrayState>, TrayState),
         MenuClicked(MenuId),
-    }
-
-    fn make_shield_icon(r: u8, g: u8, b: u8) -> Icon {
-        let size: u32 = 32;
-        let mut rgba = vec![0u8; (size * size * 4) as usize];
-
-        // Simple 6-point shield polygon rasterization
-        let poly: [(f32, f32); 6] = [
-            (16.0, 2.0),
-            (28.0, 7.0),
-            (27.0, 17.0),
-            (16.0, 30.0),
-            (5.0, 17.0),
-            (4.0, 7.0),
-        ];
-
-        for y in 0..size {
-            for x in 0..size {
-                let px = x as f32 + 0.5;
-                let py = y as f32 + 0.5;
-                if point_in_polygon(px, py, &poly) {
-                    let dist = min_edge_distance(px, py, &poly);
-                    let idx = ((y * size + x) * 4) as usize;
-                    if dist < 1.8 {
-                        // White border
-                        rgba[idx] = 255;
-                        rgba[idx + 1] = 255;
-                        rgba[idx + 2] = 255;
-                        rgba[idx + 3] = 255;
-                    } else {
-                        rgba[idx] = r;
-                        rgba[idx + 1] = g;
-                        rgba[idx + 2] = b;
-                        rgba[idx + 3] = 255;
-                    }
-                }
-            }
-        }
-
-        Icon::from_rgba(rgba, size, size).expect("valid tray icon RGBA")
-    }
-
-    fn point_in_polygon(x: f32, y: f32, poly: &[(f32, f32)]) -> bool {
-        let mut inside = false;
-        let mut j = poly.len() - 1;
-        for i in 0..poly.len() {
-            let (xi, yi) = poly[i];
-            let (xj, yj) = poly[j];
-            let intersect = ((yi > y) != (yj > y))
-                && (x < (xj - xi) * (y - yi) / (yj - yi + f32::EPSILON) + xi);
-            if intersect {
-                inside = !inside;
-            }
-            j = i;
-        }
-        inside
-    }
-
-    fn min_edge_distance(px: f32, py: f32, poly: &[(f32, f32)]) -> f32 {
-        let mut best = f32::MAX;
-        for i in 0..poly.len() {
-            let (x1, y1) = poly[i];
-            let (x2, y2) = poly[(i + 1) % poly.len()];
-            let dx = x2 - x1;
-            let dy = y2 - y1;
-            let len_sq = dx * dx + dy * dy;
-            let t = if len_sq > 0.0 {
-                (((px - x1) * dx + (py - y1) * dy) / len_sq).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let cx = x1 + t * dx;
-            let cy = y1 + t * dy;
-            let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
-            if d < best {
-                best = d;
-            }
-        }
-        best
     }
 
     #[derive(serde::Deserialize)]
@@ -377,49 +301,6 @@ mod native {
         String::new()
     }
 
-    fn append_cores(menu: &Menu, state: &TrayState) {
-        let Some(info) = &state.cores else { return };
-        let name = info.managed.as_ref().map(|core| core.name()).unwrap_or("ошибка чтения");
-        let choices = Submenu::new(format!("Ядро клиента ({name})"), true);
-        for (core, label) in [(Core::Mihomo, "mihomo"), (Core::MeowZ, "MeowZ (экспериментально)")] {
-            let checked = info.preferred == Ok(core);
-            let _ = choices.append(&CheckMenuItem::with_id(
-                format!("core:{}", core.name()), label, info.managed.is_ok() && (!checked || info.managed != Ok(core)), checked, None,
-            ));
-        }
-        if !info.installed {
-            let label = if cfg!(windows) {
-                "Установить MeowZ 1.4.1 и Wintun"
-            } else {
-                "Установить MeowZ 1.4.1"
-            };
-            let _ = choices.append(&MenuItem::with_id(
-                "core:install", label, true, None,
-            ));
-        }
-        let note = if let Some(error) = &state.core_error {
-            error.as_str()
-        } else if info.managed.is_err() {
-            "Ошибка чтения managed-core.txt"
-        } else if info.preferred.is_err() {
-            "Ошибка чтения core.txt — выберите ядро"
-        } else if info.managed == Ok(Core::MeowZ) {
-            match (state.running, state.tun_enabled) {
-                (_, Some(true)) => "MeowZ: TUN включён",
-                (_, Some(false)) => "MeowZ: TUN выключен",
-                (true, None) => "MeowZ запущен. Статус TUN неизвестен",
-                (false, None) if state.process_error.is_some() => "Статус MeowZ неизвестен",
-                (false, None) => "Выбран MeowZ. VPN выключен",
-            }
-        } else if !info.installed {
-            "MeowZ не установлен"
-        } else {
-            "MeowZ с TUN доступен для smart-ru-lite"
-        };
-        let _ = choices.append(&MenuItem::with_id("core_note", note, false, None));
-        let _ = menu.append(&choices);
-    }
-
     fn select_core(paths: &Paths, id: &str) -> Result<(), String> {
         if id == "install" {
             return crate::system::install_official_meowz(paths);
@@ -461,117 +342,6 @@ mod native {
         drop(lock);
         Core::Mihomo.save_preference(&paths).unwrap();
         assert_eq!(CoreInfo::read(&paths), initial);
-    }
-
-    fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool) -> Menu {
-        let menu = Menu::new();
-
-        if let Some(error) = &st.process_error {
-            let _ = menu.append(&MenuItem::with_id("hdr", error, false, None));
-            append_cores(&menu, st);
-            let _ = menu.append(&MenuItem::with_id("quit", "Закрыть иконку", true, None));
-            return menu;
-        }
-
-        let status_label = if !st.running {
-            "○ VPN: Выключен".to_string()
-        } else if !st.api_ok {
-            "⏸ VPN: API недоступен".to_string()
-        } else if st.mode == "direct" {
-            "⏸ VPN: Пауза (Direct)".to_string()
-        } else {
-            let srv = if st.server.is_empty() {
-                &st.mode
-            } else {
-                &st.server
-            };
-            format!("● VPN: {srv}")
-        };
-        let _ = menu.append(&MenuItem::with_id("hdr", status_label, false, None));
-        let _ = menu.append(&PredefinedMenuItem::separator());
-
-        if !st.running {
-            let _ = menu.append(&MenuItem::with_id("vpn_on", "▶ Подключиться (vpn on)", true, None));
-        } else if st.mode == "direct" {
-            let _ = menu.append(&MenuItem::with_id("mode:rule", "▶ Продолжить VPN (Rule)", true, None));
-        } else {
-            let _ = menu.append(&MenuItem::with_id("mode:direct", "⏸ Пауза (Direct)", true, None));
-        }
-
-        append_cores(&menu, st);
-
-        if st.running && !st.group.is_empty() && !st.nodes.is_empty() {
-            let srv_menu = Submenu::new(format!("Сменить сервер ({})", st.group), true);
-            let _ = srv_menu.append(&MenuItem::with_id("ping", "↻ Пинг серверов", true, None));
-            let _ = srv_menu.append(&PredefinedMenuItem::separator());
-            for node in &st.nodes {
-                let label = match st.delays.get(node) {
-                    Some(d) => format!("{node}  ({d} ms)"),
-                    None => node.clone(),
-                };
-                let id = format!("node:{node}");
-                let checked = *node == st.current;
-                let _ = srv_menu.append(&CheckMenuItem::with_id(id, label, true, checked, None));
-            }
-            let _ = menu.append(&srv_menu);
-        }
-
-        if st.running {
-            let mode_menu = Submenu::new(format!("Режим ({})", st.mode), true);
-            for (id, title) in [
-                ("rule", "По правилам (Rule)"),
-                ("global", "Всё через VPN (Global)"),
-                ("direct", "Напрямую (Direct)"),
-            ] {
-                let _ = mode_menu.append(&CheckMenuItem::with_id(
-                    format!("mode:{id}"),
-                    title,
-                    true,
-                    st.mode == id,
-                    None,
-                ));
-            }
-            let _ = menu.append(&mode_menu);
-        }
-
-        let _ = menu.append(&PredefinedMenuItem::separator());
-        let _ = menu.append(&MenuItem::with_id("ui", "Открыть Web UI", true, None));
-        let _ = menu.append(&MenuItem::with_id("update_sub", "Обновить подписку", true, None));
-
-        if !st.available_update.is_empty() && is_version_greater(&st.available_update, VERSION) {
-            let _ = menu.append(&MenuItem::with_id(
-                "upgrade_client",
-                format!("⬆ Обновить клиент (v{})", st.available_update),
-                true,
-                None,
-            ));
-        } else {
-            let _ = menu.append(&MenuItem::with_id(
-                "check_update",
-                "Проверить обновления",
-                true,
-                None,
-            ));
-        }
-
-        let setting = is_update_check_enabled(paths);
-        let label = if setting.is_err() {
-            "Автопроверка недоступна — проверьте update-check.off"
-        } else if toggle_failed {
-            "Автопроверка обновлений — не удалось сохранить"
-        } else {
-            "Автопроверка обновлений"
-        };
-        let _ = menu.append(&CheckMenuItem::with_id(
-            "toggle_autocheck", label, setting.is_ok(), setting.unwrap_or(false), None,
-        ));
-
-        let _ = menu.append(&PredefinedMenuItem::separator());
-        if st.running {
-            let _ = menu.append(&MenuItem::with_id("vpn_off", "Выключить VPN (vpn off)", true, None));
-        }
-        let _ = menu.append(&MenuItem::with_id("quit", "Закрыть иконку", true, None));
-        menu
     }
 
     pub fn run(paths: Paths) -> i32 {

@@ -20,11 +20,7 @@ sub.txt
 custom-rules.txt
 /target/
 
-# Local macOS experiment state, generated profiles and binaries
+# Local backups and private macOS test bundles
+/.local-backups/
 /VPN.zip
-/MeowZ-Mac/.allow-geodema-hwid
-/MeowZ-Mac/.meowz-report-key
-/MeowZ-Mac/MeowZ-отчёт.txt
-/MeowZ-Mac/VPN/lab/
-/MeowZ-Mac/VPN/meowz
-/MeowZ-Mac/VPN/restore-dec14.sh
+/MeowZ-Mac/

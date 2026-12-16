@@ -164,8 +164,14 @@ pub(in crate::system) fn check_architecture() -> Result<()> {
 }
 
 pub(crate) fn install_meowz(paths: &Paths) -> Result<()> {
-    check_architecture()?;
     paths.ensure_cfg_dir().map_err(|e| e.to_string())?;
+    let _lock = update_lock(paths)?;
+    install_meowz_locked(paths)
+}
+
+pub(super) fn install_meowz_locked(paths: &Paths) -> Result<()> {
+    check_architecture()?;
+    println!("Скачиваю MeowZ 1.4.1 и Wintun, проверяю SHA-256...");
     let (arch, digest) = if cfg!(target_arch = "aarch64") {
         (
             "aarch64",
@@ -198,7 +204,6 @@ pub(crate) fn install_meowz(paths: &Paths) -> Result<()> {
     let binary = source.join("meowz.exe");
     check_native_pe(&binary)?;
     check_native_pe(&source.join("wintun.dll"))?;
-    let _lock = update_lock(paths)?;
     if PlatformService(paths).running()? == Some(Core::MeowZ) {
         return Err("Перед заменой MeowZ выполните vpn off".into());
     }

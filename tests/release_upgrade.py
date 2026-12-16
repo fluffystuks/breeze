@@ -68,8 +68,7 @@ with tempfile.TemporaryDirectory(prefix="vpn upgrade ") as name:
                 else:
                     for folder in ["src", "windows"]:
                         shutil.copytree(folder, old / folder)
-                    for file in ["Cargo.toml", "Cargo.lock", "build.rs", "experiments/meowz/install-macos.sh"]:
-                        (old / file).parent.mkdir(parents=True, exist_ok=True)
+                    for file in ["Cargo.toml", "Cargo.lock", "build.rs"]:
                         shutil.copy2(file, old / file)
                     replace(old / "src/paths.rs", 'env!("CARGO_PKG_VERSION")', '"0.0.0"')
 

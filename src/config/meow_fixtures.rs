@@ -1,3 +1,4 @@
+use super::profile::{inject_custom_rules, transform_clash_yaml};
 use super::*;
 use serde_yaml_ng::Value;
 
@@ -79,7 +80,7 @@ fn preset_matrix() {
 }
 
 #[test]
-#[ignore = "export synthetic configs for experiments/meow/compare.py"]
+#[ignore = "export synthetic configs for routing comparisons"]
 fn export_configs() {
     let root = PathBuf::from(env::var_os("MEOW_FIXTURES").unwrap());
     fs::create_dir(&root).unwrap();
@@ -147,7 +148,7 @@ fn export_configs() {
 }
 
 #[test]
-#[ignore = "export smart-ru with upstream list URLs for experiments/meowz/smart_ru_ab.py"]
+#[ignore = "export smart-ru with upstream list URLs for core comparisons"]
 fn export_full_smart_ru() {
     let root = PathBuf::from(env::var_os("MEOW_FIXTURES").unwrap());
     let rules = fs::read_to_string(env::var_os("MEOW_AB_RULES").unwrap()).unwrap();

@@ -1,4 +1,0 @@
-run,core,cycle,phase,records,footprint,rss,peak,cpu_ms
-1,mihomo,0,idle,0,25.079,48.141,26.001,139.184
-1,mihomo,1,open,48,26.813,49.328,26.813,191.031
-1,mihomo,1,closed,48,26.907,49.453,26.907,197.795
