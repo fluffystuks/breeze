@@ -1,5 +1,6 @@
 use super::reload::{
-    check_provider_update, refresh_subscription, reload_rules, replace_subscription, rules_only_reload,
+    check_provider_update, refresh_subscription, reload_rules, replace_subscription,
+    rules_only_reload,
 };
 use super::*;
 use Core::{MeowZ, Mihomo};
@@ -18,6 +19,7 @@ fn fixture() -> (PrivateDir, Paths) {
 
 #[derive(Default)]
 struct Fake {
+    startup: Option<Core>,
     active: Option<Core>,
     selected: String,
     fault: &'static str,
@@ -25,6 +27,23 @@ struct Fake {
 }
 
 impl Service for Fake {
+    fn startup_mode(&self, source: Core, _: Core) -> Result<Startup> {
+        Ok(if self.startup == Some(source) {
+            Startup::Enabled
+        } else {
+            Startup::Off
+        })
+    }
+
+    fn move_startup(&mut self, _: Core, to: Core, _: Startup) -> Result<()> {
+        self.startup = None;
+        if self.fault == "startup" && to == MeowZ {
+            return Err("startup failed".into());
+        }
+        self.startup = Some(to);
+        Ok(())
+    }
+
     fn running(&self) -> Result<Option<Core>> {
         Ok(self.active)
     }
@@ -81,15 +100,17 @@ fn stage(paths: &Paths) -> PrivateDir {
 
 #[test]
 fn round_trip_running_and_stopped() {
-    for running in [true, false] {
+    for (running, enabled) in [(true, true), (false, true), (true, false), (false, false)] {
         let (_dir, p) = fixture();
         let mut svc = Fake {
+            startup: enabled.then_some(Mihomo),
             active: running.then_some(Mihomo),
             selected: "second".into(),
             ..Fake::default()
         };
         handover(&p, &mut svc, Mihomo, MeowZ, Some(stage(&p))).unwrap();
         assert_eq!(svc.active, running.then_some(MeowZ));
+        assert_eq!(svc.startup, enabled.then_some(MeowZ));
         assert_eq!(managed(&p).unwrap(), MeowZ);
         assert_eq!(svc.selected, "second");
         assert_eq!(
@@ -98,6 +119,7 @@ fn round_trip_running_and_stopped() {
         );
         handover(&p, &mut svc, MeowZ, Mihomo, None).unwrap();
         assert_eq!(svc.active, running.then_some(Mihomo));
+        assert_eq!(svc.startup, enabled.then_some(Mihomo));
         assert_eq!(managed(&p).unwrap(), Mihomo);
         assert_eq!(svc.selected, "second");
         assert_eq!(fs::read_to_string(p.config_yaml()).unwrap(), "original");
@@ -145,7 +167,7 @@ fn repeat_handover_with_nonwritable_runtime_files() {
 #[test]
 fn failures_restore_profile_and_selections() {
     for fault in [
-        "start", "api", "missing", "ignored", "stop", "commit", "stuck",
+        "startup", "start", "api", "missing", "ignored", "stop", "commit", "stuck",
     ] {
         let (_dir, p) = fixture();
         let old = p.cfg_dir.join("meowz");
@@ -155,6 +177,7 @@ fn failures_restore_profile_and_selections() {
         let mut svc = Fake {
             active: Some(Mihomo),
             selected: "second".into(),
+            startup: Some(Mihomo),
             fault,
             ..Fake::default()
         };
@@ -162,6 +185,7 @@ fn failures_restore_profile_and_selections() {
             fs::create_dir(p.cfg_dir.join("managed-core.txt")).unwrap();
         }
         let error = handover(&p, &mut svc, Mihomo, MeowZ, Some(stage(&p))).unwrap_err();
+        assert_eq!(svc.startup, Some(Mihomo));
         assert_eq!(Core::preference(&p).unwrap(), Mihomo);
         assert_eq!(fs::read_to_string(p.config_yaml()).unwrap(), "original");
         if fault == "stuck" {
@@ -235,6 +259,14 @@ impl Drop for Local<'_> {
 }
 
 impl Service for Local<'_> {
+    fn startup_mode(&self, _: Core, _: Core) -> Result<Startup> {
+        Ok(Startup::Off)
+    }
+
+    fn move_startup(&mut self, _: Core, _: Core, _: Startup) -> Result<()> {
+        panic!("local tests must not modify system startup")
+    }
+
     fn running(&self) -> Result<Option<Core>> {
         Ok(self.child.as_ref().map(|(c, _)| *c))
     }

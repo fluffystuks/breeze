@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+mod service;
+
 use std::os::windows::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
 
@@ -37,6 +39,13 @@ fn main() -> ExitCode {
     let (Some(mode), Some(binary)) = (args.next(), args.next()) else {
         return ExitCode::FAILURE;
     };
+    if mode == "service" {
+        return if args.next().is_none() && service::dispatch() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     if mode == "interrupt" {
         let pid = binary.to_str().and_then(|value| value.parse::<u32>().ok());
         return if args.next().is_none() && pid.is_some_and(interrupt) {
@@ -79,6 +88,8 @@ fn main() -> ExitCode {
             .arg(&dir)
             .arg("-f")
             .arg(dir.join("config.yaml"));
+    } else if mode == "login" {
+        child.args(["on", "--no-update"]);
     } else if mode == "tray" {
         child.args(["tray", "on"]);
     } else if mode == "update" {

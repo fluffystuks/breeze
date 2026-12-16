@@ -86,6 +86,8 @@ pub fn show_help() {
   help                                 Показать эту справку"#,
         max_hours = autoupdate::MAX_HOURS
     );
+    #[cfg(windows)]
+    println!("  service [install|remove|status]      Служба VPN для Windows");
 }
 
 pub fn is_mihomo_running() -> bool {
@@ -598,6 +600,10 @@ pub fn cmd_uninstall(paths: &Paths) -> i32 {
 
     #[cfg(windows)]
     {
+        if let Err(e) = core_switch::windows_backend::remove_service(paths) {
+            eprintln!("{e}");
+            return 1;
+        }
         // Windows locks the running executable until this process exits.
         let dir = match std::path::absolute(&paths.cfg_dir) {
             Ok(dir) => dir,

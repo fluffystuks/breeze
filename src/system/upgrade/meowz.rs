@@ -115,6 +115,7 @@ fn install_bytes(paths: &Paths, bytes: &[u8], sha: &str) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
+        core_switch::windows_backend::check_core_update(paths)?;
         core_switch::windows_backend::check_native_pe(&binary)?;
         if core_switch::managed(paths)? == Core::MeowZ {
             core_switch::windows_backend::check_switch()?;

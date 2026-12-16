@@ -109,6 +109,12 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
+      - name: Test demand-start Windows service with offline dummy cores
+        shell: powershell
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./windows/test-service.ps1
+
       - name: Check Windows installer and launcher migration
         shell: powershell
         run: |
