@@ -963,9 +963,10 @@ dependencies = [
 
 [[package]]
 name = "mihomo-lite"
-version = "1.0.16"
+version = "1.0.17"
 dependencies = [
  "base64",
+ "cc",
  "getrandom",
  "idna",
  "libc",
@@ -976,6 +977,7 @@ dependencies = [
  "tao",
  "tray-icon",
  "ureq",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

@@ -2,6 +2,12 @@ use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=windows/launcher.rs");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=src/tray/native/panel.m");
+        cc::Build::new().file("src/tray/native/panel.m").flag("-fobjc-arc").compile("tray_panel");
+        println!("cargo:rustc-link-lib=framework=AppKit");
+        println!("cargo:rustc-link-lib=framework=QuartzCore");
+    }
     if env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;
     }

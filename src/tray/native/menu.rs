@@ -1,4 +1,43 @@
 use super::TrayState;
+use tray_icon::menu::{Icon, IconMenuItem};
+
+enum Action {
+    Connect,
+    Pause,
+    Resume,
+    Disconnect,
+}
+
+fn connection_item(action: Action) -> IconMenuItem {
+    use Action::*;
+    let (id, label, color) = match action {
+        Connect => ("vpn_on", "Подключиться", [22, 163, 94]),
+        Resume => ("mode:rule", "Вернуться к правилам", [22, 163, 94]),
+        Pause => ("mode:direct", "Приостановить VPN", [217, 139, 12]),
+        Disconnect => ("vpn_off", "Отключить VPN", [220, 68, 68]),
+    };
+    // Supersample the small glyphs for smooth edges at native menu size.
+    let mut pixels = Vec::with_capacity(16 * 16 * 4);
+    for y in 0..16 {
+        for x in 0..16 {
+            let mut coverage = 0u32;
+            for sample in 0..16 {
+                let x = x as f32 + ((sample % 4) as f32 + 0.5) / 4.0;
+                let y = y as f32 + ((sample / 4) as f32 + 0.5) / 4.0;
+                let inside = match action {
+                    Connect | Resume => x >= 4.0 && x + 1.6 * (y - 8.0).abs() <= 14.0,
+                    Pause => (2.0..5.0).contains(&(x - 8.0).abs()) && (y - 8.0).abs() < 6.0,
+                    Disconnect => (x - 8.0).abs().max((y - 8.0).abs()) < 5.0,
+                };
+                coverage += u32::from(inside);
+            }
+            pixels.extend_from_slice(&color);
+            pixels.push((coverage * 255 / 16) as u8);
+        }
+    }
+    IconMenuItem::with_id(id, label, true, Icon::from_rgba(pixels, 16, 16).ok(), None)
+}
+
 use crate::core::Core;
 use crate::paths::{Paths, VERSION};
 use crate::system::{is_update_check_enabled, is_version_greater};
@@ -65,25 +104,25 @@ pub(super) fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool) -> 
         let _ = menu.append(&MenuItem::with_id("core_error", error, false, None));
     }
     let ready = st.process_error.is_none() && st.running && st.api_ok;
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    if !st.running && st.process_error.is_none() {
-        let _ = menu.append(&MenuItem::with_id("vpn_on", "Подключиться", true, None));
-    } else if ready && st.mode == "direct" {
-        let _ = menu.append(&MenuItem::with_id(
-            "mode:rule",
-            "Вернуться к правилам",
-            true,
-            None,
-        ));
-    } else if ready {
-        let _ = menu.append(&MenuItem::with_id(
-            "mode:direct",
-            "Приостановить VPN",
-            true,
-            None,
-        ));
+    if st.process_error.is_none() {
+        if !st.running {
+            let _ = menu.append(&connection_item(Action::Connect));
+        } else {
+            if ready {
+                let action = if st.mode == "direct" {
+                    Action::Resume
+                } else {
+                    Action::Pause
+                };
+                let _ = menu.append(&connection_item(action));
+            }
+            let _ = menu.append(&connection_item(Action::Disconnect));
+        }
     }
 
+    if ready {
+        let _ = menu.append(&PredefinedMenuItem::separator());
+    }
     if ready && !st.group.is_empty() && !st.nodes.is_empty() {
         let srv_menu = Submenu::new("Сменить сервер", true);
         let _ = srv_menu.append(&MenuItem::with_id("group", &st.group, false, None));
@@ -102,12 +141,18 @@ pub(super) fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool) -> 
     }
 
     if ready {
-        let mode_menu = Submenu::new("Режим маршрутизации", true);
-        for (id, title) in [
+        let modes = [
             ("rule", "По правилам"),
             ("global", "Всё через VPN"),
             ("direct", "Напрямую"),
-        ] {
+        ];
+        let title = modes
+            .iter()
+            .find(|(id, _)| *id == st.mode)
+            .map(|(_, title)| format!("Режим · {title}"))
+            .unwrap_or_else(|| "Режим маршрутизации".into());
+        let mode_menu = Submenu::new(title, true);
+        for (id, title) in modes {
             let _ = mode_menu.append(&CheckMenuItem::with_id(
                 format!("mode:{id}"),
                 title,
@@ -119,9 +164,7 @@ pub(super) fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool) -> 
         let _ = menu.append(&mode_menu);
     }
 
-    if ready || st.process_error.is_none() && !st.running {
-        let _ = menu.append(&PredefinedMenuItem::separator());
-    }
+    let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&MenuItem::with_id("ui", "Открыть Web UI", ready, None));
     let _ = menu.append(&MenuItem::with_id(
         "update_sub",
@@ -130,6 +173,33 @@ pub(super) fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool) -> 
         None,
     ));
 
+    if update_available(st) {
+        let _ = menu.append(&MenuItem::with_id(
+            "upgrade_client",
+            format!("Обновить до v{}", st.available_update),
+            true,
+            None,
+        ));
+    }
+    let settings = build_settings(paths, st, toggle_failed, false);
+    let _ = menu.append(&settings);
+    #[cfg(target_os = "macos")]
+    super::panel::set_settings(&settings);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&MenuItem::with_id("quit", "Закрыть трей", true, None));
+    menu
+}
+
+fn update_available(st: &TrayState) -> bool {
+    !st.available_update.is_empty() && is_version_greater(&st.available_update, VERSION)
+}
+
+pub(super) fn build_settings(
+    paths: &Paths,
+    st: &TrayState,
+    toggle_failed: bool,
+    include_upgrade: bool,
+) -> Submenu {
     let settings = Submenu::new("Настройки", true);
     append_cores(&settings, st);
     let _ = settings.append(&MenuItem::with_id(
@@ -138,13 +208,15 @@ pub(super) fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool) -> 
         false,
         None,
     ));
-    if !st.available_update.is_empty() && is_version_greater(&st.available_update, VERSION) {
-        let _ = menu.append(&MenuItem::with_id(
-            "upgrade_client",
-            format!("Обновить до v{}", st.available_update),
-            true,
-            None,
-        ));
+    if update_available(st) {
+        if include_upgrade {
+            let _ = settings.append(&MenuItem::with_id(
+                "upgrade_client",
+                format!("Обновить до v{}", st.available_update),
+                true,
+                None,
+            ));
+        }
     } else {
         let _ = settings.append(&MenuItem::with_id(
             "check_update",
@@ -153,7 +225,6 @@ pub(super) fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool) -> 
             None,
         ));
     }
-
     let setting = is_update_check_enabled(paths);
     let label = if setting.is_err() {
         "Автопроверка недоступна — проверьте update-check.off"
@@ -170,16 +241,10 @@ pub(super) fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool) -> 
         None,
     ));
 
-    let _ = menu.append(&settings);
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    if st.running && st.process_error.is_none() {
-        let _ = menu.append(&MenuItem::with_id("vpn_off", "Отключить VPN", true, None));
-    }
-    let _ = menu.append(&MenuItem::with_id("quit", "Закрыть трей", true, None));
-    menu
+    settings
 }
 
-fn status_label(st: &TrayState) -> String {
+pub(super) fn status_label(st: &TrayState) -> String {
     if let Some(error) = &st.process_error {
         return error.clone();
     }
