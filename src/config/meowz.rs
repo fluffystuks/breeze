@@ -2,15 +2,63 @@
 use serde_yaml_ng::Value;
 use std::collections::HashSet;
 
+pub(crate) fn adapt_profile(paths: &crate::paths::Paths, yaml: &str) -> Result<String, &'static str> {
+    if cfg!(windows) {
+        match std::fs::read_to_string(paths.cfg_dir.join("meowz-muxcool.txt")) {
+            Ok(names) => return adapt_selected(yaml, names.trim_start_matches('\u{feff}')),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("не удалось прочитать meowz-muxcool.txt"),
+        }
+    }
+    adapt(yaml)
+}
+
 pub(crate) fn adapt(yaml: &str) -> Result<String, &'static str> {
+    adapt_selected(yaml, "")
+}
+
+fn adapt_selected(yaml: &str, names: &str) -> Result<String, &'static str> {
     // Parser diagnostics may contain subscription credentials.
     let cfg = serde_yaml_ng::from_str(yaml).map_err(|_| "некорректный YAML")?;
     let mut adapted = expand_groups(cfg)?;
+    let selected: HashSet<_> = names
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !selected.is_empty() {
+        apply_muxcool(adapted.get_mut("proxies"), &selected);
+        if let Some(providers) = adapted.get_mut("proxy-providers").and_then(Value::as_mapping_mut) {
+            for (_, provider) in providers.iter_mut() {
+                apply_muxcool(provider.get_mut("payload"), &selected);
+            }
+        }
+    }
     // MeowZ runs in a child directory of the mihomo profile.
     if adapted["external-ui"] == "ui" {
         adapted["external-ui"] = "../ui".into();
     }
     serde_yaml_ng::to_string(&adapted).map_err(|_| "ошибка сериализации YAML")
+}
+
+fn apply_muxcool(nodes: Option<&mut Value>, selected: &HashSet<&str>) {
+    let Some(nodes) = nodes.and_then(Value::as_sequence_mut) else {
+        return;
+    };
+    for node in nodes {
+        if node["type"] != "vless"
+            || node["packet-encoding"] != "xudp"
+            || !node["name"].as_str().is_some_and(|name| selected.contains(name))
+        {
+            continue;
+        }
+        if let Some(smux) = node.get_mut("smux") {
+            if smux["enabled"].as_bool() == Some(true) && smux["protocol"] == "smux" {
+                smux["protocol"] = "muxcool".into();
+                smux["padding"] = Value::Bool(false);
+            }
+        }
+    }
 }
 
 fn expand_groups(mut cfg: Value) -> Result<Value, &'static str> {
@@ -104,4 +152,29 @@ fn expand_groups(mut cfg: Value) -> Result<Value, &'static str> {
         }
     }
     Ok(cfg)
+}
+
+#[test]
+fn muxcool_only_changes_selected_vless_entries() {
+    let yaml = r#"
+proxies:
+  - &nl {name: NL, type: vless, packet-encoding: xudp, smux: {enabled: true, protocol: smux, padding: true}}
+  - {name: NL2, type: vless, packet-encoding: xudp, smux: {enabled: true, protocol: smux}}
+proxy-providers:
+  pool: {type: inline, payload: [*nl]}
+proxy-groups:
+  - {name: Discord, type: select, proxies: [NL, NL2]}
+rules: ['MATCH,Discord']
+dns: {enable: false}
+"#;
+    let original = adapt(yaml).unwrap();
+    let changed = adapt_selected(yaml, "NL\r\n").unwrap();
+    let mut expected: Value = serde_yaml_ng::from_str(&original).unwrap();
+    let actual: Value = serde_yaml_ng::from_str(&changed).unwrap();
+    let mux: Value = serde_yaml_ng::from_str("{enabled: true, protocol: muxcool, padding: false}").unwrap();
+    expected["proxies"][0]["smux"] = mux.clone();
+    expected["proxy-providers"]["pool"]["payload"][0]["smux"] = mux;
+    assert_eq!(actual, expected);
+    assert_eq!(adapt_selected(&changed, "NL").unwrap(), changed);
+    assert_eq!(adapt_selected(yaml, "other").unwrap(), original);
 }

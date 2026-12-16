@@ -345,7 +345,7 @@ pub(crate) fn select(paths: &Paths, target: Core) -> Result<()> {
     };
     let mut service = PlatformService(paths);
     let candidate = if target == Core::MeowZ {
-        let yaml = meowz::adapt(&profile)?;
+        let yaml = meowz::adapt_profile(paths, &profile)?;
         let binary = target.binary(paths);
         #[cfg(windows)]
         if tun_enabled(paths, &get_preset(paths)) {

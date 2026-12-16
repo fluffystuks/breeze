@@ -19,7 +19,7 @@ pub(crate) fn preview(
     if timeout.is_zero() {
         return Err("Исчерпан таймаут обновления".into());
     }
-    let candidate = meowz::adapt(yaml)?;
+    let candidate = meowz::adapt_profile(paths, yaml)?;
     let binary = Core::MeowZ.binary(paths);
     if binary.is_file() {
         prepare(paths, &candidate, &binary, pending_sub, timeout)?;
