@@ -113,16 +113,41 @@ fn is_core_running(core: Core) -> bool {
     }
 }
 
+fn web_ui_url(secret: &str, builtin: bool) -> String {
+    let path = if builtin { "/ui" } else { "/ui/" };
+    let mut url = format!("{API_BASE}{path}");
+    if !secret.is_empty() {
+        let encoded = crate::api::percent_encode(secret);
+        if builtin {
+            url.push_str(&format!("#token={encoded}"));
+        } else {
+            url.push_str(&format!("#/setup?hostname=127.0.0.1&port=9090&secret={encoded}&http=true"));
+        }
+    }
+    url
+}
+
+#[test]
+fn dashboard_routes_and_fragments() {
+    assert_eq!(web_ui_url("", true), "http://127.0.0.1:9090/ui");
+    assert_eq!(web_ui_url("a&b", true), "http://127.0.0.1:9090/ui#token=a%26b");
+    assert!(web_ui_url("a&b", false).ends_with("/ui/#/setup?hostname=127.0.0.1&port=9090&secret=a%26b&http=true"));
+}
+
 pub fn open_web_ui(paths: &Paths) -> i32 {
-    let sec = get_secret(paths);
-    let url = if sec.is_empty() {
-        format!("{API_BASE}/ui/")
-    } else {
-        format!(
-            "{API_BASE}/ui/#/setup?hostname=127.0.0.1&port=9090&secret={}&http=true",
-            crate::api::percent_encode(&sec)
-        )
-    };
+    // MeowZ can also serve an external dashboard. Identify its built-in
+    // panel without sending credentials or following redirects.
+    let builtin = matches!(Core::preference(paths), Ok(Core::MeowZ))
+        && ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout(Duration::from_secs(2))
+            .build()
+            .get(&format!("{API_BASE}/ui"))
+            .call()
+            .ok()
+            .and_then(|response| response.into_string().ok())
+            .is_some_and(|html| html.contains("meowz-secret"));
+    let url = web_ui_url(&get_secret(paths), builtin);
 
     #[cfg(target_os = "macos")]
     let _ = Command::new("open").arg(&url).status();

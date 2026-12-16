@@ -442,7 +442,8 @@ mod native {
                             return;
                         }
                         if id_str == "ui" {
-                            open_web_ui(&paths);
+                            let paths = paths.clone();
+                            std::thread::spawn(move || open_web_ui(&paths));
                             return;
                         }
                         if id_str == "toggle_autocheck" {

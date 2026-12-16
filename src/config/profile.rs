@@ -19,6 +19,7 @@ const PRESET_DNS_YAML: &str = r#"dns:
   fake-ip-filter:
     - "*.lan"
     - "*.local"
+    - "localhost"
     - "*.localhost"
     - "*.home.arpa"
     - "time.*.com"
@@ -267,6 +268,26 @@ pub fn inject_custom_rules(yaml: &str, custom_rules_text: &str) -> String {
     out
 }
 
+fn windows_loopback(yaml: &str) -> String {
+    inject_custom_rules(yaml, "DOMAIN-SUFFIX,localhost,DIRECT
+IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+IP-CIDR6,::1/128,DIRECT,no-resolve")
+}
+
+#[test]
+fn windows_callbacks_precede_preset_rules() {
+    for profile in [
+        build_v2ray_config("rule", "test", "smart-ru-lite"),
+        transform_clash_yaml("proxies: []", "rule", "test", "smart-ru-lite").unwrap(),
+    ] {
+        let cfg: serde_yaml_ng::Value = serde_yaml_ng::from_str(&windows_loopback(&profile)).unwrap();
+        assert_eq!(cfg["rules"][0], "DOMAIN-SUFFIX,localhost,DIRECT");
+        assert_eq!(cfg["rules"][1], "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve");
+        assert_eq!(cfg["rules"][2], "IP-CIDR6,::1/128,DIRECT,no-resolve");
+        assert!(cfg["dns"]["fake-ip-filter"].as_sequence().unwrap().iter().any(|v| v == "localhost"));
+    }
+}
+
 pub(super) fn build_profile(
     clash_yaml: Option<&str>,
     mode: &str,
@@ -278,6 +299,7 @@ pub(super) fn build_profile(
         Some(raw) => transform_clash_yaml(raw, mode, secret, preset)?,
         None => build_v2ray_config(mode, secret, preset),
     };
+    let yaml = if cfg!(windows) { windows_loopback(&yaml) } else { yaml };
     Ok(match custom_rules {
         Some(rules) => inject_custom_rules(&yaml, rules),
         None => yaml,
