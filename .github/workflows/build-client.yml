@@ -1,0 +1,154 @@
+name: Build and verify client
+
+on:
+  workflow_call:
+    inputs:
+      os:
+        required: true
+        type: string
+      target:
+        required: true
+        type: string
+      asset:
+        required: true
+        type: string
+      bin:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    runs-on: ${{ inputs.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ runner.os == 'Windows' && '1' || '0' }}
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ inputs.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: ${{ inputs.target }}
+          cache-bin: false
+
+      - name: Run tests
+        if: runner.os != 'Windows'
+        run: cargo test --locked --target ${{ inputs.target }}
+
+      - name: Build release binary
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+          CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --locked --release --target ${{ inputs.target }}
+
+      - name: Prepare artifact
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ inputs.target }}/release/${{ inputs.bin }}" "dist/${{ inputs.asset }}"
+
+      - name: Build Linux desktop client
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
+          cargo test --locked --features linux-tray --target ${{ inputs.target }}
+          cargo build --locked --release --features linux-tray --target ${{ inputs.target }}
+          cp "target/${{ inputs.target }}/release/vpn" "dist/${{ inputs.asset }}-tray"
+
+      - name: Upgrade to the candidate artifact
+        if: runner.os != 'Windows'
+        env:
+          ASSET: ${{ inputs.asset }}
+          TARGET_TRIPLE: ${{ inputs.target }}
+        run: |
+          python3 tests/release_upgrade.py "$ASSET"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            python3 tests/release_upgrade.py "$ASSET-tray"
+          fi
+
+      - name: Exercise install, offline startup, crash recovery and uninstall
+        if: runner.os != 'Windows'
+        run: python3 tests/release_smoke.py "${{ inputs.asset }}"
+
+      - name: Probe DNS interception and IPv6 routes in an isolated dual-stack network
+        if: inputs.os == 'ubuntu-latest'
+        run: sudo unshare --net bash tests/network.sh
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.asset }}
+          path: dist/${{ inputs.asset }}*
+
+  # These checks do not need the release binary.
+  windows-tests:
+    if: startsWith(inputs.os, 'windows-')
+    runs-on: ${{ inputs.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ inputs.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: ${{ inputs.target }}
+          cache-bin: false
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Check Windows installer and launcher migration
+        shell: powershell
+        run: |
+          $source = Get-Content -Raw windows/install.ps1
+          [void][scriptblock]::Create($source)
+          & ./windows/test-migration.ps1
+
+  # Both runners consume the exact executable that will be published.
+  windows-artifact:
+    if: startsWith(inputs.os, 'windows-')
+    needs: build
+    runs-on: ${{ inputs.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [upgrade, smoke]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ matrix.check == 'smoke' && '1' || '0' }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.asset }}
+          path: dist
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.check == 'upgrade'
+        with:
+          targets: ${{ inputs.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: matrix.check == 'upgrade'
+        with:
+          key: ${{ inputs.target }}
+          cache-bin: false
+      - name: Upgrade to the candidate artifact
+        if: matrix.check == 'upgrade'
+        env:
+          TARGET_TRIPLE: ${{ inputs.target }}
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+          CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+        run: python tests/release_upgrade.py "${{ inputs.asset }}"
+      - name: Exercise install, offline startup, crash recovery and uninstall
+        if: matrix.check == 'smoke'
+        run: python tests/release_smoke.py "${{ inputs.asset }}"

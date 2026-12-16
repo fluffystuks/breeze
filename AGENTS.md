@@ -35,7 +35,7 @@
 | Автодополнение (`zsh`, `bash`, `powershell`) | `src/completions.rs` |
 | Windows-лаунчер, его сборка и установка | `windows/launcher.rs`, `build.rs`, `src/windows.rs` |
 | Установщики | `install.sh`, `windows/install.ps1` |
-| Сборка релизов (CI/CD) | `.github/workflows/release.yml` |
+| Сборка и проверка клиентов, публикация релизов | `.github/workflows/build-client.yml`, `.github/workflows/release.yml` |
 | Версия клиента (semver) | `Cargo.toml`, `Cargo.lock`, `VERSION` |
 
 ### Как проследить вызов
@@ -80,4 +80,4 @@ bash -n install.sh
 
 Модульные тесты находятся рядом с реализацией. Для быстрой проверки запуска без сети и ошибок системных служб на Unix выполните `cargo test --offline --test lifecycle` (см. `tests/lifecycle.rs`).
 
-`tests/release_smoke.py` устанавливает сборку на одноразовой машине GitHub Actions. `tests/network.sh` меняет маршруты и запускается только в отдельном сетевом пространстве имён через `unshare -n` на одноразовой Linux-машине CI. Порядок запуска см. в `.github/workflows/release.yml`.
+`tests/release_smoke.py` устанавливает сборку на одноразовой машине GitHub Actions. `tests/network.sh` меняет маршруты и запускается только в отдельном сетевом пространстве имён через `unshare -n` на одноразовой Linux-машине CI. Порядок запуска см. в `.github/workflows/build-client.yml`.
