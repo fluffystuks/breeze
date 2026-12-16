@@ -34,7 +34,7 @@ pub(crate) fn update_profile(
     runtime_service(paths)?;
     let home = paths.cfg_dir.join("meowz");
     if PlatformService(paths).running()?.is_none() {
-        let candidate = meowz::adapt(yaml)?;
+        let candidate = meowz::adapt_profile(paths, yaml)?;
         let staged = prepare(paths, &candidate, &Core::MeowZ.binary(paths), raw, timeout)?;
         let mut files = files;
         files.push((home.join("config.yaml"), candidate));
@@ -56,7 +56,7 @@ pub(crate) fn update_profile(
         return save_config(paths, files);
     }
     let active = fs::read_to_string(home.join("config.yaml")).map_err(|e| e.to_string())?;
-    let candidate = meowz::adapt(yaml)?;
+    let candidate = meowz::adapt_profile(paths, yaml)?;
     // A running legacy profile still serves its old UI until the next start.
     // Compare every other field as before and persist the migration atomically.
     let migrated = migrate_dashboard(&active)?;
