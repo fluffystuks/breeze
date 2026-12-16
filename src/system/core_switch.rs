@@ -191,9 +191,6 @@ pub(crate) fn configure_autostart(paths: &Paths, action: &str) -> Result<()> {
         }
         "off" => remove_system_files(&[AUTOSTART]),
         "on" => {
-            if !tun_enabled(paths, &get_preset(paths)) {
-                return Err("Автозапуск MeowZ доступен для smart-ru-lite".into());
-            }
             if mihomo_autostart() {
                 return Err("Сначала отключите автозапуск mihomo".into());
             }
@@ -203,6 +200,8 @@ pub(crate) fn configure_autostart(paths: &Paths, action: &str) -> Result<()> {
             {
                 return Err("Не найдены установленное ядро, служба или конфигурация MeowZ".into());
             }
+            // launchd keeps its enabled state independently of the plist.
+            launchctl("enable", &[JOB])?;
             let status = Command::new("/usr/bin/sudo")
                 .args([
                     "/usr/bin/install",
