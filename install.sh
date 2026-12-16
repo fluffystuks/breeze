@@ -19,7 +19,6 @@ check_sha() {
 
 case "$OS:$ARCH" in
   Darwin:arm64|Darwin:aarch64) ASSET="mihomo-lite-darwin-arm64" ;;
-  Darwin:x86_64)               ASSET="mihomo-lite-darwin-amd64" ;;
   Linux:x86_64|Linux:amd64)    ASSET="mihomo-lite-linux-amd64" ;;
   Linux:aarch64|Linux:arm64)   ASSET="mihomo-lite-linux-arm64" ;;
   *)

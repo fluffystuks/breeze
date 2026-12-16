@@ -18,8 +18,6 @@ pub use update_check::{
 pub use upgrade::cmd_upgrade;
 #[cfg(any(target_os = "macos", windows, feature = "linux-tray"))]
 pub(crate) use upgrade::install_official_meowz;
-#[cfg(target_os = "macos")]
-pub use upgrade::upgrade_client;
 
 #[cfg(windows)]
 use crate::windows::hidden;

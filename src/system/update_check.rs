@@ -92,6 +92,7 @@ pub fn write_update_state(paths: &Paths, st: &UpdateState) {
 
 pub fn fetch_remote_version(timeout_secs: u64) -> Option<String> {
     let agent = ureq::AgentBuilder::new()
+        .https_only(true)
         .timeout_connect(Duration::from_secs(timeout_secs))
         .timeout_read(Duration::from_secs(timeout_secs))
         .build();
@@ -105,7 +106,7 @@ pub fn fetch_remote_version(timeout_secs: u64) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.split('.').count() == 3 && trimmed
         .split('.')
-        .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        .all(|p| p.parse::<u32>().is_ok() && p.bytes().all(|b| b.is_ascii_digit()))
     {
         Some(trimmed.to_string())
     } else {

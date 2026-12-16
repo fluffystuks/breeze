@@ -735,16 +735,21 @@ mod native {
                                 let _ = act_proxy.send_event(UserEvent::StateUpdated(fresh));
                                 return;
                             } else if action_id == "upgrade_client" {
-                                #[cfg(any(windows, target_os = "linux"))]
                                 if let Ok(exe) = std::env::current_exe() {
-                                    // The updater stops the tray before replacing vpn.exe.
+                                    #[cfg(target_os = "macos")]
+                                    let mut updater = std::process::Command::new(exe);
                                     #[cfg(target_os = "linux")]
-                                    let _ = std::process::Command::new(exe).env("MIHOMO_TRAY_UPGRADE", "1").args(["upgrade", "client"]).spawn();
+                                    let mut updater = {
+                                        let mut command = std::process::Command::new(exe);
+                                        command.env("MIHOMO_TRAY_UPGRADE", "1");
+                                        command
+                                    };
                                     #[cfg(windows)]
-                                    let _ = crate::windows::hidden(exe).args(["upgrade", "client"]).spawn();
+                                    let mut updater = crate::windows::hidden(exe);
+                                    if let Err(e) = updater.args(["upgrade", "client"]).spawn() {
+                                        eprintln!("Не удалось запустить обновление: {e}");
+                                    }
                                 }
-                                #[cfg(target_os = "macos")]
-                                let _ = crate::system::upgrade_client(&act_paths);
                                 return;
                             }
 

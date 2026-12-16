@@ -1,8 +1,10 @@
+use std::io::Read;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use std::{env, fs};
 
-use super::tray_process::{is_tray_running, spawn_tray_detached, stop_tray};
+use super::tray_process::{is_tray_running, spawn_tray_at, stop_tray};
 use super::update_check::{
     fetch_remote_version, is_version_greater, now_unix_secs, write_update_state, UpdateState,
 };
@@ -42,7 +44,7 @@ fn client_hash<'a>(manifest: &'a str, asset: &str) -> Result<&'a str, String> {
         (fields.next()? == asset && fields.next().is_none()).then_some(hash)
     });
     match (matches.next(), matches.next()) {
-        (Some(hash), None) => Ok(hash),
+        (Some(hash), None) if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => Ok(hash),
         _ => Err(format!("Нет однозначной SHA-256 для {asset}")),
     }
 }
@@ -69,6 +71,16 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
         return Ok(false);
     }
 
+    paths.ensure_cfg_dir().map_err(|e| e.to_string())?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(paths.cfg_dir.join("client-upgrade.lock"))
+        .map_err(|e| format!("Не удалось открыть блокировку обновления: {e}"))?;
+    lock.try_lock().map_err(|e| format!("Не удалось заблокировать обновление клиента: {e}"))?;
+
     let asset = release_asset_name();
     let tag = format!("v{remote}");
     let base = format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}");
@@ -90,10 +102,15 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
         .call()
         .map_err(|e| format!("Ошибка скачивания {url}: {e}"))?;
 
+    const MAX_CLIENT_SIZE: u64 = 64 * 1024 * 1024;
     let mut bytes = Vec::new();
     resp.into_reader()
+        .take(MAX_CLIENT_SIZE + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Ошибка чтения бинарника: {e}"))?;
+    if bytes.len() as u64 > MAX_CLIENT_SIZE {
+        return Err("Размер клиента превышает 64 МиБ".into());
+    }
 
     verify_sha256(&bytes, expected)?;
     let current_exe = env::current_exe().map_err(|e| format!("Не удалось определить путь exe: {e}"))?;
@@ -113,23 +130,30 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
         fs::set_permissions(&tmp_exe, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
     }
 
+    check_client_version(&tmp_exe, &remote)?;
+
     let tray_was_running = is_tray_running();
     if tray_was_running {
         stop_tray();
-        std::thread::sleep(Duration::from_millis(300));
+        for _ in 0..10 {
+            if !is_tray_running() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
     }
 
     #[cfg(windows)]
     let replaced = replace_client(&current_exe, &tmp_exe);
     #[cfg(unix)]
     let replaced = if system_install {
-        install_binary(&tmp_exe, &current_exe)
+        install_system_client(&tmp_exe, &current_exe)
     } else {
         fs::rename(&tmp_exe, &current_exe).map_err(|e| format!("Не удалось заменить бинарник: {e}"))
     };
     if let Err(e) = replaced {
         if tray_was_running {
-            let _ = spawn_tray_detached();
+            let _ = spawn_tray_at(&current_exe);
         }
         return Err(e);
     }
@@ -154,9 +178,50 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
 
     println!("Клиент mihomo-lite обновлён: v{VERSION} -> v{remote}");
     if tray_was_running {
-        let _ = spawn_tray_detached();
+        if let Err(e) = spawn_tray_at(&current_exe) {
+            eprintln!("Не удалось вернуть значок трея: {e}");
+        }
     }
     Ok(true)
+}
+
+fn check_client_version(candidate: &Path, version: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    let mut command = hidden(candidate);
+    #[cfg(unix)]
+    let mut command = Command::new(candidate);
+    let output = command.arg("version").output()
+        .map_err(|e| format!("Не удалось запустить скачанный клиент: {e}"))?;
+    if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != format!("mihomo-lite v{version}") {
+        return Err(format!("Скачанный клиент не подтвердил версию v{version}"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn install_system_client(src: &Path, dest: &Path) -> Result<(), String> {
+    let elevate = if env::var("MIHOMO_TRAY_UPGRADE").as_deref() == Ok("1") {
+        "pkexec"
+    } else {
+        "sudo"
+    };
+    // Stage on the destination filesystem so the last operation is an atomic rename.
+    let script = r#"
+        set -eu
+        staged=$(/usr/bin/mktemp -- "${2}.XXXXXX")
+        trap '/usr/bin/rm -f -- "$staged"' EXIT
+        /usr/bin/install -m 755 -- "$1" "$staged"
+        /usr/bin/mv -fT -- "$staged" "$2"
+    "#;
+    let status = Command::new(elevate)
+        .args(["/bin/sh", "-c", script, "vpn-upgrade"])
+        .arg(src)
+        .arg(dest)
+        .status();
+    if !status.is_ok_and(|status| status.success()) {
+        return Err(format!("Не удалось установить {}", dest.display()));
+    }
+    Ok(())
 }
 
 fn install_binary(src: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
@@ -244,14 +309,6 @@ pub fn upgrade_core(paths: &Paths) -> i32 {
     }
     #[cfg(target_os = "macos")]
     {
-        match crate::system::core_switch::managed(paths) {
-            Ok(crate::core::Core::MeowZ) => {
-                eprintln!("Для MeowZ используйте experiments/meowz/install-macos.sh с проверенной сборкой.");
-                return 1;
-            }
-            Ok(crate::core::Core::Mihomo) => {}
-            Err(e) => { eprintln!("{e}"); return 1; }
-        }
         if paths.mihomo_bin != std::path::Path::new(crate::paths::MAC_CORE) {
             let status = Command::new("brew").args(["upgrade", "mihomo"]).status();
             return i32::from(!status.is_ok_and(|s| s.success()));

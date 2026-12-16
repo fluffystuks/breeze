@@ -1,4 +1,5 @@
 use std::process::{Command, Stdio};
+use std::path::Path;
 use std::{env, io};
 #[cfg(target_os = "macos")]
 use std::fs;
@@ -71,7 +72,10 @@ pub fn stop_tray() {
 }
 
 pub fn spawn_tray_detached() -> io::Result<()> {
-    let exe = env::current_exe()?;
+    spawn_tray_at(&env::current_exe()?)
+}
+
+pub(super) fn spawn_tray_at(exe: &Path) -> io::Result<()> {
     #[cfg(windows)]
     let mut cmd = hidden(exe);
     #[cfg(not(windows))]
