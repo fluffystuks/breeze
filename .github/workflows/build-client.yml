@@ -117,7 +117,11 @@ jobs:
           & ./windows/test-migration.ps1
 
   # Both runners consume the exact executable that will be published.
+  # Python launches Windows PowerShell 5.1. Avoid inheriting pwsh's PSModulePath.
   windows-artifact:
+    defaults:
+      run:
+        shell: bash
     if: startsWith(inputs.os, 'windows-')
     needs: build
     runs-on: ${{ inputs.os }}
