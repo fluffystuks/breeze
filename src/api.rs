@@ -391,6 +391,23 @@ pub fn cmd_use(paths: &Paths, pick_arg: &str, group_arg: &str) -> i32 {
     0
 }
 
+fn trace_port(meta: Option<&Value>) -> String {
+    match meta.and_then(|m| m.get("destinationPort")) {
+        Some(Value::String(port)) => port.clone(),
+        Some(Value::Number(port)) => port.to_string(),
+        _ => String::new(),
+    }
+}
+
+#[test]
+fn trace_port_handles_both_cores() {
+    for port in [json!("19300"), json!(19300)] {
+        assert_eq!(trace_port(Some(&json!({"destinationPort": port}))), "19300");
+    }
+    assert_eq!(trace_port(Some(&json!({"destinationPort": null}))), "");
+    assert_eq!(trace_port(None), "");
+}
+
 pub fn cmd_trace(paths: &Paths, limit: usize) -> i32 {
     let root = match api_get(paths, "/connections", 4) {
         Ok(v) => v,
@@ -415,9 +432,7 @@ pub fn cmd_trace(paths: &Paths, limit: usize) -> i32 {
             .filter(|s| !s.is_empty())
             .or_else(|| meta.and_then(|m| m.get("destinationIP").and_then(|v| v.as_str())))
             .unwrap_or("?");
-        let port = meta
-            .and_then(|m| m.get("destinationPort").and_then(|v| v.as_str()))
-            .unwrap_or("");
+        let port = trace_port(meta);
         let rule = c.get("rule").and_then(|v| v.as_str()).unwrap_or("");
         let payload = c.get("rulePayload").and_then(|v| v.as_str()).unwrap_or("");
         let chains: Vec<&str> = c
