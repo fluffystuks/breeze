@@ -141,6 +141,8 @@ mod native {
         StateUpdated(TrayState),
         Polled(Arc<TrayState>, TrayState),
         MenuClicked(MenuId),
+        #[cfg(any(windows, target_os = "macos"))]
+        RefreshMode,
         #[cfg(windows)]
         PanelClick(i32, i32),
         #[cfg(windows)]
@@ -366,34 +368,43 @@ mod native {
         let icon_paused = make_shield_icon(0xF5, 0x9E, 0x0B);
         let icon_off = make_shield_icon(0x6B, 0x72, 0x80);
 
-        let presentation = move |st: &TrayState| {
-            let (indicator, tooltip) = st.indicator();
+        let icon_for = move |indicator: &Indicator| {
             let icon = match indicator {
                 Indicator::Off => &icon_off,
                 Indicator::Paused => &icon_paused,
                 Indicator::Active => &icon_active,
             };
-            (icon.clone(), tooltip)
+            icon.clone()
         };
         let initial_state = Arc::new(fetch_state(&paths, ""));
-        let (icon, tooltip) = presentation(&initial_state);
-        let initial_menu = build_menu(&paths, &initial_state, false);
+        let (mut indicator, mut tooltip) = initial_state.indicator();
+        #[cfg(any(windows, target_os = "macos"))]
+        let mut lite = matches!(crate::system::tray_mode(&paths), Ok("lite"));
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let lite = true;
+        let initial_menu = build_menu(&paths, &initial_state, false, lite);
 
         let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(initial_menu))
             .with_tooltip(&tooltip)
-            .with_icon(icon)
+            .with_icon(icon_for(&indicator))
             .build()
             .expect("failed to build tray icon");
 
         #[cfg(target_os = "macos")]
         {
-            panel::install(proxy.clone(), &initial_state);
-            tray_icon.set_show_menu_on_left_click(false);
+            panel::install(proxy.clone());
+            if !lite {
+                panel::update(&initial_state);
+            }
+            tray_icon.set_show_menu_on_left_click(lite);
         }
 
         #[cfg(windows)]
-        let mut panel = windows_panel::Panel::install(&tray_icon, proxy.clone());
+        let mut panel = {
+            windows_panel::Panel::listen(proxy.clone());
+            if lite { None } else { windows_panel::Panel::install(&tray_icon, proxy.clone()) }
+        };
 
         let shared_state = Arc::new(Mutex::new(initial_state.clone()));
 
@@ -409,6 +420,10 @@ mod native {
         thread::spawn(move || {
             let mut ticks: u64 = 0;
             loop {
+                #[cfg(any(windows, target_os = "macos"))]
+                if poll_proxy.send_event(UserEvent::RefreshMode).is_err() {
+                    break;
+                }
                 let previous = poll_state.lock().unwrap().clone();
                 let update = if ticks % 50 == 0 {
                     check_update_if_due(&poll_paths, false)
@@ -444,18 +459,22 @@ mod native {
                     // An action may have finished while an earlier poll was in flight.
                     UserEvent::Polled(previous, _) if !Arc::ptr_eq(&previous, &last_state) => {}
                     UserEvent::StateUpdated(st) | UserEvent::Polled(_, st) => {
-                        let (icon, tooltip) = presentation(&st);
-                        let _ = tray_icon.set_icon(Some(icon));
-                        let _ = tray_icon.set_tooltip(Some(tooltip));
-                        let new_menu = build_menu(&paths, &st, false);
+                        let (next, text) = st.indicator();
+                        if next != indicator && tray_icon.set_icon(Some(icon_for(&next))).is_ok() {
+                            indicator = next;
+                        }
+                        if text != tooltip && tray_icon.set_tooltip(Some(&text)).is_ok() {
+                            tooltip = text;
+                        }
+                        let new_menu = build_menu(&paths, &st, false, lite);
                         tray_icon.set_menu(Some(Box::new(new_menu)));
-                        #[cfg(target_os = "macos")]
-                        panel::update(&st);
                         #[cfg(windows)]
                         if let Some(panel) = &mut panel {
                             panel.refresh(&paths, &st, false);
                         }
                         last_state = Arc::new(st);
+                        #[cfg(target_os = "macos")]
+                        if !lite { panel::update(&last_state); }
                         *shared_state.lock().unwrap() = last_state.clone();
                     }
                     #[cfg(windows)]
@@ -470,7 +489,36 @@ mod native {
                             panel.navigate(settings, &paths, &last_state);
                         }
                     }
+                    #[cfg(any(windows, target_os = "macos"))]
+                    UserEvent::RefreshMode => {
+                        let Ok(mode) = crate::system::tray_mode(&paths) else { return };
+                        if lite == (mode == "lite") { return; }
+                        lite = mode == "lite";
+                        #[cfg(windows)]
+                        {
+                            panel = if lite { None } else {
+                                windows_panel::Panel::install(&tray_icon, proxy.clone())
+                            };
+                            tray_icon.set_show_menu_on_left_click(panel.is_none());
+                        }
+                        #[cfg(target_os = "macos")]
+                        {
+                            tray_icon.set_show_menu_on_left_click(lite);
+                            if !lite { panel::update(&last_state); }
+                        }
+                        tray_icon.set_menu(Some(Box::new(build_menu(&paths, &last_state, false, lite))));
+                    }
                     UserEvent::MenuClicked(id) => {
+                        #[cfg(any(windows, target_os = "macos"))]
+                        if let Some(mode) = id.0.strip_prefix("tray:") {
+                            if let Err(e) = crate::system::set_tray_mode(&paths, mode) {
+                                eprintln!("Не удалось сохранить интерфейс трея: {e}");
+                                tray_icon.set_menu(Some(Box::new(build_menu(&paths, &last_state, false, lite))));
+                            } else {
+                                let _ = proxy.send_event(UserEvent::RefreshMode);
+                            }
+                            return;
+                        }
                         let id_str = id.0.as_str();
                         if id_str == "quit" {
                             *control_flow = ControlFlow::Exit;
@@ -478,18 +526,7 @@ mod native {
                         }
                         if id_str == "ui" {
                             let paths = paths.clone();
-                            std::thread::spawn(move || {
-                                // A development tray can differ from the installed CLI.
-                                // launchd does not inherit the user's shell PATH.
-                                #[cfg(target_os = "macos")]
-                                if let Some(home) = std::env::var_os("HOME") {
-                                    let cli = std::path::PathBuf::from(home).join(".local/bin/vpn");
-                                    if std::process::Command::new(cli).arg("ui").status().is_ok() {
-                                        return;
-                                    }
-                                }
-                                open_web_ui(&paths);
-                            });
+                            std::thread::spawn(move || open_web_ui(&paths));
                             return;
                         }
                         if id_str == "toggle_autocheck" {
@@ -498,7 +535,7 @@ mod native {
                             if let Err(e) = &result {
                                 eprintln!("Не удалось изменить автопроверку обновлений: {e}");
                             }
-                            let new_menu = build_menu(&paths, &last_state, result.is_err());
+                            let new_menu = build_menu(&paths, &last_state, result.is_err(), lite);
                             #[cfg(windows)]
                             if let Some(panel) = &mut panel {
                                 panel.refresh(&paths, &last_state, result.is_err());

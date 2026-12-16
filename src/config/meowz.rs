@@ -5,7 +5,11 @@ use std::collections::HashSet;
 pub(crate) fn adapt(yaml: &str) -> Result<String, &'static str> {
     // Parser diagnostics may contain subscription credentials.
     let cfg = serde_yaml_ng::from_str(yaml).map_err(|_| "некорректный YAML")?;
-    let adapted = expand_groups(cfg)?;
+    let mut adapted = expand_groups(cfg)?;
+    // MeowZ runs in a child directory of the mihomo profile.
+    if adapted["external-ui"] == "ui" {
+        adapted["external-ui"] = "../ui".into();
+    }
     serde_yaml_ng::to_string(&adapted).map_err(|_| "ошибка сериализации YAML")
 }
 

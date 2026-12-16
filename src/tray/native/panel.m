@@ -14,13 +14,20 @@ static NSColor *rgb(unsigned value) {
                                blue:(value & 255) / 255.0 alpha:1];
 }
 
-@interface MLPanel : NSViewController
+@interface MLPanel : NSViewController <NSPopoverDelegate>
 @property BOOL showingSettings;
 @property (strong) NSMutableArray<NSMenuItem *> *settingsItems;
 - (void)render;
 @end
 
 @implementation MLPanel
+- (void)popoverDidClose:(NSNotification *)notification {
+    if (notification.object == popover) {
+        popover = nil;
+        state = nil;
+    }
+}
+
 - (void)loadView {
     self.view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 340, 344)];
     self.view.wantsLayer = YES;
@@ -69,7 +76,8 @@ static NSColor *rgb(unsigned value) {
     button.identifier = action;
     button.frame = frame;
     button.bordered = NO;
-    button.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+    button.font = [NSFont systemFontOfSize:14 weight:NSFontWeightMedium];
+    button.contentTintColor = rgb(0xe4ecfa);
     button.wantsLayer = YES;
     button.layer.cornerRadius = 9;
     button.layer.backgroundColor = rgb(0x252f41).CGColor;
@@ -77,60 +85,108 @@ static NSColor *rgb(unsigned value) {
     return button;
 }
 
-- (void)activateSetting:(NSButton *)button {
-    NSMenuItem *item = self.settingsItems[button.tag];
+- (void)activateSetting:(NSControl *)control {
+    NSInteger index = control.tag;
+    if ([control isKindOfClass:NSSegmentedControl.class])
+        index = ((NSSegmentedControl *)control).selectedSegment;
+    if (index < 0 || index >= (NSInteger)self.settingsItems.count) return;
+    NSMenuItem *item = self.settingsItems[index];
     NSMenu *menu = item.menu;
-    NSInteger index = [menu indexOfItem:item];
-    if (menu && index >= 0 && item.enabled) [menu performActionForItemAtIndex:index];
+    NSInteger position = [menu indexOfItem:item];
+    if (menu && position >= 0 && item.enabled) [menu performActionForItemAtIndex:position];
 }
 
-- (void)addSettings:(NSMenu *)menu to:(NSStackView *)stack {
-    for (NSMenuItem *item in menu.itemArray) {
-        if (item.separatorItem || item.hidden) continue;
-        if (item.submenu || !item.enabled) {
-            NSTextField *label = [NSTextField wrappingLabelWithString:item.title];
-            label.textColor = rgb(0xa6b6cc);
-            label.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
-            [stack addArrangedSubview:label];
-            if (item.submenu) [self addSettings:item.submenu to:stack];
-            continue;
-        }
-        NSString *title = item.state == NSControlStateValueOn ?
-            [@"✓  " stringByAppendingString:item.title] : item.title;
-        NSButton *button = [NSButton buttonWithTitle:title target:self action:@selector(activateSetting:)];
-        button.tag = self.settingsItems.count;
-        [self.settingsItems addObject:item];
-        button.bordered = NO;
-        button.alignment = NSTextAlignmentLeft;
-        button.toolTip = item.title;
-        button.wantsLayer = YES;
-        button.layer.cornerRadius = 8;
-        button.layer.backgroundColor = rgb(0x252f41).CGColor;
-        [button.heightAnchor constraintEqualToConstant:30].active = YES;
-        [stack addArrangedSubview:button];
-    }
+- (void)caption:(NSString *)text top:(CGFloat)top width:(CGFloat)width heading:(BOOL)heading {
+    NSTextField *field = [NSTextField labelWithString:text];
+    field.font = [NSFont systemFontOfSize:heading ? 15 : 13
+                                  weight:heading ? NSFontWeightSemibold : NSFontWeightRegular];
+    field.textColor = rgb(heading ? 0xf1f5ff : 0xbac8dc);
+    field.frame = NSMakeRect(26, 344 - top - 20, width, 20);
+    field.lineBreakMode = NSLineBreakByTruncatingTail;
+    field.toolTip = text;
+    [self.view addSubview:field];
+}
+
+- (void)cardAt:(CGFloat)top height:(CGFloat)height {
+    NSView *card = [[NSView alloc] initWithFrame:NSMakeRect(14, 344 - top - height, 312, height)];
+    card.wantsLayer = YES;
+    card.layer.cornerRadius = 13;
+    card.layer.backgroundColor = rgb(0x202a3a).CGColor;
+    [self.view addSubview:card];
+}
+
+- (void)settingButton:(NSMenuItem *)item top:(CGFloat)top {
+    NSButton *button = [NSButton buttonWithTitle:item.title target:self action:@selector(activateSetting:)];
+    button.tag = self.settingsItems.count;
+    [self.settingsItems addObject:item];
+    button.enabled = item.enabled;
+    button.bezelStyle = NSBezelStyleRounded;
+    button.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+    button.frame = NSMakeRect(21, 344 - top - 32, 298, 32);
+    [self.view addSubview:button];
 }
 
 - (void)renderSettings {
-    [self label:@"Настройки" y:301 size:18 color:rgb(0xe4ecfa)];
-    [self button:@"‹  Назад" id:@"back" frame:NSMakeRect(14, 299, 68, 28)];
-    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(14, 14, 312, 271)];
-    scroll.drawsBackground = NO;
-    scroll.hasVerticalScroller = YES;
-    NSStackView *stack = [NSStackView new];
-    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
-    stack.alignment = NSLayoutAttributeLeading;
-    stack.spacing = 7;
-    stack.edgeInsets = NSEdgeInsetsMake(5, 6, 5, 6);
+    [self label:@"Настройки" y:305 size:18 color:rgb(0xe4ecfa)];
+    [self button:@"‹ Назад" id:@"back" frame:NSMakeRect(14, 303, 74, 30)];
     self.settingsItems = [NSMutableArray new];
-    [self addSettings:settingsMenu to:stack];
-    for (NSView *row in stack.arrangedSubviews)
-        [row.widthAnchor constraintEqualToConstant:274].active = YES;
-    NSSize size = stack.fittingSize;
-    stack.frame = NSMakeRect(0, 0, scroll.contentSize.width, size.height);
-    scroll.documentView = stack;
-    [scroll.contentView scrollToPoint:NSMakePoint(0, MAX(0, size.height - scroll.contentSize.height))];
-    [self.view addSubview:scroll];
+    // build_settings supplies an optional core submenu, version, action and auto-check.
+    // The last submenu is the native interface picker.
+    if (!settingsMenu.numberOfItems) return;
+    NSArray<NSMenuItem *> *rows = [settingsMenu.itemArray subarrayWithRange:NSMakeRange(0, settingsMenu.numberOfItems - 1)];
+    [self button:@"Lite" id:@"tray:lite" frame:NSMakeRect(266, 303, 60, 30)].toolTip = @"Перейти на системное меню";
+    NSMenu *cores = rows.firstObject.submenu;
+    CGFloat top = 52;
+    if (cores.numberOfItems >= 3) {
+        [self cardAt:top height:140];
+        [self caption:@"Ядро VPN" top:top+10 width:284 heading:YES];
+        [self caption:@"MeowZ — экспериментальное ядро" top:top+31 width:284 heading:NO];
+        NSSegmentedControl *choice = [NSSegmentedControl segmentedControlWithLabels:@[@"mihomo", @"MeowZ"]
+            trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(activateSetting:)];
+        choice.frame = NSMakeRect(26, 344-top-82, 288, 28);
+        choice.segmentDistribution = NSSegmentDistributionFillEqually;
+        choice.selectedSegment = -1;
+        [choice setAccessibilityLabel:@"Ядро VPN"];
+        for (NSInteger i = 0; i < 2; i++) {
+            NSMenuItem *item = [cores itemAtIndex:i];
+            [self.settingsItems addObject:item];
+            if (item.state == NSControlStateValueOn) choice.selectedSegment = i;
+            [choice setEnabled:item.enabled || item.state == NSControlStateValueOn forSegment:i];
+        }
+        [self.view addSubview:choice];
+        if (cores.numberOfItems > 3)
+            [self settingButton:[cores itemAtIndex:2] top:top+92];
+        else {
+            NSTextField *note = [NSTextField wrappingLabelWithString:cores.itemArray.lastObject.title];
+            note.font = [NSFont systemFontOfSize:13];
+            note.textColor = rgb(0xbac8dc);
+            note.frame = NSMakeRect(26, 344-top-134, 288, 36);
+            note.toolTip = note.stringValue;
+            [self.view addSubview:note];
+        }
+        top += 150;
+    }
+    NSUInteger first = cores ? 1 : 0;
+    if (rows.count < first + 2) return;
+    [self cardAt:top height:128];
+    [self caption:rows[first].title top:top+12 width:288 heading:YES];
+    NSMenuItem *automatic = rows.lastObject;
+    if (@available(macOS 10.15, *)) {
+        [self caption:automatic.title top:top+46 width:228 heading:NO];
+        NSSwitch *toggle = [NSSwitch new];
+        toggle.state = automatic.state;
+        toggle.enabled = automatic.enabled;
+        toggle.target = self;
+        toggle.action = @selector(activateSetting:);
+        toggle.tag = self.settingsItems.count;
+        [self.settingsItems addObject:automatic];
+        [toggle setAccessibilityLabel:automatic.title];
+        toggle.frame = NSMakeRect(260, 344-top-68, 54, 24);
+        [self.view addSubview:toggle];
+    } else {
+        [self settingButton:automatic top:top+40];
+    }
+    if (rows.count > first + 2) [self settingButton:rows[first+1] top:top+83];
 }
 
 - (void)render {
@@ -180,14 +236,15 @@ static NSColor *rgb(unsigned value) {
     }
     [self label:state[@"status"] y:161 size:21 color:accent];
     NSString *server = state[@"server"];
-    NSNumber *delay = state[@"delays"][server];
+    NSNumber *delay = state[@"delay"] == NSNull.null ? nil : state[@"delay"];
     NSString *detail = delay.integerValue > 0 ?
         [NSString stringWithFormat:@"%@  ·  %@ мс", server, delay] : server;
     if (!detail.length) detail = running ? @"Нет данных о сервере" : @"Нажмите для подключения";
     if (state[@"error"] != NSNull.null) detail = state[@"error"];
-    [self label:detail y:138 size:12 color:muted];
+    [self label:detail y:138 size:13 color:muted];
 
     NSPopUpButton *nodes = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(17, 94, 306, 30) pullsDown:NO];
+    nodes.font = [NSFont systemFontOfSize:14];
     nodes.target = self;
     nodes.action = @selector(clicked:);
     nodes.enabled = selectable;
@@ -205,6 +262,7 @@ static NSColor *rgb(unsigned value) {
     NSSegmentedControl *mode = [NSSegmentedControl segmentedControlWithLabels:
         @[@"По правилам", @"Всё через VPN", @"Напрямую"] trackingMode:NSSegmentSwitchTrackingSelectOne
         target:self action:@selector(clicked:)];
+    mode.font = [NSFont systemFontOfSize:13];
     mode.frame = NSMakeRect(18, 58, 304, 28);
     mode.segmentDistribution = NSSegmentDistributionFillProportionally;
     NSUInteger index = [@[@"rule", @"global", @"direct"] indexOfObject:state[@"mode"]];
@@ -212,15 +270,19 @@ static NSColor *rgb(unsigned value) {
     mode.enabled = ready;
     [self.view addSubview:mode];
     [self button:@"Настройки" id:@"settings" frame:NSMakeRect(12, 9, 154, 42)];
-    NSButton *routing = [self button:@"Настройка\nмаршрутизации" id:@"ui"
+    NSButton *routing = [self button:@"Маршрутизация" id:@"ui"
                                frame:NSMakeRect(174, 9, 154, 42)];
-    routing.cell.wraps = YES;
+
     routing.enabled = ready;
 }
 @end
 
 void ml_settings(void *menu) {
     settingsMenu = (__bridge NSMenu *)menu;
+    if (!menu) {
+        [popover performClose:nil];
+        return;
+    }
     MLPanel *panel = (MLPanel *)popover.contentViewController;
     if (popover.shown && panel.showingSettings) [panel render];
 }
@@ -233,6 +295,8 @@ void ml_update(const char *json, void (*action)(const char *)) {
     if (popover.shown && !panel.showingSettings) [panel render];
 }
 
+bool ml_shown(void) { return popover.shown; }
+
 void ml_toggle(void) {
     if (popover.shown) {
         [popover performClose:nil];
@@ -243,7 +307,9 @@ void ml_toggle(void) {
     if (!popover) {
         popover = [NSPopover new];
         popover.behavior = NSPopoverBehaviorTransient;
-        popover.contentViewController = [MLPanel new];
+        MLPanel *controller = [MLPanel new];
+        popover.contentViewController = controller;
+        popover.delegate = controller;
     }
     MLPanel *panel = (MLPanel *)popover.contentViewController;
     panel.showingSettings = NO;

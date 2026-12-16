@@ -1,6 +1,4 @@
 use super::TrayState;
-use tray_icon::menu::{Icon, IconMenuItem};
-
 enum Action {
     Connect,
     Pause,
@@ -8,34 +6,15 @@ enum Action {
     Disconnect,
 }
 
-fn connection_item(action: Action) -> IconMenuItem {
+fn connection_item(action: Action) -> MenuItem {
     use Action::*;
-    let (id, label, color) = match action {
-        Connect => ("vpn_on", "Подключиться", [22, 163, 94]),
-        Resume => ("mode:rule", "Вернуться к правилам", [22, 163, 94]),
-        Pause => ("mode:direct", "Приостановить VPN", [217, 139, 12]),
-        Disconnect => ("vpn_off", "Отключить VPN", [220, 68, 68]),
+    let (id, label) = match action {
+        Connect => ("vpn_on", "Подключиться"),
+        Resume => ("mode:rule", "Вернуться к правилам"),
+        Pause => ("mode:direct", "Приостановить VPN"),
+        Disconnect => ("vpn_off", "Отключить VPN"),
     };
-    // Supersample the small glyphs for smooth edges at native menu size.
-    let mut pixels = Vec::with_capacity(16 * 16 * 4);
-    for y in 0..16 {
-        for x in 0..16 {
-            let mut coverage = 0u32;
-            for sample in 0..16 {
-                let x = x as f32 + ((sample % 4) as f32 + 0.5) / 4.0;
-                let y = y as f32 + ((sample / 4) as f32 + 0.5) / 4.0;
-                let inside = match action {
-                    Connect | Resume => x >= 4.0 && x + 1.6 * (y - 8.0).abs() <= 14.0,
-                    Pause => (2.0..5.0).contains(&(x - 8.0).abs()) && (y - 8.0).abs() < 6.0,
-                    Disconnect => (x - 8.0).abs().max((y - 8.0).abs()) < 5.0,
-                };
-                coverage += u32::from(inside);
-            }
-            pixels.extend_from_slice(&color);
-            pixels.push((coverage * 255 / 16) as u8);
-        }
-    }
-    IconMenuItem::with_id(id, label, true, Icon::from_rgba(pixels, 16, 16).ok(), None)
+    MenuItem::with_id(id, label, true, None)
 }
 
 use crate::core::Core;
@@ -50,9 +29,9 @@ fn append_cores(menu: &Submenu, state: &TrayState) {
         .as_ref()
         .map(|core| core.name())
         .unwrap_or("ошибка чтения");
-    let choices = Submenu::new(format!("Ядро · {name}"), true);
+    let choices = Submenu::new(format!("Ядро VPN · сейчас {name}"), true);
     for (core, label) in [
-        (Core::Mihomo, "mihomo"),
+        (Core::Mihomo, "mihomo (рекомендуется)"),
         (Core::MeowZ, "MeowZ (экспериментально)"),
     ] {
         let checked = info.preferred == Ok(core);
@@ -95,7 +74,7 @@ fn append_cores(menu: &Submenu, state: &TrayState) {
     let _ = menu.append(&choices);
 }
 
-pub(super) fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool) -> Menu {
+pub(super) fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool, _lite: bool) -> Menu {
     let menu = Menu::new();
 
     let status = status_label(st);
@@ -129,9 +108,13 @@ pub(super) fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool) -> 
         let _ = srv_menu.append(&MenuItem::with_id("ping", "Проверить задержку", true, None));
         let _ = srv_menu.append(&PredefinedMenuItem::separator());
         for node in &st.nodes {
+            let timed;
             let label = match st.delays.get(node) {
-                Some(d) if *d > 0 => format!("{node} · {d} мс"),
-                _ => node.clone(),
+                Some(d) if *d > 0 => {
+                    timed = format!("{node} · {d} мс");
+                    &timed
+                }
+                _ => node,
             };
             let id = format!("node:{node}");
             let checked = *node == st.current;
@@ -165,7 +148,7 @@ pub(super) fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool) -> 
     }
 
     let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&MenuItem::with_id("ui", "Открыть Web UI", ready, None));
+    let _ = menu.append(&MenuItem::with_id("ui", "Открыть zashboard", ready, None));
     let _ = menu.append(&MenuItem::with_id(
         "update_sub",
         "Обновить подписку",
@@ -173,7 +156,7 @@ pub(super) fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool) -> 
         None,
     ));
 
-    if update_available(st) {
+    if update_available(st) && !cfg!(target_os = "macos") {
         let _ = menu.append(&MenuItem::with_id(
             "upgrade_client",
             format!("Обновить до v{}", st.available_update),
@@ -181,10 +164,21 @@ pub(super) fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool) -> 
             None,
         ));
     }
-    let settings = build_settings(paths, st, toggle_failed, false);
+    let settings = build_settings(paths, st, toggle_failed, cfg!(target_os = "macos"));
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let interface = Submenu::new("Интерфейс трея", true);
+        for (id, label, checked) in [
+            ("tray:graphical", "Graphical", !_lite),
+            ("tray:lite", "Lite", _lite),
+        ] {
+            let _ = interface.append(&CheckMenuItem::with_id(id, label, !checked, checked, None));
+        }
+        let _ = settings.append(&interface);
+    }
     let _ = menu.append(&settings);
     #[cfg(target_os = "macos")]
-    super::panel::set_settings(&settings);
+    super::panel::set_settings((!_lite).then_some(&settings));
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&MenuItem::with_id("quit", "Закрыть трей", true, None));
     menu
@@ -204,7 +198,7 @@ pub(super) fn build_settings(
     append_cores(&settings, st);
     let _ = settings.append(&MenuItem::with_id(
         "version",
-        format!("mihomo-lite · v{VERSION}"),
+        format!("Обновления · mihomo-lite v{VERSION}"),
         false,
         None,
     ));
@@ -229,9 +223,9 @@ pub(super) fn build_settings(
     let label = if setting.is_err() {
         "Автопроверка недоступна — проверьте update-check.off"
     } else if toggle_failed {
-        "Автопроверка обновлений — не удалось сохранить"
+        "Автопроверка — ошибка сохранения"
     } else {
-        "Автопроверка обновлений"
+        "Проверять автоматически"
     };
     let _ = settings.append(&CheckMenuItem::with_id(
         "toggle_autocheck",

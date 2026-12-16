@@ -89,6 +89,57 @@ pub(super) fn spawn_tray_at(exe: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn tray_mode(paths: &Paths) -> io::Result<&'static str> {
+    match std::fs::read_to_string(paths.cfg_dir.join("tray-mode.txt")) {
+        Ok(value) => match value.trim() {
+            "lite" => Ok("lite"),
+            "graphical" => Ok("graphical"),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "Некорректный tray-mode.txt")),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok("graphical"),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn set_tray_mode(paths: &Paths, mode: &str) -> io::Result<()> {
+    if !matches!(mode, "graphical" | "lite") {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "vpn tray mode [graphical|lite]"));
+    }
+    crate::paths::write_utf8_file(&paths.cfg_dir.join("tray-mode.txt"), mode)
+}
+
+pub fn cmd_tray_mode(paths: &Paths, args: &[String]) -> i32 {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let result = match args {
+            [] => tray_mode(paths),
+            [mode] => set_tray_mode(paths, mode).map(|_| mode.as_str()),
+            _ => {
+                eprintln!("vpn tray mode [graphical|lite]");
+                return 1;
+            }
+        };
+        match result {
+            Ok(mode) => {
+                println!("{mode}");
+                0
+            }
+            Err(e) => {
+                eprintln!("Интерфейс трея: {e}");
+                1
+            }
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (paths, args);
+        eprintln!("Выбор интерфейса доступен на macOS и Windows");
+        1
+    }
+}
+
 pub fn cmd_tray(paths: &Paths, args: &[String]) -> i32 {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("on");
     #[cfg(all(target_os = "linux", not(feature = "linux-tray")))]
@@ -252,7 +303,7 @@ pub fn cmd_tray(paths: &Paths, args: &[String]) -> i32 {
             }
         }
         _ => {
-            eprintln!("Использование: vpn tray <on|off|status|autostart [on|off|status]>");
+            eprintln!("Использование: vpn tray <on|off|status|mode|autostart [on|off|status]>");
             1
         }
     }

@@ -25,7 +25,7 @@ _vpn_zsh_complete() {{
       rule|rules) compadd -a rules ;;
       autoupdate) compadd on off status {hours} ;;
       autostart|update-check) compadd -a toggles ;;
-      tray) compadd on off status autostart ;;
+      tray) compadd on off status autostart mode ;;
       upgrade) compadd {upgrades} ;;
       completions) compadd zsh bash powershell ;;
     esac
@@ -33,6 +33,8 @@ _vpn_zsh_complete() {{
     compadd direct vpn block ai yt tg ds games torrent
   elif [ "$CURRENT" -eq 4 ] && [ "${{words[2]}}" = "autoupdate" ] && [ "${{words[3]}}" = "on" ]; then
     compadd {hours}
+  elif [ "$CURRENT" -eq 4 ] && [ "${{words[2]}}" = "tray" ] && [ "${{words[3]}}" = "mode" ]; then
+    compadd graphical lite
   elif [ "$CURRENT" -eq 4 ] && [ "${{words[2]}}" = "tray" ] && [ "${{words[3]}}" = "autostart" ]; then
     compadd -a toggles
   fi
@@ -59,7 +61,7 @@ fi"#
       rule|rules) COMPREPLY=($(compgen -W "list add rm edit apply" -- "$cur")) ;;
       autoupdate) COMPREPLY=($(compgen -W "on off status {hours}" -- "$cur")) ;;
       autostart|update-check) COMPREPLY=($(compgen -W "on off status" -- "$cur")) ;;
-      tray) COMPREPLY=($(compgen -W "on off status autostart" -- "$cur")) ;;
+      tray) COMPREPLY=($(compgen -W "on off status autostart mode" -- "$cur")) ;;
       upgrade) COMPREPLY=($(compgen -W "{upgrades}" -- "$cur")) ;;
       completions) COMPREPLY=($(compgen -W "zsh bash powershell" -- "$cur")) ;;
     esac
@@ -67,6 +69,8 @@ fi"#
     COMPREPLY=($(compgen -W "direct vpn block ai yt tg ds games torrent" -- "$cur"))
   elif [ "$COMP_CWORD" -eq 3 ] && [ "${{COMP_WORDS[1]}}" = "autoupdate" ] && [ "${{COMP_WORDS[2]}}" = "on" ]; then
     COMPREPLY=($(compgen -W "{hours}" -- "$cur"))
+  elif [ "$COMP_CWORD" -eq 3 ] && [ "${{COMP_WORDS[1]}}" = "tray" ] && [ "${{COMP_WORDS[2]}}" = "mode" ]; then
+    COMPREPLY=($(compgen -W "graphical lite" -- "$cur"))
   elif [ "$COMP_CWORD" -eq 3 ] && [ "${{COMP_WORDS[1]}}" = "tray" ] && [ "${{COMP_WORDS[2]}}" = "autostart" ]; then
     COMPREPLY=($(compgen -W "on off status" -- "$cur"))
   fi
@@ -97,7 +101,7 @@ complete -F _vpn_bash_complete vpn"#
       "autostart"    {{ $list = @("on","off","status") }}
       "autoupdate"   {{ $list = "on off status {hours}".Split(" ") }}
       "update-check" {{ $list = @("on","off","status") }}
-      "tray"         {{ $list = @("on","off","status","autostart") }}
+      "tray"         {{ $list = @("on","off","status","autostart","mode") }}
       "upgrade"      {{ $list = "{upgrades}".Split(" ") }}
       "completions"  {{ $list = @("zsh","bash","powershell") }}
     }}
@@ -106,6 +110,8 @@ complete -F _vpn_bash_complete vpn"#
       $list = @("direct","vpn","block","ai","yt","tg","ds","games","torrent")
     }} elseif ($tokens[1] -eq "autoupdate" -and $tokens[2] -eq "on") {{
       $list = "{hours}".Split(" ")
+    }} elseif ($tokens[1] -eq "tray" -and $tokens[2] -eq "mode") {{
+      $list = @("graphical","lite")
     }} elseif ($tokens[1] -eq "tray" -and $tokens[2] -eq "autostart") {{
       $list = @("on","off","status")
     }}

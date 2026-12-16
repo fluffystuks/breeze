@@ -203,7 +203,7 @@ fn filtered_provider_is_unsupported() {
 }
 
 #[test]
-fn adapter_changes_only_groups_and_preserves_return_to_mihomo() {
+fn adapter_shares_dashboard_and_preserves_return_to_mihomo() {
     for source in [Some(NODE), None] {
         for preset in ["smart-ru", "smart-ru-lite", "custom", "provider"] {
             let build = || {
@@ -244,6 +244,8 @@ fn adapter_changes_only_groups_and_preserves_return_to_mihomo() {
                 }
                 assert_eq!(before, after);
             }
+            assert_eq!(reference["external-ui"], "ui");
+            reference["external-ui"] = "../ui".into();
             assert_eq!(reference, candidate);
             assert_eq!(meowz::adapt(&adapted).unwrap(), adapted);
             assert_eq!(build(), original);

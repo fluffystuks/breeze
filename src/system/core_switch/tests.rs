@@ -316,6 +316,7 @@ fn local_handover() {
         .unwrap();
     let profile = format!(
         r#"external-controller: {addr}
+external-ui: ui
 mode: rule
 tun:
   enable: false
@@ -330,6 +331,13 @@ rules:
   - MATCH,test-group
 "#
     );
+    fs::create_dir(p.cfg_dir.join("ui")).unwrap();
+    fs::write(p.cfg_dir.join("ui/index.html"), "shared dashboard").unwrap();
+    let dashboard = || {
+        let html = ureq::get(&format!("http://{addr}/ui/"))
+            .timeout(Duration::from_secs(2)).call().unwrap().into_string().unwrap();
+        assert_eq!(html, "shared dashboard");
+    };
     fs::write(p.config_yaml(), &profile).unwrap();
     validate(&p.mihomo_bin, &p.cfg_dir, LIMIT).unwrap();
     let adapted = meowz::adapt(&profile).unwrap();
@@ -341,6 +349,7 @@ rules:
         fail_api: false,
     };
     svc.start(Mihomo).unwrap();
+    dashboard();
     svc.choose("test-group", "second").unwrap();
     for fail in [false, true] {
         let work = prepare(&p, &adapted, &binary, None, LIMIT).unwrap();
@@ -352,12 +361,14 @@ rules:
                 .contains("Прежнее состояние восстановлено"));
         } else {
             result.unwrap();
+            dashboard();
             assert_eq!(
                 svc.groups().unwrap()["test-group"].as_deref(),
                 Some("second")
             );
             handover(&p, &mut svc, MeowZ, Mihomo, None).unwrap();
         }
+        dashboard();
         assert_eq!(svc.running().unwrap(), Some(Mihomo));
         assert_eq!(
             svc.groups().unwrap()["test-group"].as_deref(),

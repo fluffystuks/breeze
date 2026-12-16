@@ -191,6 +191,24 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
 }
 
 impl Panel {
+    pub(super) fn listen(proxy: EventLoopProxy<UserEvent>) {
+        TrayIconEvent::set_event_handler(Some(move |event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                position,
+                ..
+            } = event
+            {
+                if CONTROLS.with(|slot| slot.borrow().is_none()) {
+                    return;
+                }
+                let _ =
+                    proxy.send_event(UserEvent::PanelClick(position.x as i32, position.y as i32));
+            }
+        }));
+    }
+
     pub(super) fn install(tray: &TrayIcon, proxy: EventLoopProxy<UserEvent>) -> Option<Self> {
         let hwnd = unsafe {
             let class = wide("MihomoLiteTrayPanel");
@@ -229,18 +247,6 @@ impl Panel {
                 nodes: Vec::new(),
             });
         });
-        TrayIconEvent::set_event_handler(Some(move |event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                position,
-                ..
-            } = event
-            {
-                let _ =
-                    proxy.send_event(UserEvent::PanelClick(position.x as i32, position.y as i32));
-            }
-        }));
         tray.set_show_menu_on_left_click(false);
         Some(Self {
             hwnd,
@@ -393,21 +399,26 @@ impl Panel {
                 }
                 MenuItemKind::MenuItem(item) => {
                     if item.is_enabled() {
-                        self.button(&item.text(), &item.id().0, [16, *y, 324, 27], true);
+                        self.button(&item.text(), &item.id().0, [16, *y, 324, 32], true);
                     } else {
                         self.label(&item.text(), *y, false);
                     }
-                    *y += 31;
+                    *y += 37;
                 }
                 MenuItemKind::Check(item) => {
-                    let prefix = if item.is_checked() { "✓  " } else { "" };
+                    let prefix = match (item.id().0.starts_with("core:"), item.is_checked()) {
+                        (true, true) => "●  ",
+                        (true, false) => "○  ",
+                        (false, true) => "☑  ",
+                        (false, false) => "☐  ",
+                    };
                     self.button(
                         &format!("{prefix}{}", item.text()),
                         &item.id().0,
-                        [16, *y, 324, 27],
+                        [16, *y, 324, 32],
                         item.is_enabled(),
                     );
-                    *y += 31;
+                    *y += 37;
                 }
                 _ => {}
             }
@@ -444,7 +455,7 @@ impl Panel {
                 wide("Segoe UI").as_ptr(),
             )
         };
-        let normal = font(13, FW_NORMAL as i32);
+        let normal = font(14, FW_MEDIUM as i32);
         self.title_font = font(21, FW_SEMIBOLD as i32);
         self.font = normal;
         self.state = Some(state.clone());
@@ -464,6 +475,7 @@ impl Panel {
                 [14, 12, 72, 30],
                 true,
             );
+            self.button("Lite", "tray:lite", [276, 12, 64, 30], true);
             let settings = menu::build_settings(paths, state, self.toggle_failed, true);
             self.settings_rows(&settings, &mut 54);
             return;
@@ -539,7 +551,7 @@ impl Panel {
             self.button(
                 &title,
                 &format!("mode:{id}"),
-                [16 + index as i32 * 110, 233, 104, 35],
+                [[16, 124, 246][index], 233, [104, 118, 94][index], 35],
                 ready,
             );
         }
@@ -551,7 +563,7 @@ impl Panel {
             [16, 287, 155, 44],
             true,
         );
-        self.button("Настройка\nмаршрутизации", "ui", [185, 287, 155, 44], ready);
+        self.button("Маршрутизация", "ui", [185, 287, 155, 44], ready);
     }
 }
 
@@ -560,6 +572,10 @@ impl Drop for Panel {
         self.clear();
         unsafe {
             DestroyWindow(self.hwnd);
+            UnregisterClassW(
+                wide("MihomoLiteTrayPanel").as_ptr(),
+                GetModuleHandleW(null()),
+            );
         }
         CONTROLS.with(|slot| {
             slot.borrow_mut().take();

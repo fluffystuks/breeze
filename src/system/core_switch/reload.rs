@@ -57,7 +57,11 @@ pub(crate) fn update_profile(
     }
     let active = fs::read_to_string(home.join("config.yaml")).map_err(|e| e.to_string())?;
     let candidate = meowz::adapt(yaml)?;
-    let rules_changed = rules_only_reload(&active, &candidate)?;
+    // A running legacy profile still serves its old UI until the next start.
+    // Compare every other field as before and persist the migration atomically.
+    let migrated = migrate_dashboard(&active)?;
+    let active = migrated.as_deref().unwrap_or(&active);
+    let rules_changed = rules_only_reload(active, &candidate)?;
     let source = home.join("sub.txt");
     let config = std::path::absolute(home.join("config.yaml")).map_err(|e| e.to_string())?;
     if rules_changed
@@ -96,10 +100,14 @@ pub(crate) fn update_profile(
             || save_config(paths, files),
         );
     }
+    let mut files = files;
+    if migrated.is_some() {
+        files.push((config, candidate.clone()));
+    }
     let Some(raw) = raw else {
         return save_config(paths, files);
     };
-    check_provider_update(&active, &candidate)?;
+    check_provider_update(active, &candidate)?;
     refresh_subscription(
         &mut service,
         &home.join("sub.txt"),
@@ -107,6 +115,28 @@ pub(crate) fn update_profile(
         || api_request(paths, "PUT", "/providers/proxies/sub", None, 5).map(|_| ()),
         || save_config(paths, files),
     )
+}
+
+fn migrate_dashboard(active: &str) -> Result<Option<String>> {
+    if !active.lines().any(|line| line == "external-ui: ui") {
+        return Ok(None);
+    }
+    let mut cfg: serde_yaml_ng::Value = serde_yaml_ng::from_str(active)
+        .map_err(|_| "Некорректный профиль MeowZ".to_string())?;
+    if cfg["external-ui"] != "ui" {
+        return Ok(None);
+    }
+    cfg["external-ui"] = "../ui".into();
+    serde_yaml_ng::to_string(&cfg).map(Some).map_err(|_| "Ошибка сериализации YAML".into())
+}
+
+#[test]
+fn migrate_only_dashboard() {
+    let active = "external-ui: ui\nrules: [MATCH]\nmode: rule";
+    let next = migrate_dashboard(active).unwrap().unwrap();
+    assert_eq!(rules_only_reload(&next, &active.replace(": ui", ": ../ui")), Ok(false));
+    assert!(rules_only_reload(&next, &next.replace("mode: rule", "mode: direct")).is_err());
+    assert!(migrate_dashboard(&next).unwrap().is_none());
 }
 
 pub(super) fn rules_only_reload(active: &str, candidate: &str) -> Result<bool> {

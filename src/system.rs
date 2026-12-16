@@ -7,7 +7,9 @@ mod upgrade;
 
 pub use autoupdate::cmd_autoupdate;
 pub use diagnostics::{cmd_doctor, cmd_status, mihomo_ram_mb};
-pub use tray_process::cmd_tray;
+pub use tray_process::{cmd_tray, cmd_tray_mode};
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use tray_process::{set_tray_mode, tray_mode};
 #[cfg(any(not(target_os = "linux"), feature = "linux-tray"))]
 use tray_process::stop_tray;
 pub use update_check::cmd_update_check;
@@ -73,6 +75,7 @@ pub fn show_help() {
   autoupdate [on [часы]|часы|off|status]
                                       Обновлять подписку каждые 1–{max_hours} ч. (по умолчанию 2 ч.)
   update-check [on|off|status]         Автопроверка обновлений клиента в трее
+  tray mode [graphical|lite]           Интерфейс трея (macOS, Windows)
   tray [on|off|status|autostart]       Иконка в системном трее / Menu Bar
   upgrade [client|core]                Обновить клиент или ядро
   upgrade meowz                        Установить официальный MeowZ 1.4.1
@@ -113,41 +116,23 @@ fn is_core_running(core: Core) -> bool {
     }
 }
 
-fn web_ui_url(secret: &str, builtin: bool) -> String {
-    let path = if builtin { "/ui" } else { "/ui/" };
-    let mut url = format!("{API_BASE}{path}");
+fn web_ui_url(secret: &str) -> String {
+    let mut url = format!("{API_BASE}/ui/");
     if !secret.is_empty() {
         let encoded = crate::api::percent_encode(secret);
-        if builtin {
-            url.push_str(&format!("#token={encoded}"));
-        } else {
-            url.push_str(&format!("#/setup?hostname=127.0.0.1&port=9090&secret={encoded}&http=true"));
-        }
+        url.push_str(&format!("#/setup?hostname=127.0.0.1&port=9090&secret={encoded}&http=true"));
     }
     url
 }
 
 #[test]
 fn dashboard_routes_and_fragments() {
-    assert_eq!(web_ui_url("", true), "http://127.0.0.1:9090/ui");
-    assert_eq!(web_ui_url("a&b", true), "http://127.0.0.1:9090/ui#token=a%26b");
-    assert!(web_ui_url("a&b", false).ends_with("/ui/#/setup?hostname=127.0.0.1&port=9090&secret=a%26b&http=true"));
+    assert_eq!(web_ui_url(""), "http://127.0.0.1:9090/ui/");
+    assert!(web_ui_url("a&b").ends_with("/ui/#/setup?hostname=127.0.0.1&port=9090&secret=a%26b&http=true"));
 }
 
 pub fn open_web_ui(paths: &Paths) -> i32 {
-    // MeowZ can also serve an external dashboard. Identify its built-in
-    // panel without sending credentials or following redirects.
-    let builtin = matches!(Core::preference(paths), Ok(Core::MeowZ))
-        && ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout(Duration::from_secs(2))
-            .build()
-            .get(&format!("{API_BASE}/ui"))
-            .call()
-            .ok()
-            .and_then(|response| response.into_string().ok())
-            .is_some_and(|html| html.contains("meowz-secret"));
-    let url = web_ui_url(&get_secret(paths), builtin);
+    let url = web_ui_url(&get_secret(paths));
 
     #[cfg(target_os = "macos")]
     let _ = Command::new("open").arg(&url).status();
