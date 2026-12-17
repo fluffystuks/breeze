@@ -155,7 +155,7 @@ pub(super) fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool, not
     }
 
     let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&MenuItem::with_id("ui", "Открыть zashboard", ready, None));
+    let _ = menu.append(&MenuItem::with_id("ui", "Веб-панель VPN", ready, None));
     let _ = menu.append(&MenuItem::with_id(
         "update_sub",
         "Обновить подписку",
