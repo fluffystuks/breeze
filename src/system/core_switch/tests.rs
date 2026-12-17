@@ -1,5 +1,6 @@
 use super::reload::{
-    check_provider_update, refresh_subscription, reload_rules, replace_subscription, rules_only_reload,
+    check_provider_update, refresh_subscription, reload_rules, replace_subscription,
+    rules_only_reload,
 };
 use super::*;
 use Core::{MeowZ, Mihomo};
@@ -18,6 +19,7 @@ fn fixture() -> (PrivateDir, Paths) {
 
 #[derive(Default)]
 struct Fake {
+    startup: Option<Core>,
     active: Option<Core>,
     selected: String,
     fault: &'static str,
@@ -25,6 +27,23 @@ struct Fake {
 }
 
 impl Service for Fake {
+    fn startup_mode(&self, source: Core, _: Core) -> Result<Startup> {
+        Ok(if self.startup == Some(source) {
+            Startup::Enabled
+        } else {
+            Startup::Off
+        })
+    }
+
+    fn move_startup(&mut self, _: Core, to: Core, _: Startup) -> Result<()> {
+        self.startup = None;
+        if self.fault == "startup" && to == MeowZ {
+            return Err("startup failed".into());
+        }
+        self.startup = Some(to);
+        Ok(())
+    }
+
     fn running(&self) -> Result<Option<Core>> {
         Ok(self.active)
     }
@@ -43,6 +62,10 @@ impl Service for Fake {
     fn start(&mut self, core: Core) -> Result<()> {
         assert_eq!(self.active, None, "two processes");
         self.events.push((core, true));
+        if self.fault == "once" {
+            self.fault = "";
+            return Err("first start failed".into());
+        }
         if self.fault == "start" && core == MeowZ {
             return Err("start failed".into());
         }
@@ -81,15 +104,17 @@ fn stage(paths: &Paths) -> PrivateDir {
 
 #[test]
 fn round_trip_running_and_stopped() {
-    for running in [true, false] {
+    for (running, enabled) in [(true, true), (false, true), (true, false), (false, false)] {
         let (_dir, p) = fixture();
         let mut svc = Fake {
+            startup: enabled.then_some(Mihomo),
             active: running.then_some(Mihomo),
             selected: "second".into(),
             ..Fake::default()
         };
         handover(&p, &mut svc, Mihomo, MeowZ, Some(stage(&p))).unwrap();
         assert_eq!(svc.active, running.then_some(MeowZ));
+        assert_eq!(svc.startup, enabled.then_some(MeowZ));
         assert_eq!(managed(&p).unwrap(), MeowZ);
         assert_eq!(svc.selected, "second");
         assert_eq!(
@@ -98,6 +123,7 @@ fn round_trip_running_and_stopped() {
         );
         handover(&p, &mut svc, MeowZ, Mihomo, None).unwrap();
         assert_eq!(svc.active, running.then_some(Mihomo));
+        assert_eq!(svc.startup, enabled.then_some(Mihomo));
         assert_eq!(managed(&p).unwrap(), Mihomo);
         assert_eq!(svc.selected, "second");
         assert_eq!(fs::read_to_string(p.config_yaml()).unwrap(), "original");
@@ -107,6 +133,7 @@ fn round_trip_running_and_stopped() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn repeat_handover_with_nonwritable_runtime_files() {
     use std::os::unix::fs::PermissionsExt;
@@ -136,16 +163,51 @@ fn repeat_handover_with_nonwritable_runtime_files() {
 
     for entry in fs::read_dir(&p.cfg_dir).unwrap().flatten() {
         let retired = entry.path().join("meowz.previous/runtime-state");
-        if retired.is_dir() {
-            fs::set_permissions(retired, fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        assert!(!retired.exists(), "retired runtime directory was left behind");
+    }
+}
+
+#[test]
+fn install_changed_binary_rules_and_roll_back_failed_restart() {
+    for (restart, fail) in [(None, false), (Some("smart-ru"), false), (Some("smart-ru"), true)] {
+        let (_dir, p) = fixture();
+        let home = p.cfg_dir.join("meowz");
+        let rules = home.join("rule-sets");
+        fs::create_dir_all(&rules).unwrap();
+        fs::write(home.join("config.yaml"), "old").unwrap();
+        fs::write(home.join("sub.txt"), "old").unwrap();
+        fs::write(rules.join("list.mrs"), [255, 0]).unwrap();
+        let staged = stage(&p);
+        fs::write(staged.0.join("sub.txt"), "new").unwrap();
+        fs::create_dir(staged.0.join("rule-sets")).unwrap();
+        fs::write(staged.0.join("rule-sets/list.mrs"), [255, 1]).unwrap();
+        fs::write(staged.0.join("rule-sets/new.yaml"), "payload: []").unwrap();
+        let mut svc = Fake {
+            active: restart.map(|_| MeowZ),
+            selected: "second".into(),
+            fault: if fail { "once" } else { "" },
+            ..Fake::default()
+        };
+        let files = vec![(p.config_yaml(), "updated".into())];
+        let result = reload::install_profile(&p, &mut svc, staged, files, restart);
+        assert_eq!(result.is_err(), fail);
+        assert_eq!(svc.active, restart.map(|_| MeowZ));
+        assert_eq!(svc.selected, "second");
+        assert_eq!(fs::read(rules.join("list.mrs")).unwrap(), [255, u8::from(!fail)]);
+        assert_eq!(rules.join("new.yaml").exists(), !fail);
+        assert_eq!(fs::read_to_string(home.join("config.yaml")).unwrap(),
+            if fail { "old" } else { "candidate" });
+        assert_eq!(fs::read_to_string(home.join("sub.txt")).unwrap(),
+            if fail { "old" } else { "new" });
+        assert_eq!(fs::read_to_string(p.config_yaml()).unwrap(),
+            if fail { "original" } else { "updated" });
     }
 }
 
 #[test]
 fn failures_restore_profile_and_selections() {
     for fault in [
-        "start", "api", "missing", "ignored", "stop", "commit", "stuck",
+        "startup", "start", "api", "missing", "ignored", "stop", "commit", "stuck",
     ] {
         let (_dir, p) = fixture();
         let old = p.cfg_dir.join("meowz");
@@ -155,6 +217,7 @@ fn failures_restore_profile_and_selections() {
         let mut svc = Fake {
             active: Some(Mihomo),
             selected: "second".into(),
+            startup: Some(Mihomo),
             fault,
             ..Fake::default()
         };
@@ -162,6 +225,7 @@ fn failures_restore_profile_and_selections() {
             fs::create_dir(p.cfg_dir.join("managed-core.txt")).unwrap();
         }
         let error = handover(&p, &mut svc, Mihomo, MeowZ, Some(stage(&p))).unwrap_err();
+        assert_eq!(svc.startup, Some(Mihomo));
         assert_eq!(Core::preference(&p).unwrap(), Mihomo);
         assert_eq!(fs::read_to_string(p.config_yaml()).unwrap(), "original");
         if fault == "stuck" {
@@ -192,8 +256,11 @@ fn lock_and_invalid_candidate_leave_state_untouched() {
     assert_eq!(fs::read_to_string(p.config_yaml()).unwrap(), "original");
     assert!(!tun_enabled(&p, "provider"));
     assert!(tun_enabled(&p, "smart-ru-lite"));
+    assert_eq!(tun_enabled(&p, "smart-ru"), cfg!(any(target_os = "macos", windows)));
+    assert!(!tun_enabled(&p, "custom"));
 }
 
+#[cfg(unix)]
 #[test]
 fn validation_uses_private_profile_and_only_its_dependencies() {
     let (_dir, p) = fixture();
@@ -235,6 +302,14 @@ impl Drop for Local<'_> {
 }
 
 impl Service for Local<'_> {
+    fn startup_mode(&self, _: Core, _: Core) -> Result<Startup> {
+        Ok(Startup::Off)
+    }
+
+    fn move_startup(&mut self, _: Core, _: Core, _: Startup) -> Result<()> {
+        panic!("local tests must not modify system startup")
+    }
+
     fn running(&self) -> Result<Option<Core>> {
         Ok(self.child.as_ref().map(|(c, _)| *c))
     }
@@ -395,6 +470,7 @@ fn refused_or_failed_switch_while_off_never_starts_vpn() {
     assert_eq!(Core::preference(&p).unwrap(), Mihomo);
 }
 
+#[cfg(unix)]
 #[test]
 fn validator_rejects_lost_group_even_on_zero_exit() {
     use std::os::unix::fs::PermissionsExt;
@@ -624,6 +700,7 @@ fn local_provider_rollback() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn managed_rules_survive_missing_mihomo_cache_and_untrusted_urls_are_rejected() {
     let (_dir, p) = fixture();
@@ -667,4 +744,44 @@ fn cold_lite_profile() {
     }
     assert!(!p.cfg_dir.join("rule-sets").exists());
     assert_eq!(fs::read_to_string(p.config_yaml()).unwrap(), "original");
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+#[ignore = "requires TEST_MEOWZ and public rule lists, loopback only, no TUN"]
+fn local_smart_preset_round_trip() {
+    let (_dir, p) = fixture();
+    let binary = fs::canonicalize(std::env::var_os("TEST_MEOWZ").unwrap()).unwrap();
+    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let mut service = Local {
+        paths: &p,
+        binary: binary.clone(),
+        url: format!("http://{addr}"),
+        child: None,
+        fail_api: false,
+    };
+    fs::create_dir(p.cfg_dir.join("meowz")).unwrap();
+    fs::write(p.cfg_dir.join("managed-core.txt"), "meowz\n").unwrap();
+    for (index, (preset, template)) in [
+        ("smart-ru-lite", crate::presets::PRESET_SMART_RU_LITE_YAML),
+        ("smart-ru", crate::presets::PRESET_SMART_RU_YAML),
+        ("smart-ru-lite", crate::presets::PRESET_SMART_RU_LITE_YAML),
+    ].into_iter().enumerate() {
+        assert!(tun_enabled(&p, preset));
+        let profile = format!(
+            "external-controller: {addr}\ntun: {{enable: false}}\ndns: {{enable: false}}\nproxies: [{{name: sample, type: http, server: 127.0.0.1, port: 1}}]\n{template}"
+        );
+        let yaml = meowz::adapt(&profile).unwrap();
+        let staged = prepare(&p, &yaml, &binary, None, Duration::from_secs(30)).unwrap();
+        let files = vec![(p.preset_txt(), preset.into()), (p.config_yaml(), profile)];
+        reload::install_profile(&p, &mut service, staged, files, (index > 0).then_some(preset)).unwrap();
+        if index == 0 {
+            service.start(MeowZ).unwrap();
+            service.choose("Зарубежные сайты", "sample").unwrap();
+        }
+        let groups = service.groups().unwrap();
+        assert_eq!(groups["Зарубежные сайты"].as_deref(), Some("sample"));
+        assert_eq!(groups.contains_key("🎮 Игры"), preset == "smart-ru");
+        assert_eq!(get_preset(&p), preset);
+    }
 }

@@ -1,6 +1,7 @@
 pub fn cmd_completions(shell: &str) -> i32 {
     let cores = if cfg!(any(unix, all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))) { "mihomo meowz" } else { "mihomo" };
     let hours = "2 6 12 24 48 168";
+    let service = if cfg!(windows) { " service" } else { "" };
     let upgrades = "client core meowz";
     match shell.to_lowercase().as_str() {
         "zsh" => {
@@ -8,7 +9,7 @@ pub fn cmd_completions(shell: &str) -> i32 {
                 r#"#compdef vpn
 _vpn_zsh_complete() {{
   local -a cmds presets modes rules toggles
-  cmds=(on off restart status core add update ui ping use mode trace doctor preset rule autostart autoupdate update-check tray upgrade uninstall completions version help)
+  cmds=(on off restart status core add update ui ping use mode trace doctor preset rule autostart autoupdate update-check tray upgrade{service} uninstall completions version help)
   presets=(smart-ru smart-ru-lite custom provider)
   modes=(rule global direct)
   rules=(list add rm edit apply)
@@ -26,6 +27,7 @@ _vpn_zsh_complete() {{
       autoupdate) compadd on off status {hours} ;;
       autostart|update-check) compadd -a toggles ;;
       tray) compadd on off status autostart mode ;;
+      service) compadd install remove status ;;
       upgrade) compadd {upgrades} ;;
       completions) compadd zsh bash powershell ;;
     esac
@@ -50,7 +52,7 @@ fi"#
                 r#"_vpn_bash_complete() {{
   local cur="${{COMP_WORDS[COMP_CWORD]}}"
   if [ "$COMP_CWORD" -eq 1 ]; then
-    COMPREPLY=($(compgen -W "on off restart status core add update ui ping use mode trace doctor preset rule autostart autoupdate update-check tray upgrade uninstall completions version help" -- "$cur"))
+    COMPREPLY=($(compgen -W "on off restart status core add update ui ping use mode trace doctor preset rule autostart autoupdate update-check tray upgrade{service} uninstall completions version help" -- "$cur"))
   elif [ "$COMP_CWORD" -eq 2 ]; then
     case "${{COMP_WORDS[1]}}" in
       on) COMPREPLY=($(compgen -W "--no-update" -- "$cur")) ;;
@@ -62,6 +64,7 @@ fi"#
       autoupdate) COMPREPLY=($(compgen -W "on off status {hours}" -- "$cur")) ;;
       autostart|update-check) COMPREPLY=($(compgen -W "on off status" -- "$cur")) ;;
       tray) COMPREPLY=($(compgen -W "on off status autostart mode" -- "$cur")) ;;
+      service) COMPREPLY=($(compgen -W "install remove status" -- "$cur")) ;;
       upgrade) COMPREPLY=($(compgen -W "{upgrades}" -- "$cur")) ;;
       completions) COMPREPLY=($(compgen -W "zsh bash powershell" -- "$cur")) ;;
     esac
@@ -89,6 +92,7 @@ complete -F _vpn_bash_complete vpn"#
   $list = @()
   if ($idx -le 2) {{
     $list = @("on","off","restart","status","core","add","update","ui","ping","use","mode","trace","doctor","preset","rule","autostart","autoupdate","update-check","tray","upgrade","uninstall","completions","version","help")
+    if ("{service}".Trim()) {{ $list += "service" }}
   }} elseif ($idx -eq 3) {{
     switch ($tokens[1].ToLower()) {{
       "on"           {{ $list = @("--no-update") }}
@@ -102,6 +106,7 @@ complete -F _vpn_bash_complete vpn"#
       "autoupdate"   {{ $list = "on off status {hours}".Split(" ") }}
       "update-check" {{ $list = @("on","off","status") }}
       "tray"         {{ $list = @("on","off","status","autostart","mode") }}
+      "service"      {{ $list = @("install","remove","status") }}
       "upgrade"      {{ $list = "{upgrades}".Split(" ") }}
       "completions"  {{ $list = @("zsh","bash","powershell") }}
     }}

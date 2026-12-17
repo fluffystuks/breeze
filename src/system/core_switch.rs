@@ -1,5 +1,7 @@
 //! Core handover. The original mihomo profile is never replaced.
 mod reload;
+mod startup;
+use startup::Startup;
 mod validation;
 
 pub(crate) use reload::{check_provider_session, update_profile};
@@ -18,7 +20,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::process::Command;
-#[cfg(any(target_os = "macos", all(test, unix)))]
+#[cfg(any(target_os = "macos", test))]
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -133,14 +135,27 @@ fn disposable_vm_trial() -> bool {
             .is_ok_and(|output| output.status.success() && output.stdout.starts_with(b"VirtualMac"))
 }
 
-// Explicit selection enables a trial for this preset. P0 parity is still open.
+const WINDOWS_MEOWZ: bool = cfg!(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")));
+const FULL_SMART_RU: bool = cfg!(target_os = "macos") || WINDOWS_MEOWZ;
+
+pub(crate) const MEOWZ_PRESETS: &str = if FULL_SMART_RU {
+    "smart-ru-lite, smart-ru"
+} else {
+    "smart-ru-lite"
+};
+
+// Explicit selection enables a trial. TUN parity is still open.
 fn tun_enabled(paths: &Paths, preset: &str) -> bool {
     #[cfg(target_os = "macos")]
     if smoke_profile(paths) || disposable_vm_trial() {
         return true;
     }
     let _ = paths;
-    preset == "smart-ru-lite" && cfg!(any(unix, all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))))
+    match preset {
+        "smart-ru-lite" => cfg!(unix) || WINDOWS_MEOWZ,
+        "smart-ru" => FULL_SMART_RU,
+        _ => false,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -163,8 +178,12 @@ pub(crate) fn meowz_autostart() -> bool {
 
 #[cfg(target_os = "macos")]
 fn mihomo_autostart() -> bool {
+    Path::new(super::MAC_AUTOSTART).exists() || brew_autostart()
+}
+
+#[cfg(target_os = "macos")]
+fn brew_autostart() -> bool {
     if [
-        super::MAC_AUTOSTART,
         "/Library/LaunchDaemons/sh.brew.mihomo.plist",
         "/Library/LaunchDaemons/homebrew.mxcl.mihomo.plist",
     ]
@@ -210,27 +229,7 @@ pub(crate) fn configure_autostart(paths: &Paths, action: &str) -> Result<()> {
             {
                 return Err("Не найдены установленное ядро, служба или конфигурация MeowZ".into());
             }
-            // launchd keeps its enabled state independently of the plist.
-            launchctl("enable", &[JOB])?;
-            let status = Command::new("/usr/bin/sudo")
-                .args([
-                    "/usr/bin/install",
-                    "-o",
-                    "root",
-                    "-g",
-                    "wheel",
-                    "-m",
-                    "644",
-                    PLIST,
-                    AUTOSTART,
-                ])
-                .status()
-                .map_err(|e| e.to_string())?;
-            if status.success() {
-                Ok(())
-            } else {
-                Err("Не удалось включить автозапуск MeowZ".into())
-            }
+            startup::set_mac(Core::MeowZ, true)
         }
         _ => Err("Использование: vpn autostart <on|off|status>".into()),
     }
@@ -246,7 +245,7 @@ fn remove_system_files(files: &[&str]) -> Result<()> {
     if status.success() {
         Ok(())
     } else {
-        Err("Не удалось удалить системные файлы MeowZ".into())
+        Err("Не удалось удалить системные файлы службы".into())
     }
 }
 
@@ -330,12 +329,6 @@ pub(crate) fn select(paths: &Paths, target: Core) -> Result<()> {
     if source == target {
         return target.save_preference(paths).map_err(|e| e.to_string());
     }
-    #[cfg(target_os = "macos")]
-    if source == Core::MeowZ && !smoke_profile(paths) && meowz_autostart() {
-        return Err(
-            "Перед возвратом на mihomo отключите автозапуск MeowZ через vpn autostart off".into(),
-        );
-    }
     let profile = match fs::read_to_string(paths.config_yaml()) {
         Ok(yaml) => yaml,
         Err(e) if e.kind() == io::ErrorKind::NotFound && target == Core::MeowZ => {
@@ -349,7 +342,6 @@ pub(crate) fn select(paths: &Paths, target: Core) -> Result<()> {
         let binary = target.binary(paths);
         #[cfg(windows)]
         if tun_enabled(paths, &get_preset(paths)) {
-            windows_backend::check_switch()?;
             if !binary.try_exists().map_err(|e| e.to_string())? {
                 windows_backend::install_meowz_locked(paths)?;
             }
@@ -361,7 +353,7 @@ pub(crate) fn select(paths: &Paths, target: Core) -> Result<()> {
         }
         let work = prepare(paths, &yaml, &binary, None, Duration::from_secs(15))?;
         if !tun_enabled(paths, &get_preset(paths)) {
-            eprintln!("Экспериментальный запуск MeowZ доступен для пресета smart-ru-lite.");
+            eprintln!("Пресеты для экспериментального запуска MeowZ: {MEOWZ_PRESETS}.");
             return target.save_preference(paths).map_err(|e| e.to_string());
         }
         #[cfg(target_os = "macos")]
@@ -369,10 +361,6 @@ pub(crate) fn select(paths: &Paths, target: Core) -> Result<()> {
         #[cfg(target_os = "macos")]
         if !Path::new(plist).is_file() {
             return Err("Не найден файл службы MeowZ. Выполните vpn upgrade meowz.".into());
-        }
-        #[cfg(target_os = "macos")]
-        if !smoke_profile(paths) && !disposable_vm_trial() && mihomo_autostart() {
-            return Err("Перед переключением отключите автозапуск mihomo через vpn autostart off.".into());
         }
         Some(work)
     } else {
@@ -387,12 +375,12 @@ pub(crate) fn select(paths: &Paths, target: Core) -> Result<()> {
     runtime_service(paths)?;
     #[cfg(target_os = "linux")]
     linux_backend::check_switch(paths, source)?;
-    #[cfg(windows)]
-    windows_backend::check_switch()?;
     handover(paths, &mut service, source, target, candidate)
 }
 
 trait Service {
+    fn startup_mode(&self, source: Core, target: Core) -> Result<Startup>;
+    fn move_startup(&mut self, from: Core, to: Core, mode: Startup) -> Result<()>;
     fn running(&self) -> Result<Option<Core>>;
     fn stop(&mut self, core: Core) -> Result<()>;
     fn start(&mut self, core: Core) -> Result<()>;
@@ -450,6 +438,8 @@ fn handover(
     if candidate.is_some() && home.exists() && !home.join(".managed-by-vpn").is_file() {
         return Err("Каталог meowz не принадлежит клиенту".into());
     }
+    let startup = service.startup_mode(source, target)?;
+    let mut transferring = false;
     let mut saved = false;
     let mut installed = false;
     let mut attempted = false;
@@ -462,11 +452,18 @@ fn handover(
             fs::rename(&work.0, &home).map_err(|e| e.to_string())?;
             installed = true;
         }
-        if let Some(snapshot) = &groups {
+        if groups.is_some() {
             service.stop(source)?;
             if service.running()?.is_some() {
                 return Err("Не подтверждена остановка предыдущего ядра".into());
             }
+        }
+        if startup != Startup::Off {
+            // A backend may fail after removing the old registration.
+            transferring = true;
+            service.move_startup(source, target, startup)?;
+        }
+        if let Some(snapshot) = &groups {
             attempted = true;
             start_checked(service, target, snapshot)?;
         }
@@ -480,6 +477,11 @@ fn handover(
         )
     })();
     if let Err(cause) = result {
+        let restore_startup = if transferring {
+            service.move_startup(target, source, startup)
+        } else {
+            Ok(())
+        };
         let rollback = (|| -> Result<()> {
             if attempted {
                 service.stop(target)?;
@@ -499,6 +501,10 @@ fn handover(
             }
             Ok(())
         })();
+        if let Err(error) = restore_startup {
+            let extra = rollback.err().map(|e| format!(". {e}")).unwrap_or_default();
+            return Err(format!("{cause}. Откат не завершён: проверьте автозапуск ({error}){extra}"));
+        }
         return match rollback {
             Ok(()) => Err(format!("{cause}. Прежнее состояние восстановлено")),
             Err(error) => Err(format!("{cause}. Откат не завершён: {error}")),
@@ -510,7 +516,7 @@ fn handover(
         let retired = PrivateDir::new(&paths.cfg_dir).and_then(|dir| {
             let previous = dir.0.join("meowz.previous");
             fs::rename(&backup, &previous)?;
-            if let Err(error) = fs::remove_dir_all(&previous) {
+            if let Err(error) = remove_retired(paths, &dir) {
                 eprintln!("Не удалось удалить {}: {error}", previous.display());
             }
             Ok(())
@@ -520,6 +526,49 @@ fn handover(
         }
     }
     Ok(())
+}
+
+fn remove_retired(_paths: &Paths, dir: &PrivateDir) -> io::Result<()> {
+    let previous = dir.0.join("meowz.previous");
+    let result = fs::remove_dir_all(&previous);
+    #[cfg(unix)]
+    if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied) {
+        repair_directory_modes(&previous);
+        let retry = fs::remove_dir_all(&previous);
+        // launchd may have created root-owned directories. Pin the private
+        // working directory before sudo and never pass a user path to rm.
+        #[cfg(target_os = "macos")]
+        if retry.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+            && require_service_home(_paths).is_ok()
+            && dir.0.parent() == Some(_paths.cfg_dir.as_path())
+            && Command::new("/usr/bin/sudo")
+                .current_dir(&dir.0)
+                .args(["-n", "/bin/rm", "-rf", "./meowz.previous"])
+                .status()?.success()
+        {
+            return Ok(());
+        }
+        return retry;
+    }
+    result
+}
+
+#[cfg(unix)]
+fn repair_directory_modes(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if path.is_symlink() || !path.is_dir() {
+        return;
+    }
+    if let Ok(dir) = fs::File::open(path) {
+        let _ = dir.set_permissions(fs::Permissions::from_mode(0o700));
+    }
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                repair_directory_modes(&entry.path());
+            }
+        }
+    }
 }
 
 fn snapshot(data: &Value) -> Result<Groups> {
@@ -668,6 +717,14 @@ impl PlatformService<'_> {
 }
 
 impl Service for PlatformService<'_> {
+    fn startup_mode(&self, source: Core, target: Core) -> Result<Startup> {
+        PlatformService::startup_mode(self, source, target)
+    }
+
+    fn move_startup(&mut self, from: Core, to: Core, mode: Startup) -> Result<()> {
+        PlatformService::move_startup(self, from, to, mode)
+    }
+
     fn running(&self) -> Result<Option<Core>> {
         self.platform_running()
     }
@@ -696,7 +753,7 @@ impl Service for PlatformService<'_> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;
 
 #[cfg(windows)]

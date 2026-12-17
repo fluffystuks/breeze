@@ -92,10 +92,10 @@ fn managed_meowz_cannot_trigger_mihomo_operations() {
         (&["on", "--no-update"][..], "TUN пока недоступен"),
         (&["restart"][..], "TUN пока недоступен"),
         (&["off"][..], "Каталог профиля"),
-        (&["update"][..], "до допуска профиля"),
+        (&["update"][..], "недоступен для MeowZ"),
         (&["autostart", "on"][..], "Каталог профиля"),
         (&["upgrade", "core"][..], "Каталог профиля"),
-        (&["rule", "apply"][..], "до допуска профиля"),
+        (&["rule", "apply"][..], "недоступен для MeowZ"),
         (&["uninstall"][..], "Каталог профиля"),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_vpn"))
@@ -117,7 +117,11 @@ fn managed_meowz_cannot_trigger_mihomo_operations() {
         (&["on", "--no-update"][..], "Каталог профиля"),
         (&["restart"][..], "Каталог профиля"),
         (&["update"][..], "Каталог профиля"),
-        (&["preset", "custom"][..], "до допуска профиля"),
+        #[cfg(target_os = "macos")]
+        (&["preset", "smart-ru"][..], "Каталог профиля"),
+        #[cfg(not(target_os = "macos"))]
+        (&["preset", "smart-ru"][..], "vpn core mihomo, затем vpn preset smart-ru"),
+        (&["preset", "custom"][..], "недоступен для MeowZ"),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_vpn"))
             .env("MIHOMO_DIR", &dir)
@@ -127,6 +131,7 @@ fn managed_meowz_cannot_trigger_mihomo_operations() {
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains(diagnostic), "{args:?}: {stderr}");
+        assert_eq!(fs::read_to_string(dir.join("preset.txt")).unwrap(), "smart-ru-lite\n");
     }
     assert_eq!(fs::read_to_string(dir.join("preset.txt")).unwrap(), "smart-ru-lite\n");
     assert!(!dir.join("api.secret").exists());

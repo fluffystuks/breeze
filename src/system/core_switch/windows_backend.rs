@@ -2,6 +2,30 @@ use super::*;
 use crate::windows::{hidden, install_launcher};
 use base64::{engine::general_purpose::STANDARD, Engine};
 
+mod service;
+
+pub(crate) fn cmd_service(paths: &Paths, args: &[String]) -> i32 {
+    let action = match args {
+        [] => "status",
+        [action] => action.as_str(),
+        _ => "",
+    };
+    match service::configure(paths, action) {
+        Ok(()) => 0,
+        Err(message) => {
+            eprintln!("{message}");
+            1
+        }
+    }
+}
+
+pub(in crate::system) fn remove_service(paths: &Paths) -> Result<()> {
+    if service::installed(paths)? {
+        service::configure(paths, "remove")?;
+    }
+    Ok(())
+}
+
 fn literal(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "''"))
 }
@@ -25,11 +49,14 @@ fn powershell(script: &str) -> Command {
 fn elevated(script: &str) -> Result<()> {
     let utf16: Vec<_> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let encoded = STANDARD.encode(utf16);
-    let status = powershell(&format!(
+    // Keep the command line short even for the full installer. The elevated
+    // process receives the script as a single encoded PowerShell argument.
+    let status = powershell(
         "$ErrorActionPreference = 'Stop'; \
          $p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -PassThru \
-           -ArgumentList '-NoProfile -NonInteractive -EncodedCommand {encoded}'; $p.WaitForExit(); exit $p.ExitCode"
-    ))
+           -ArgumentList '-NoProfile -NonInteractive -EncodedCommand', $env:MIHOMO_SETUP; $p.WaitForExit(); exit $p.ExitCode"
+    )
+    .env("MIHOMO_SETUP", encoded)
     .status()
     .map_err(|e| e.to_string())?;
     if status.success() {
@@ -87,7 +114,7 @@ fn startup_registered() -> Result<bool> {
 
 pub(in crate::system) fn check_switch() -> Result<()> {
     if startup_registered()? {
-        return Err("Перед переключением выполните vpn autostart off".into());
+        return Err("Перед заменой ядра выполните vpn autostart off".into());
     }
     Ok(())
 }
@@ -95,6 +122,18 @@ pub(in crate::system) fn check_switch() -> Result<()> {
 pub(crate) fn autostart(paths: &Paths, sub: &str) -> Result<()> {
     paths.ensure_cfg_dir().map_err(|e| e.to_string())?;
     let _lock = update_lock(paths)?;
+    if service::installed(paths)? {
+        let on = service::login(paths, sub)?;
+        println!(
+            "Автозапуск VPN: {}",
+            if on {
+                "включён"
+            } else {
+                "выключен"
+            }
+        );
+        return Ok(());
+    }
     match sub {
         "status" => {
             let state = if startup_registered()? {
@@ -163,6 +202,13 @@ pub(in crate::system) fn check_architecture() -> Result<()> {
     Ok(())
 }
 
+pub(in crate::system) fn check_core_update(paths: &Paths) -> Result<()> {
+    if service::installed(paths)? {
+        return Err("Перед изменением ядер выполните vpn off и vpn service remove. После обновления выполните vpn service install.".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn install_meowz(paths: &Paths) -> Result<()> {
     paths.ensure_cfg_dir().map_err(|e| e.to_string())?;
     let _lock = update_lock(paths)?;
@@ -170,6 +216,7 @@ pub(crate) fn install_meowz(paths: &Paths) -> Result<()> {
 }
 
 pub(super) fn install_meowz_locked(paths: &Paths) -> Result<()> {
+    check_core_update(paths)?;
     check_architecture()?;
     println!("Скачиваю MeowZ 1.4.1 и Wintun, проверяю SHA-256...");
     let (arch, digest) = if cfg!(target_arch = "aarch64") {
@@ -224,7 +271,7 @@ pub(super) fn install_meowz_locked(paths: &Paths) -> Result<()> {
 pub(crate) fn check_trial(paths: &Paths) -> Result<()> {
     check_architecture()?;
     if !tun_enabled(paths, &get_preset(paths)) {
-        return Err("Пробный запуск MeowZ доступен для smart-ru-lite".into());
+        return Err(format!("Пресеты для экспериментального запуска MeowZ: {MEOWZ_PRESETS}."));
     }
     for path in [Core::MeowZ.binary(paths), paths.cfg_dir.join("wintun.dll")] {
         check_native_pe(&path)?;
@@ -289,6 +336,13 @@ impl PlatformService<'_> {
         if self.running()? != Some(core) {
             return Ok(());
         }
+        if service::installed(self.0)? {
+            service::stop()?;
+            if self.running()?.is_some() {
+                return Err("Работает ядро вне службы mihomo-lite".into());
+            }
+            return Ok(());
+        }
         let bin = literal(&absolute(&core.binary(self.0))?);
         let stop = match core {
             Core::Mihomo => "Stop-Process -InputObject $p[0] -Force".to_owned(),
@@ -338,6 +392,9 @@ impl PlatformService<'_> {
         if std::net::TcpStream::connect_timeout(&api, Duration::from_millis(300)).is_ok() {
             return Err("Порт API 127.0.0.1:9090 уже занят".into());
         }
+        if service::installed(self.0)? {
+            return service::start(self.0, core);
+        }
         let launcher = install_launcher(self.0).map_err(|e| e.to_string())?;
         elevated(&format!(
             "$ErrorActionPreference = 'Stop'; \
@@ -355,5 +412,43 @@ impl PlatformService<'_> {
             return Err(format!("{} не подтвердил готовность API", core.name()));
         }
         Ok(())
+    }
+}
+
+impl PlatformService<'_> {
+    pub(super) fn startup_mode(&self, source: Core, target: Core) -> Result<Startup> {
+        // The per-user login action already follows managed-core.txt.
+        if service::installed(self.0)? {
+            service::check_files(self.0, target)?;
+            if self.running()?.is_some() {
+                service::check_files(self.0, source)?;
+            }
+            return Ok(Startup::Off);
+        }
+        Ok(if startup_registered()? {
+            Startup::Enabled
+        } else {
+            Startup::Off
+        })
+    }
+
+    pub(super) fn move_startup(&mut self, _: Core, to: Core, _: Startup) -> Result<()> {
+        let home = match to {
+            Core::Mihomo => self.0.cfg_dir.clone(),
+            Core::MeowZ => self.0.cfg_dir.join("meowz"),
+        };
+        let binary = absolute(&to.binary(self.0))?;
+        let args = format!("core \"{}\"", binary.display()).replace('\'', "''");
+        // Preserve the launcher, principal, logon trigger, delay and task settings.
+        elevated(&format!(
+            "$ErrorActionPreference = 'Stop'; \
+             $t = Get-ScheduledTask -TaskPath '\\' -TaskName '{STARTUP_TASK}'; \
+             if (@($t.Actions).Count -ne 1) {{ throw 'Unexpected VPN task' }}; \
+             $a = New-ScheduledTaskAction -Execute $t.Actions[0].Execute -Argument '{args}' -WorkingDirectory {}; \
+             Set-ScheduledTask -TaskPath '\\' -TaskName '{STARTUP_TASK}' -Action $a | Out-Null; \
+             $v = (Get-ScheduledTask -TaskPath '\\' -TaskName '{STARTUP_TASK}').Actions[0]; \
+             if ($v.Arguments -ne $a.Arguments -or $v.WorkingDirectory -ne $a.WorkingDirectory) {{ throw 'VPN task update failed' }}",
+             literal(&absolute(&home)?)
+        ))
     }
 }

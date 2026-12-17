@@ -302,6 +302,11 @@ fn install_meowz(paths: &Paths) -> i32 {
 }
 
 pub fn upgrade_core(paths: &Paths) -> i32 {
+    #[cfg(windows)]
+    if let Err(e) = super::core_switch::windows_backend::check_core_update(paths) {
+        eprintln!("{e}");
+        return 1;
+    }
     match super::core_switch::managed(paths) {
         Ok(crate::core::Core::MeowZ) => return install_meowz(paths),
         Ok(crate::core::Core::Mihomo) => {}

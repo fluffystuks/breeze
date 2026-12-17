@@ -51,6 +51,7 @@ fn append_cores(menu: &Submenu, state: &TrayState) {
         };
         let _ = choices.append(&MenuItem::with_id("core:install", label, true, None));
     }
+    let available;
     let note = if let Some(error) = &state.core_error {
         error.as_str()
     } else if info.managed.is_err() {
@@ -68,7 +69,8 @@ fn append_cores(menu: &Submenu, state: &TrayState) {
     } else if !info.installed {
         "MeowZ не установлен"
     } else {
-        "MeowZ с TUN доступен для smart-ru-lite"
+        available = format!("MeowZ с TUN: {}", crate::system::core_switch::MEOWZ_PRESETS);
+        &available
     };
     let _ = choices.append(&MenuItem::with_id("core_note", note, false, None));
     let _ = menu.append(&choices);

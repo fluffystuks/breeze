@@ -15,26 +15,25 @@ pub(crate) fn check_home(paths: &Paths) -> Result<()> {
 }
 
 fn enabled(core: Core) -> Result<bool> {
+    Ok(mode(core)? != Startup::Off)
+}
+
+fn mode(core: Core) -> Result<Startup> {
     let output = Command::new("systemctl")
         .args(["is-enabled", unit(core)])
         .output()
         .map_err(|e| e.to_string())?;
     match String::from_utf8_lossy(&output.stdout).trim() {
-        "disabled" => Ok(false),
-        "enabled" | "enabled-runtime" => Ok(true),
+        "disabled" => Ok(Startup::Off),
+        "enabled" => Ok(Startup::Enabled),
+        "enabled-runtime" => Ok(Startup::Runtime),
         _ => Err(format!("Проверьте установку службы {}", unit(core))),
     }
 }
 
 pub(super) fn check_switch(paths: &Paths, source: Core) -> Result<()> {
     check_home(paths)?;
-    if enabled(source)? {
-        return Err("Перед переключением выполните vpn autostart off".into());
-    }
     if source == Core::Mihomo {
-        if enabled(Core::MeowZ)? {
-            return Err("Отключите автозапуск службы mihomo-lite-meowz".into());
-        }
         if !Core::MeowZ.binary(paths).is_file() || !tun_enabled(paths, &get_preset(paths)) {
             return Err("Требуются /usr/local/bin/meowz и пресет smart-ru-lite".into());
         }
@@ -54,13 +53,21 @@ pub(crate) fn control_mihomo(paths: &Paths, action: &str) -> Result<()> {
 }
 
 fn control(action: &str, core: Core) -> Result<()> {
+    control_unit(action, core, false)
+}
+
+fn control_unit(action: &str, core: Core, runtime: bool) -> Result<()> {
     let mut command = if std::env::args().nth(1).as_deref() == Some("tray") {
         Command::new("pkexec")
     } else {
         Command::new("sudo")
     };
+    command.arg("/usr/bin/systemctl");
+    if runtime {
+        command.arg("--runtime");
+    }
     let status = command
-        .args(["/usr/bin/systemctl", action, unit(core)])
+        .args([action, unit(core)])
         .status()
         .map_err(|e| format!("systemctl {action}: {e}"))?;
     if !status.success() {
@@ -147,6 +154,35 @@ impl PlatformService<'_> {
         control("start", core)?;
         if !wait_for_api(self.0) {
             return Err(format!("{} не подтвердил готовность API", core.name()));
+        }
+        Ok(())
+    }
+}
+
+impl PlatformService<'_> {
+    pub(super) fn startup_mode(&self, source: Core, target: Core) -> Result<Startup> {
+        if enabled(target)? {
+            return Err(format!(
+                "Уже включён автозапуск другого ядра ({})",
+                target.name()
+            ));
+        }
+        mode(source)
+    }
+
+    pub(super) fn move_startup(&mut self, from: Core, to: Core, startup: Startup) -> Result<()> {
+        let runtime = startup == Startup::Runtime;
+        if enabled(from)? {
+            control_unit("disable", from, runtime)?;
+        }
+        if enabled(from)? {
+            return Err(format!("Автозапуск {} остался включён", from.name()));
+        }
+        if !enabled(to)? {
+            control_unit("enable", to, runtime)?;
+        }
+        if mode(to)? != startup {
+            return Err(format!("Не подтверждён автозапуск {}", to.name()));
         }
         Ok(())
     }

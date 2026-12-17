@@ -276,15 +276,27 @@ IP-CIDR6,::1/128,DIRECT,no-resolve")
 
 #[test]
 fn windows_callbacks_precede_preset_rules() {
-    for profile in [
-        build_v2ray_config("rule", "test", "smart-ru-lite"),
-        transform_clash_yaml("proxies: []", "rule", "test", "smart-ru-lite").unwrap(),
-    ] {
-        let cfg: serde_yaml_ng::Value = serde_yaml_ng::from_str(&windows_loopback(&profile)).unwrap();
-        assert_eq!(cfg["rules"][0], "DOMAIN-SUFFIX,localhost,DIRECT");
-        assert_eq!(cfg["rules"][1], "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve");
-        assert_eq!(cfg["rules"][2], "IP-CIDR6,::1/128,DIRECT,no-resolve");
-        assert!(cfg["dns"]["fake-ip-filter"].as_sequence().unwrap().iter().any(|v| v == "localhost"));
+    for preset in ["smart-ru-lite", "smart-ru"] {
+        for profile in [
+            build_v2ray_config("rule", "test", preset),
+            transform_clash_yaml(
+                "proxies: [{name: demo, type: http, server: 127.0.0.1, port: 1}]",
+                "rule", "test", preset,
+            ).unwrap(),
+        ] {
+            let yaml = windows_loopback(&profile);
+            let cfg: serde_yaml_ng::Value = serde_yaml_ng::from_str(&yaml).unwrap();
+            assert_eq!(cfg["rules"][0], "DOMAIN-SUFFIX,localhost,DIRECT");
+            assert_eq!(cfg["rules"][1], "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve");
+            assert_eq!(cfg["rules"][2], "IP-CIDR6,::1/128,DIRECT,no-resolve");
+            assert!(cfg["dns"]["fake-ip-filter"].as_sequence().unwrap().iter().any(|v| v == "localhost"));
+            let adapted = crate::config::meowz::adapt(&yaml).unwrap();
+            let meowz: serde_yaml_ng::Value = serde_yaml_ng::from_str(&adapted).unwrap();
+            for key in ["rules", "rule-providers", "dns"] {
+                assert_eq!(cfg[key], meowz[key], "{preset}: {key}");
+            }
+            assert_eq!(meowz["rule-providers"].get("games-intl").is_some(), preset == "smart-ru");
+        }
     }
 }
 

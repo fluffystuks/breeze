@@ -32,6 +32,28 @@ pub(crate) fn commit_files(
     dir: crate::paths::PrivateDir,
     files: Vec<(PathBuf, PathBuf)>,
 ) -> Result<(), String> {
+    commit_checked(dir, files, || Ok(())).map_err(|error| match error {
+        CommitError::Unchanged(message) | CommitError::Incomplete(message) => message,
+    })
+}
+
+pub(crate) enum CommitError {
+    Unchanged(String),
+    Incomplete(String),
+}
+
+impl From<String> for CommitError {
+    fn from(message: String) -> Self {
+        Self::Unchanged(message)
+    }
+}
+
+// Keep the backups until the new profile has also passed its runtime checks.
+pub(crate) fn commit_checked(
+    dir: crate::paths::PrivateDir,
+    files: Vec<(PathBuf, PathBuf)>,
+    check: impl FnOnce() -> Result<(), String>,
+) -> Result<(), CommitError> {
     let mut staged = Vec::new();
     for (i, (dest, new)) in files.into_iter().enumerate() {
         let old = dir.0.join(format!("old-{i}"));
@@ -43,23 +65,29 @@ pub(crate) fn commit_files(
         };
         staged.push((dest, new, backup));
     }
-    for (i, (dest, new, _)) in staged.iter().enumerate() {
-        if let Err(e) = fs::rename(new, dest) {
-            let mut failed = false;
-            for (path, _, backup) in staged[..i].iter().rev() {
-                let result = match backup {
-                    Some(old) => fs::rename(old, path),
-                    None => fs::remove_file(path),
-                };
-                failed |= result.is_err();
-            }
-            if failed {
-                let location = dir.0.display().to_string();
-                std::mem::forget(dir);
-                return Err(format!("Ошибка записи: {e}. Копии для восстановления: {location}"));
-            }
-            return Err(format!("Ошибка записи {}: {e}", dest.display()));
+    let mut installed = 0;
+    let result = staged.iter().try_for_each(|(dest, new, _)| {
+        fs::rename(new, dest).map_err(|e| format!("Ошибка записи {}: {e}", dest.display()))?;
+        installed += 1;
+        Ok(())
+    }).and_then(|_| check());
+    if let Err(cause) = result {
+        let mut failed = false;
+        for (path, _, backup) in staged[..installed].iter().rev() {
+            let result = match backup {
+                Some(old) => fs::rename(old, path),
+                None => fs::remove_file(path),
+            };
+            failed |= result.is_err();
         }
+        if failed {
+            let location = dir.0.display().to_string();
+            std::mem::forget(dir);
+            return Err(CommitError::Incomplete(format!(
+                "{cause}. Откат не завершён. Копии для восстановления: {location}"
+            )));
+        }
+        return Err(CommitError::Unchanged(cause));
     }
     Ok(())
 }
@@ -281,6 +309,7 @@ rules:
         files.push((paths.config_yaml(), cfg_yaml.clone()));
         crate::system::core_switch::update_profile(
             paths, &cfg_yaml, (!is_clash).then_some(raw_body.as_str()), files, remaining(),
+            new_preset.filter(|p| *p != get_preset(paths)),
         )?;
         println!("Профиль MeowZ обновлён");
         return Ok(true);

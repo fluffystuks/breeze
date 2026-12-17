@@ -198,6 +198,8 @@ fn main() {
         }
         "tray" => cmd_tray(&paths, &args[1..]),
         "upgrade" => cmd_upgrade(&paths, &args[1..]),
+        #[cfg(windows)]
+        "service" => system::core_switch::windows_backend::cmd_service(&paths, &args[1..]),
         "uninstall" => cmd_uninstall(&paths),
         "completions" => cmd_completions(args.get(1).map(|s| s.as_str()).unwrap_or("")),
         "version" | "-v" | "--version" => {

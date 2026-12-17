@@ -42,6 +42,8 @@ pub(super) fn prepare(
     let mut missing = Vec::new();
     let lite: Value = serde_yaml_ng::from_str(crate::presets::PRESET_SMART_RU_LITE_YAML)
         .map_err(|_| "Ошибка пресета smart-ru-lite")?;
+    let full: Value = serde_yaml_ng::from_str(crate::presets::PRESET_SMART_RU_YAML)
+        .map_err(|_| "Ошибка пресета smart-ru")?;
     let home = paths.cfg_dir.join("meowz");
     let managed = super::managed(paths)? == Core::MeowZ;
     for section in ["proxy-providers", "rule-providers"] {
@@ -100,7 +102,9 @@ pub(super) fn prepare(
                 Ok(_) => return Err("Ожидался обычный файл провайдера".into()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     // Only bootstrap bundled lists. Never request a subscription-supplied URL.
-                    if rule && !managed && lite["rule-providers"].get(name) == Some(spec) {
+                    if rule && (lite["rule-providers"].get(name) == Some(spec)
+                        || (super::FULL_SMART_RU && full["rule-providers"].get(name) == Some(spec)))
+                    {
                         let url = spec["url"].as_str().ok_or("Нет URL списка правил")?;
                         missing.push((dest, url.to_owned()));
                     } else {
@@ -129,7 +133,7 @@ fn download_rules(missing: Vec<(std::path::PathBuf, String)>, deadline: Instant)
         return Ok(());
     }
     println!(
-        "Загружаю недостающие списки правил smart-ru-lite ({})...",
+        "Загружаю недостающие списки правил ({})...",
         missing.len()
     );
     let agent = ureq::AgentBuilder::new().https_only(true).build();

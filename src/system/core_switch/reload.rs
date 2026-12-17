@@ -4,7 +4,7 @@ use super::linux_backend;
 #[cfg(target_os = "macos")]
 use super::runtime_service;
 use crate::api::api_request;
-use crate::config::{meowz, save_config};
+use crate::config::{meowz, save_config, CommitError};
 use crate::core::Core;
 use crate::paths::{write_utf8_file, Paths};
 use serde_json::json;
@@ -14,7 +14,9 @@ use std::time::Duration;
 
 pub(crate) fn check_provider_session(paths: &Paths, preset: &str) -> Result<()> {
     if !tun_enabled(paths, preset) {
-        return Err("Обновление MeowZ недоступно до допуска профиля к TUN".into());
+        return Err(format!(
+            "Пресет {preset} недоступен для MeowZ. Выполните vpn core mihomo, затем vpn preset {preset}"
+        ));
     }
     #[cfg(target_os = "macos")]
     runtime_service(paths)?;
@@ -29,31 +31,18 @@ pub(crate) fn update_profile(
     raw: Option<&str>,
     files: Vec<(std::path::PathBuf, String)>,
     timeout: Duration,
+    changed_preset: Option<&str>,
 ) -> Result<()> {
     #[cfg(target_os = "macos")]
     runtime_service(paths)?;
     let home = paths.cfg_dir.join("meowz");
-    if PlatformService(paths).running()?.is_none() {
+    let mut service = PlatformService(paths);
+    let running = service.running()?;
+    if running.is_none() || (changed_preset.is_some() && running == Some(Core::MeowZ)) {
         let candidate = meowz::adapt_profile(paths, yaml)?;
         let staged = prepare(paths, &candidate, &Core::MeowZ.binary(paths), raw, timeout)?;
-        let mut files = files;
-        files.push((home.join("config.yaml"), candidate));
-        if let Some(raw) = raw {
-            files.push((home.join("sub.txt"), raw.to_owned()));
-        }
-        let rules = staged.0.join("rule-sets");
-        if rules.is_dir() {
-            for entry in fs::read_dir(rules).map_err(|e| e.to_string())? {
-                let entry = entry.map_err(|e| e.to_string())?;
-                let dest = home.join("rule-sets").join(entry.file_name());
-                if !dest.is_file() || fs::read(entry.path()).map_err(|e| e.to_string())?
-                    != fs::read(&dest).map_err(|e| e.to_string())?
-                {
-                    return Err("Набор правил MeowZ изменился. Заново подготовьте профиль через vpn core mihomo и vpn core meowz.".into());
-                }
-            }
-        }
-        return save_config(paths, files);
+        let restart = changed_preset.filter(|_| running.is_some());
+        return install_profile(paths, &mut service, staged, files, restart);
     }
     let active = fs::read_to_string(home.join("config.yaml")).map_err(|e| e.to_string())?;
     let candidate = meowz::adapt_profile(paths, yaml)?;
@@ -69,7 +58,6 @@ pub(crate) fn update_profile(
     {
         return Err("Одновременное изменение правил и подписки MeowZ пока недоступно".into());
     }
-    let mut service = PlatformService(paths);
     if service.running()? != Some(Core::MeowZ) {
         return Err(
             "Для проверки выбора серверов при обновлении запустите управляемый MeowZ".into(),
@@ -115,6 +103,75 @@ pub(crate) fn update_profile(
         || api_request(paths, "PUT", "/providers/proxies/sub", None, 5).map(|_| ()),
         || save_config(paths, files),
     )
+}
+
+pub(super) fn install_profile(
+    paths: &Paths,
+    service: &mut impl Service,
+    staged: crate::paths::PrivateDir,
+    files: Vec<(std::path::PathBuf, String)>,
+    restart: Option<&str>,
+) -> Result<()> {
+    let home = paths.cfg_dir.join("meowz");
+    let rules = staged.0.join("rule-sets");
+    let target = home.join("rule-sets");
+    if home.is_symlink() || target.is_symlink() || rules.is_symlink() {
+        return Err("Недопустимая ссылка на каталог MeowZ".into());
+    }
+    let mut prepared = vec![(home.join("config.yaml"), staged.0.join("config.yaml"))];
+    if staged.0.join("sub.txt").is_file() {
+        prepared.push((home.join("sub.txt"), staged.0.join("sub.txt")));
+    }
+    if rules.is_dir() {
+        fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+        for entry in fs::read_dir(rules).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let dest = target.join(entry.file_name());
+            if !entry.file_type().map_err(|e| e.to_string())?.is_file() || dest.is_symlink() {
+                return Err("Ожидался обычный файл списка правил".into());
+            }
+            if dest.is_file() && fs::read(&dest).map_err(|e| e.to_string())?
+                == fs::read(entry.path()).map_err(|e| e.to_string())?
+            {
+                continue;
+            }
+            prepared.push((dest, entry.path()));
+        }
+    }
+    for (i, (dest, body)) in files.into_iter().enumerate() {
+        let new = staged.0.join(format!("pending-{i}"));
+        write_utf8_file(&new, &body).map_err(|e| e.to_string())?;
+        prepared.push((dest, new));
+    }
+    let Some(preset) = restart else {
+        if service.running()?.is_some() {
+            return Err("Во время проверки запустилось ядро".into());
+        }
+        return crate::config::commit_files(staged, prepared);
+    };
+    let original = service.groups()?;
+    let mut expected = original.clone();
+    // Only the full preset has this selector. All shared choices must survive.
+    if preset == "smart-ru-lite" {
+        expected.remove("🎮 Игры");
+    }
+    service.stop(Core::MeowZ)?;
+    let result = crate::config::commit_checked(staged, prepared, || {
+        if let Err(cause) = super::start_checked(service, Core::MeowZ, &expected) {
+            service.stop(Core::MeowZ).map_err(|e| format!("{cause}. Ошибка остановки: {e}"))?;
+            return Err(cause);
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => Ok(()),
+        Err(CommitError::Incomplete(cause)) => Err(cause),
+        Err(CommitError::Unchanged(cause)) => {
+            super::start_checked(service, Core::MeowZ, &original)
+                .map_err(|e| format!("{cause}. Не удалось вернуть MeowZ: {e}"))?;
+            Err(format!("{cause}. Прежний профиль восстановлен"))
+        }
+    }
 }
 
 fn migrate_dashboard(active: &str) -> Result<Option<String>> {
