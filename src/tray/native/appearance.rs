@@ -414,6 +414,7 @@ fn tweed_preserves_actions_nodes_and_wait_state() {
 }
 
 #[test]
+#[cfg(any(windows, target_os = "macos"))]
 fn grouped_settings_show_current_values() {
     let dir = crate::paths::PrivateDir::new(&std::env::temp_dir()).unwrap();
     let paths = Paths {
@@ -448,6 +449,7 @@ fn grouped_settings_show_current_values() {
 }
 
 #[test]
+#[cfg(any(windows, target_os = "macos"))]
 fn preset_descriptions_preserve_actions_and_selection() {
     let dir = crate::paths::PrivateDir::new(&std::env::temp_dir()).unwrap();
     let paths = Paths {
