@@ -1,80 +1,152 @@
 use tray_icon::Icon;
 
-pub(super) fn make_shield_icon(r: u8, g: u8, b: u8) -> Icon {
-    let size: u32 = 32;
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
+// Pilot Light D, in 24 x 24 logical coordinates.
+fn sample(state: &str, x: f32, y: f32, ink: u8) -> Option<[u8; 3]> {
+    let d = x * x + y * y;
+    if d > 10.5 * 10.5 {
+        return None;
+    }
+    if d >= 8.6 * 8.6 {
+        return Some([ink; 3]);
+    }
+    Some(match state {
+        "ON" if d <= 6.6 * 6.6 => [58, 235, 135],
+        "WAIT" if x <= 0. && d <= 6.6 * 6.6 => [255, 187, 49],
+        "ERR" if d <= 6.9 * 6.9 => [226, 35, 51],
+        "OFF" if (5.1 * 5.1..=6.6 * 6.6).contains(&d) => [128, 142, 158],
+        _ => [16, 24, 34],
+    })
+}
 
-    // Simple 6-point shield polygon rasterization
-    let poly: [(f32, f32); 6] = [
-        (16.0, 2.0),
-        (28.0, 7.0),
-        (27.0, 17.0),
-        (16.0, 30.0),
-        (5.0, 17.0),
-        (4.0, 7.0),
-    ];
-
+pub(super) fn pilot(state: &str) -> Icon {
+    #[cfg(target_os = "macos")]
+    let dark = unsafe {
+        extern "C" {
+            fn ml_tray_dark_appearance() -> bool;
+        }
+        ml_tray_dark_appearance()
+    };
+    #[cfg(windows)]
+    let dark = !light(windows_sys::core::w!("SystemUsesLightTheme"));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let dark = true;
+    let ink = if dark { 245 } else { 24 };
+    let size = if cfg!(target_os = "macos") { 36u32 } else { 32 };
+    let mut data = Vec::with_capacity((size * size * 4) as usize);
+    let coord = |i: u32| (i as f32 + 0.5) * 24.0 / (size * 8) as f32 - 12.0;
     for y in 0..size {
         for x in 0..size {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            if point_in_polygon(px, py, &poly) {
-                let dist = min_edge_distance(px, py, &poly);
-                let idx = ((y * size + x) * 4) as usize;
-                if dist < 1.8 {
-                    // White border
-                    rgba[idx] = 255;
-                    rgba[idx + 1] = 255;
-                    rgba[idx + 2] = 255;
-                    rgba[idx + 3] = 255;
-                } else {
-                    rgba[idx] = r;
-                    rgba[idx + 1] = g;
-                    rgba[idx + 2] = b;
-                    rgba[idx + 3] = 255;
+            let mut sum = [0u32; 3];
+            let mut n = 0;
+            for i in 0..64 {
+                if let Some(rgb) = sample(state, coord(x * 8 + i % 8), coord(y * 8 + i / 8), ink) {
+                    n += 1;
+                    for k in 0..3 {
+                        sum[k] += u32::from(rgb[k]);
+                    }
                 }
             }
+            data.extend(sum.map(|v| ((v + n / 2) / n.max(1)) as u8));
+            data.push(((255 * n + 32) / 64) as u8);
         }
     }
-
-    Icon::from_rgba(rgba, size, size).expect("valid tray icon RGBA")
+    Icon::from_rgba(data, size, size).unwrap()
 }
 
-fn point_in_polygon(x: f32, y: f32, poly: &[(f32, f32)]) -> bool {
-    let mut inside = false;
-    let mut j = poly.len() - 1;
-    for i in 0..poly.len() {
-        let (xi, yi) = poly[i];
-        let (xj, yj) = poly[j];
-        let intersect = ((yi > y) != (yj > y))
-            && (x < (xj - xi) * (y - yi) / (yj - yi + f32::EPSILON) + xi);
-        if intersect {
-            inside = !inside;
-        }
-        j = i;
+#[cfg(windows)]
+pub(super) fn light(key: *const u16) -> bool {
+    use windows_sys::core::w;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            root: isize,
+            path: *const u16,
+            key: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut u32,
+            size: *mut u32,
+        ) -> i32;
     }
-    inside
+    let mut value = 0;
+    unsafe {
+        RegGetValueW(
+            -2147483647,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            key,
+            16,
+            std::ptr::null_mut(),
+            &mut value,
+            &mut 4,
+        );
+    }
+    value != 0
 }
 
-fn min_edge_distance(px: f32, py: f32, poly: &[(f32, f32)]) -> f32 {
-    let mut best = f32::MAX;
-    for i in 0..poly.len() {
-        let (x1, y1) = poly[i];
-        let (x2, y2) = poly[(i + 1) % poly.len()];
-        let dx = x2 - x1;
-        let dy = y2 - y1;
-        let len_sq = dx * dx + dy * dy;
-        let t = if len_sq > 0.0 {
-            (((px - x1) * dx + (py - y1) * dy) / len_sq).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let cx = x1 + t * dx;
-        let cy = y1 + t * dy;
-        let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
-        if d < best {
-            best = d;
-        }
+#[test]
+fn pilot_states() {
+    for s in ["ON", "OFF", "WAIT", "ERR"] {
+        assert_eq!(sample(s, 9., 0., 245), Some([245; 3]));
+        assert_eq!(sample(s, 11., 0., 24), None);
     }
-    best
+    let at = |s, x| sample(s, x, 0., 24).unwrap();
+    assert_eq!(at("OFF", 0.), [16, 24, 34]);
+    assert_eq!(at("OFF", 6.), [128, 142, 158]);
+    assert_eq!(at("WAIT", -3.), [255, 187, 49]);
+    assert_eq!(at("WAIT", 3.), at("OFF", 0.));
+    assert_eq!(at("ERR", 0.), [226, 35, 51]);
+    assert_eq!(at("ERR", 4.), at("ERR", 0.));
+    assert_eq!(at("ON", 0.), [58, 235, 135]);
+}
+
+// Register on the existing tray-icon HWND. No polling, extra window or worker.
+#[cfg(windows)]
+pub(super) fn watch_theme(proxy: tao::event_loop::EventLoopProxy<super::UserEvent>) {
+    use windows_sys::Win32::{
+        Foundation::*,
+        System::Threading::GetCurrentThreadId,
+        UI::{Shell::*, WindowsAndMessaging::*},
+    };
+    thread_local! {
+        static EVENTS:std::cell::OnceCell<tao::event_loop::EventLoopProxy<super::UserEvent>>=const {std::cell::OnceCell::new()};
+    }
+    unsafe extern "system" fn changed(
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        id: usize,
+        _: usize,
+    ) -> LRESULT {
+        if matches!(msg, WM_SETTINGCHANGE | WM_THEMECHANGED) {
+            EVENTS.with(|slot| {
+                if let Some(proxy) = slot.get() {
+                    let _ = proxy.send_event(super::UserEvent::ThemeChanged);
+                }
+            });
+        }
+        if msg == WM_NCDESTROY {
+            RemoveWindowSubclass(hwnd, Some(changed), id);
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+    unsafe extern "system" fn attach(hwnd: HWND, _: LPARAM) -> BOOL {
+        let mut buf = [0; 64];
+        let n = GetClassNameW(hwnd, buf.as_mut_ptr(), 64);
+        if buf[..n as usize]
+            .iter()
+            .copied()
+            .eq("tray_icon_app".encode_utf16())
+        {
+            SetWindowSubclass(hwnd, Some(changed), 1, 0);
+            return 0;
+        }
+        1
+    }
+    EVENTS.with(|slot| {
+        let _ = slot.set(proxy);
+    });
+    unsafe {
+        EnumThreadWindows(GetCurrentThreadId(), Some(attach), 0);
+    }
 }

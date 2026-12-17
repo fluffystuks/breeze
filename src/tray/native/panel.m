@@ -127,14 +127,17 @@ static NSColor *rgb(unsigned value) {
 }
 
 - (void)renderSettings {
-    [self label:@"Настройки" y:305 size:18 color:rgb(0xe4ecfa)];
+    [self label:@"Настройки" y:305 size:16 color:rgb(0xe4ecfa)];
+    self.view.subviews.lastObject.frame = NSMakeRect(90,305,109,24);
     [self button:@"‹ Назад" id:@"back" frame:NSMakeRect(14, 303, 74, 30)];
     self.settingsItems = [NSMutableArray new];
     // build_settings supplies an optional core submenu, version, action and auto-check.
-    // The last submenu is the native interface picker.
-    if (!settingsMenu.numberOfItems) return;
-    NSArray<NSMenuItem *> *rows = [settingsMenu.itemArray subarrayWithRange:NSMakeRange(0, settingsMenu.numberOfItems - 1)];
+    // Appearance precedes the interface picker. The last submenu is the native interface picker.
+    if (settingsMenu.numberOfItems < 2) return;
+    NSArray<NSMenuItem *> *rows = [settingsMenu.itemArray subarrayWithRange:NSMakeRange(0, settingsMenu.numberOfItems - 2)];
     [self button:@"Lite" id:@"tray:lite" frame:NSMakeRect(266, 303, 60, 30)].toolTip = @"Перейти на системное меню";
+    NSButton *theme = [self button:@"Tweed" id:@"appearance:tweed" frame:NSMakeRect(202,303,63,30)];
+    theme.toolTip = @"Оформление → Tweed";
     NSMenu *cores = rows.firstObject.submenu;
     CGFloat top = 52;
     if (cores.numberOfItems >= 3) {

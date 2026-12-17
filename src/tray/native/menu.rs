@@ -78,7 +78,13 @@ fn append_cores(menu: &Submenu, state: &TrayState) {
     let _ = menu.append(&choices);
 }
 
-pub(super) fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool, _lite: bool, notice: &str) -> Menu {
+pub(super) fn build_menu(
+    paths: &Paths,
+    st: &TrayState,
+    toggle_failed: bool,
+    _lite: bool,
+    notice: &str,
+) -> Menu {
     let menu = Menu::new();
 
     let status = status_label(st);
@@ -174,6 +180,20 @@ pub(super) fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool, _li
     let settings = build_settings(paths, st, toggle_failed, cfg!(target_os = "macos"));
     #[cfg(any(windows, target_os = "macos"))]
     {
+        let theme = Submenu::new("Оформление", true);
+        for (value, label, checked) in [
+            ("native", "Native", !super::appearance::tweed()),
+            ("tweed", "Tweed", super::appearance::tweed()),
+        ] {
+            let _ = theme.append(&CheckMenuItem::with_id(
+                format!("appearance:{value}"),
+                label,
+                !checked,
+                checked,
+                None,
+            ));
+        }
+        let _ = settings.append(&theme);
         let interface = Submenu::new("Интерфейс трея", true);
         for (id, label, checked) in [
             ("tray:graphical", "Graphical", !_lite),
@@ -185,7 +205,7 @@ pub(super) fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool, _li
     }
     let _ = menu.append(&settings);
     #[cfg(target_os = "macos")]
-    super::panel::set_settings((!_lite).then_some(&settings));
+    super::panel::set_settings((!_lite && !super::appearance::tweed()).then_some(&settings));
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&MenuItem::with_id("quit", "Закрыть трей", true, None));
     menu

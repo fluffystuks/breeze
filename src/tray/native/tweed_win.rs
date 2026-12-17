@@ -1,0 +1,614 @@
+// A transient owned popup per level. Windows keeps the accessible strings and
+// scroll position in a LISTBOX. All callbacks execute on the tray thread.
+use super::{appearance::Row, toast, MenuId, UserEvent};
+use std::{
+    cell::Cell,
+    mem::zeroed,
+    ptr::{null, null_mut},
+    rc::Rc,
+};
+use tao::event_loop::EventLoopProxy;
+use windows_sys::{
+    core::w,
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{
+            Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT},
+            HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+            Shell::{DefSubclassProc, SetWindowSubclass},
+            WindowsAndMessaging::*,
+        },
+    },
+};
+
+thread_local! {
+    static ANCHOR:Cell<Option<RECT>>=const {Cell::new(None)};
+    static DISMISSED:Cell<Option<std::time::Instant>>=const {Cell::new(None)};
+    static ROOT:Cell<HWND>=const {Cell::new(null_mut())};
+    static PREVIOUS:Cell<HWND>=const {Cell::new(null_mut())};
+}
+struct Popup {
+    hwnd: HWND,
+    list: HWND,
+    parent: HWND,
+    child: Cell<HWND>,
+    rows: Vec<Row>,
+    scale: f64,
+    selected: Cell<Option<usize>>,
+    pressed: Cell<bool>,
+    proxy: EventLoopProxy<UserEvent>,
+    fonts: [HFONT; 5],
+}
+impl Drop for Popup {
+    fn drop(&mut self) {
+        unsafe {
+            for f in self.fonts {
+                DeleteObject(f);
+            }
+        }
+    }
+}
+unsafe fn get(hwnd: HWND) -> Option<Rc<Popup>> {
+    if hwnd.is_null() {
+        return None;
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Popup;
+    if ptr.is_null() {
+        return None;
+    }
+    // One strong reference lives in GWLP_USERDATA through WM_NCDESTROY.
+    Rc::increment_strong_count(ptr);
+    Some(Rc::from_raw(ptr))
+}
+pub(super) fn close() {
+    unsafe {
+        let hwnd = ROOT.replace(null_mut());
+        if hwnd.is_null() {
+            return;
+        }
+        let restore = GetForegroundWindow() == hwnd;
+        DestroyWindow(hwnd);
+        let prev = PREVIOUS.replace(null_mut());
+        if restore && !prev.is_null() {
+            SetForegroundWindow(prev);
+        }
+    }
+}
+pub(super) fn open(
+    rows: Vec<Row>,
+    rect: tray_icon::Rect,
+    x: i32,
+    y: i32,
+    proxy: EventLoopProxy<UserEvent>,
+) {
+    unsafe {
+        if !ROOT.get().is_null() {
+            close();
+            return;
+        }
+        // Explorer may take focus on mouse-down before forwarding the icon's mouse-up.
+        if DISMISSED
+            .take()
+            .is_some_and(|t| t.elapsed().as_millis() < 400)
+        {
+            return;
+        }
+        PREVIOUS.set(GetForegroundWindow());
+        let anchor = if rect.size.width == 0 || rect.size.height == 0 {
+            RECT {
+                left: x - 8,
+                right: x + 8,
+                top: y - 8,
+                bottom: y + 8,
+            }
+        } else {
+            let (left, top) = (rect.position.x as i32, rect.position.y as i32);
+            RECT {
+                left,
+                top,
+                right: left + rect.size.width as i32,
+                bottom: top + rect.size.height as i32,
+            }
+        };
+        ANCHOR.set(Some(anchor));
+        Popup::create(rows, anchor, null_mut(), proxy);
+    }
+}
+const CLASS: *const u16 = w!("MihomoLiteTweedMenu");
+fn rgb(c: u32) -> u32 {
+    c.swap_bytes() >> 8
+}
+fn height(row: &Row) -> i32 {
+    match row.id.as_str() {
+        "hdr" => 66,
+        "separator" => 11,
+        _ => 33,
+    }
+}
+impl Popup {
+    fn px(&self, n: i32) -> i32 {
+        (n as f64 * self.scale).round() as i32
+    }
+    unsafe fn create(
+        rows: Vec<Row>,
+        anchor: RECT,
+        parent: HWND,
+        proxy: EventLoopProxy<UserEvent>,
+    ) -> HWND {
+        let instance = GetModuleHandleW(null());
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(procedure),
+            hInstance: instance,
+            lpszClassName: CLASS,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            style: CS_DROPSHADOW,
+            ..zeroed()
+        };
+        RegisterClassW(&class);
+        let monitor = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as _;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return null_mut();
+        }
+        let work = info.rcWork;
+        let (mut dx, mut dy) = (96, 96);
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        let scale = dx as f64 / 96.;
+        let px = |n: i32| (n as f64 * scale).round() as i32;
+        let pad = px(7);
+        let w = px(286).min(work.right - work.left);
+        let h =
+            (rows.iter().map(|r| px(height(r))).sum::<i32>() + 2 * pad).min(work.bottom - work.top);
+        let root = parent.is_null();
+        let x = if root {
+            (anchor.left + anchor.right - w) / 2
+        } else if anchor.right + w <= work.right {
+            anchor.right
+        } else {
+            anchor.left - w
+        };
+        let y = if root && anchor.top - h >= work.top {
+            anchor.top - h
+        } else if root {
+            anchor.bottom
+        } else {
+            anchor.top
+        };
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | if root { 0 } else { WS_EX_NOACTIVATE },
+            CLASS,
+            w!("mihomo-lite"),
+            WS_POPUP | WS_CLIPCHILDREN,
+            x.clamp(work.left, work.right - w),
+            y.clamp(work.top, work.bottom - h),
+            w,
+            h,
+            parent,
+            null_mut(),
+            instance,
+            null(),
+        );
+        if hwnd.is_null() {
+            return hwnd;
+        }
+        let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, px(16), px(16));
+        if SetWindowRgn(hwnd, region, 0) == 0 {
+            DeleteObject(region);
+        }
+        let list = CreateWindowExW(
+            0,
+            w!("LISTBOX"),
+            null(),
+            WS_VISIBLE
+                | WS_CHILD
+                | (LBS_HASSTRINGS | LBS_OWNERDRAWVARIABLE | LBS_NOINTEGRALHEIGHT) as u32,
+            pad,
+            pad,
+            w - 2 * pad,
+            h - 2 * pad,
+            hwnd,
+            null_mut(),
+            instance,
+            null(),
+        );
+        if list.is_null() {
+            DestroyWindow(hwnd);
+            return null_mut();
+        }
+        let face = |name, size: f64, weight, italic| {
+            CreateFontW(
+                -(size * scale).round() as i32,
+                0,
+                0,
+                0,
+                weight,
+                italic,
+                0,
+                0,
+                DEFAULT_CHARSET as _,
+                0,
+                0,
+                CLEARTYPE_QUALITY as _,
+                0,
+                name,
+            )
+        };
+        let fonts = [
+            face(w!("Segoe UI"), 13.5, 400, 0),
+            face(w!("Georgia"), 20., 700, 1),
+            face(w!("Segoe UI"), 12., 400, 0),
+            face(w!("Consolas"), 11., 400, 0),
+            face(w!("Segoe UI"), 19., 400, 0),
+        ];
+        let menu = Rc::new(Self {
+            hwnd,
+            list,
+            parent,
+            rows,
+            scale,
+            proxy,
+            fonts,
+            child: Cell::new(null_mut()),
+            selected: Cell::new(None),
+            pressed: Cell::new(false),
+        });
+        let ptr = Rc::into_raw(menu.clone());
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
+            drop(Rc::from_raw(ptr));
+            DestroyWindow(hwnd);
+            return null_mut();
+        }
+        if SetWindowSubclass(list, Some(events), 1, hwnd as usize) == 0 {
+            DestroyWindow(hwnd);
+            return null_mut();
+        }
+        for row in &menu.rows {
+            let mut text: Vec<u16> = row.title.encode_utf16().collect();
+            if row.checked {
+                text.extend(" ✓".encode_utf16());
+            }
+            text.push(0);
+            let index = SendMessageW(list, LB_ADDSTRING, 0, text.as_ptr() as isize);
+            if index < 0 {
+                DestroyWindow(hwnd);
+                return null_mut();
+            }
+            SendMessageW(
+                list,
+                LB_SETITEMHEIGHT,
+                index as usize,
+                px(height(row)) as isize,
+            );
+        }
+        if root {
+            ROOT.set(hwnd);
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(list);
+        } else {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        hwnd
+    }
+    unsafe fn collapse(&self) {
+        let child = self.child.replace(null_mut());
+        if !child.is_null() {
+            DestroyWindow(child);
+        }
+    }
+    unsafe fn select(&self, i: Option<usize>) {
+        let i = i.filter(|&n| self.rows.get(n).is_some_and(|r| r.enabled));
+        if self.selected.replace(i) != i {
+            self.collapse();
+            SendMessageW(self.list, LB_SETCURSEL, i.unwrap_or(usize::MAX), 0);
+            InvalidateRect(self.list, null(), 0);
+        }
+    }
+    unsafe fn navigate(&self, down: bool) {
+        let n = self.rows.len();
+        let mut i = self.selected.get().unwrap_or(if down { n - 1 } else { 0 });
+        for _ in 0..n {
+            i = (i + if down { 1 } else { n - 1 }) % n;
+            if self.rows[i].enabled {
+                self.select(Some(i));
+                break;
+            }
+        }
+    }
+    unsafe fn activate(&self, execute: bool, keyboard: bool) {
+        let Some(i) = self.selected.get() else { return };
+        let row = &self.rows[i];
+        if row.children.is_empty() {
+            if execute {
+                close();
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::MenuClicked(MenuId(row.id.clone())));
+            }
+        } else if self.child.get().is_null() {
+            let mut a = zeroed();
+            GetWindowRect(self.hwnd, &mut a);
+            let mut item: RECT = zeroed();
+            SendMessageW(
+                self.list,
+                LB_GETITEMRECT,
+                i,
+                (&mut item as *mut RECT) as isize,
+            );
+            a.top += item.top;
+            let child = Self::create(row.children.clone(), a, self.hwnd, self.proxy.clone());
+            self.child.set(child);
+            if keyboard {
+                if let Some(m) = get(child) {
+                    m.navigate(true);
+                }
+            }
+        }
+    }
+    unsafe fn draw(&self, item: &DRAWITEMSTRUCT) {
+        let Some(row) = self.rows.get(item.itemID as usize) else {
+            return;
+        };
+        let dc = item.hDC;
+        let saved = SaveDC(dc);
+        let r = item.rcItem;
+        SetViewportOrgEx(dc, r.left, r.top, null_mut());
+        SelectObject(dc, GetStockObject(NULL_PEN));
+        SelectObject(dc, GetStockObject(DC_BRUSH));
+        SetBkMode(dc, TRANSPARENT as _);
+        let p = |v| self.px(v);
+        let rect = |x, y, w, h, r, c| {
+            SetDCBrushColor(dc, rgb(c));
+            RoundRect(
+                dc,
+                p(x),
+                p(y),
+                p(x + w) + 1,
+                p(y + h) + 1,
+                p(2 * r),
+                p(2 * r),
+            );
+        };
+        let label = |s: &str, font: usize, c, x, y, end, h, right| {
+            SelectObject(dc, self.fonts[font]);
+            SetTextColor(dc, rgb(c));
+            let data: Vec<u16> = s.encode_utf16().collect();
+            let mut bounds = RECT {
+                left: p(x),
+                right: p(end),
+                top: p(y),
+                bottom: p(y + h),
+            };
+            DrawTextW(
+                dc,
+                data.as_ptr(),
+                data.len() as _,
+                &mut bounds,
+                DT_NOPREFIX
+                    | DT_SINGLELINE
+                    | DT_VCENTER
+                    | DT_END_ELLIPSIS
+                    | if right { DT_RIGHT } else { 0 },
+            );
+        };
+        SetDCBrushColor(dc, rgb(0x26241E));
+        Rectangle(dc, 0, 0, r.right - r.left + 1, r.bottom - r.top + 1);
+        let hot = self.selected.get() == Some(item.itemID as usize);
+        if hot {
+            rect(
+                0,
+                0,
+                272,
+                33,
+                4,
+                if self.pressed.get() {
+                    0x514733
+                } else {
+                    0x403B2E
+                },
+            );
+        }
+        match row.id.as_str() {
+            "separator" => rect(8, 5, 256, 1, 0, 0x4E4738),
+            "hdr" => {
+                let (lamp, ink) = match row.value.as_str() {
+                    "ON" => (0x7CAC65, 0x9ABA7A),
+                    "ERR" => (0xB44E39, 0xD47C66),
+                    "WAIT" => (0xCC9547, 0xDBB276),
+                    _ => (0x524E42, 0xA19884),
+                };
+                SetViewportOrgEx(dc, r.left - p(6), r.top, null_mut());
+                toast::draw_lamp(dc, p(33), self.scale, lamp, true);
+                SetViewportOrgEx(dc, r.left, r.top, null_mut());
+                SetTextCharacterExtra(dc, (-0.7 * self.scale).round() as i32);
+                label("mihomo-lite", 1, 0xDEC59B, 49, 11, 218, 24, false);
+                SetTextCharacterExtra(dc, 0);
+                label(&row.title, 2, 0xB6AA90, 49, 38, 220, 16, false);
+                SetTextCharacterExtra(dc, p(1));
+                label(&row.value, 3, ink, 220, 0, 261, 66, true);
+            }
+            _ => {
+                let mut end = 261;
+                if row.id == "vpn_on" || row.id == "vpn_off" {
+                    rect(232, 9, 29, 15, 3, 0x6B604C);
+                    rect(233, 10, 27, 13, 2, 0x1B1A15);
+                    rect(
+                        if row.checked { 248 } else { 235 },
+                        12,
+                        10,
+                        9,
+                        1,
+                        if row.checked { 0x9ABA7A } else { 0x887E69 },
+                    );
+                    end = 225;
+                } else if !row.children.is_empty() {
+                    label("›", 4, 0xB6AA90, 244, 0, 261, 33, true);
+                    end = 240;
+                    if !row.value.is_empty() {
+                        label(&row.value, 2, 0xB6AA90, 106, 0, 240, 33, true);
+                        end = 100;
+                    }
+                } else if row.checked || row.id == "ui" {
+                    label(
+                        if row.checked { "✓" } else { "↗" },
+                        0,
+                        if row.checked { 0x9ABA7A } else { 0xB6AA90 },
+                        242,
+                        0,
+                        261,
+                        33,
+                        true,
+                    );
+                    end = 237;
+                }
+                label(
+                    &row.title,
+                    0,
+                    if !row.enabled {
+                        0x9E9178
+                    } else if row.id == "quit" {
+                        0xC3B69C
+                    } else {
+                        0xEEE0BF
+                    },
+                    11,
+                    0,
+                    end,
+                    33,
+                    false,
+                );
+            }
+        }
+        RestoreDC(dc, saved);
+    }
+}
+
+unsafe extern "system" fn events(
+    list: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _: usize,
+    data: usize,
+) -> LRESULT {
+    let Some(mut m) = get(data as HWND) else {
+        return DefSubclassProc(list, msg, wp, lp);
+    };
+    match msg {
+        WM_KEYDOWN => {
+            while let Some(child) = get(m.child.get()) {
+                m = child;
+            }
+            match wp {
+                27 => close(),
+                38 | 40 => m.navigate(wp == 40),
+                13 | 32 | 39 => m.activate(wp != 39, true),
+                37 => {
+                    if let Some(parent) = get(m.parent) {
+                        parent.collapse()
+                    }
+                }
+                _ => return DefSubclassProc(list, msg, wp, lp),
+            }
+            return 0;
+        }
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            let hit = SendMessageW(list, LB_ITEMFROMPOINT, 0, lp) as usize;
+            m.select((hit >> 16 == 0).then_some(hit & 65535));
+            if msg == WM_LBUTTONDOWN {
+                m.pressed.set(true);
+                InvalidateRect(list, null(), 0);
+            } else if msg == WM_LBUTTONUP {
+                if m.pressed.replace(false) {
+                    InvalidateRect(list, null(), 0);
+                    m.activate(true, false);
+                }
+            } else {
+                m.activate(false, false);
+            }
+            return 0;
+        }
+        WM_MOUSEWHEEL => {
+            m.select(None);
+            m.collapse();
+            let top = SendMessageW(list, LB_GETTOPINDEX, 0, 0);
+            let delta = if (wp as i32) < 0 { 3 } else { -3 };
+            SendMessageW(
+                list,
+                LB_SETTOPINDEX,
+                (top + delta).clamp(0, m.rows.len() as isize - 1) as usize,
+                0,
+            );
+            return 0;
+        }
+        _ => {}
+    }
+    DefSubclassProc(list, msg, wp, lp)
+}
+unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let Some(m) = get(hwnd) else {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    };
+    match msg {
+        WM_CLOSE => {
+            close();
+            return 0;
+        }
+        WM_NCDESTROY => {
+            let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *const Popup;
+            drop(Rc::from_raw(ptr));
+            if ROOT.get() == hwnd {
+                ROOT.set(null_mut());
+            }
+        }
+        WM_ACTIVATE if wp & 65535 == 0 && ROOT.get() == hwnd => {
+            let mut cursor = zeroed();
+            if GetCursorPos(&mut cursor) != 0
+                && ANCHOR.get().is_some_and(|r| PtInRect(&r, cursor) != 0)
+            {
+                DISMISSED.set(Some(std::time::Instant::now()));
+            }
+            PREVIOUS.set(null_mut());
+            close();
+            return 0;
+        }
+        WM_MOUSEACTIVATE if !m.parent.is_null() => return MA_NOACTIVATE as _,
+        WM_MEASUREITEM => {
+            let item = &mut *(lp as *mut MEASUREITEMSTRUCT);
+            if let Some(r) = m.rows.get(item.itemID as usize) {
+                item.itemHeight = m.px(height(r)) as u32;
+            }
+            return 1;
+        }
+        WM_DRAWITEM => {
+            m.draw(&*(lp as *const DRAWITEMSTRUCT));
+            return 1;
+        }
+        WM_CTLCOLORLISTBOX => {
+            SetDCBrushColor(wp as HDC, rgb(0x26241E));
+            return GetStockObject(DC_BRUSH) as _;
+        }
+        WM_PAINT => {
+            let mut ps = zeroed();
+            let dc = BeginPaint(hwnd, &mut ps);
+            let mut r = zeroed();
+            GetClientRect(hwnd, &mut r);
+            SelectObject(dc, GetStockObject(NULL_PEN));
+            SelectObject(dc, GetStockObject(DC_BRUSH));
+            for (b, c) in [(0, 0x7A6950), (1, 0x26241E)] {
+                SetDCBrushColor(dc, rgb(c));
+                let d = m.px(16 - 2 * b);
+                let b = m.px(b);
+                RoundRect(dc, b, b, r.right - b + 1, r.bottom - b + 1, d, d);
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}

@@ -1,0 +1,218 @@
+#import "tweed.h"
+
+@class MLMenu;
+static MLMenu *rootMenu;
+static void (*invoke)(const char *);
+static id outside;
+void ml_close_tweed(void);
+
+@interface MLRow : NSButton
+@property(copy) NSDictionary *entry;
+@property BOOL hot;
+@end
+
+@interface MLMenu : NSPanel
+@property(strong) MLMenu *child;
+@property(weak) MLRow *selection;
+@property(strong) NSView *list;
+@property NSRect work;
+- (void)select:(MLRow *)row;
+- (void)open:(MLRow *)row;
+- (void)moveBy:(NSInteger)step;
+@end
+
+static void fillBox(NSRect rect, CGFloat r, unsigned ink) {
+    [color(ink) setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:rect xRadius:r yRadius:r] fill];
+}
+
+static void label(NSAttributedString *s, CGFloat x, CGFloat y, CGFloat width) {
+    [s drawWithRect:NSMakeRect(x,y,width,ceil(s.size.height)+1)
+        options:NSStringDrawingUsesLineFragmentOrigin|NSStringDrawingTruncatesLastVisibleLine];
+}
+
+@implementation MLRow
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (void)mouseEntered:(NSEvent *)e {
+    MLMenu *menu=(MLMenu *)self.window;
+    [menu select:self];
+    if (self.enabled && [self.entry[@"children"] count]) [menu open:self];
+}
+- (void)drawRect:(NSRect)dirty {
+    NSDictionary *row=self.entry;
+    NSString *key=row[@"id"], *title=row[@"title"], *value=row[@"value"];
+    if ([key isEqual:@"separator"]) { fillBox(NSMakeRect(8,5,256,1),0,0x4E4738); return; }
+    if ([key isEqual:@"hdr"]) {
+        BOOL on=[value isEqual:@"ON"], err=[value isEqual:@"ERR"], wait=[value isEqual:@"WAIT"];
+        // The shared lamp is centred at x=30 in toast coordinates.
+        [NSGraphicsContext saveGraphicsState];
+        NSAffineTransform *shift=[NSAffineTransform transform]; [shift translateXBy:-6 yBy:0]; [shift concat];
+        drawLamp(33,on?0x7CAC65:err?0xB44E39:wait?0xCC9547:0x524E42);
+        [NSGraphicsContext restoreGraphicsState];
+        label(line(@"mihomo-lite",brandFont(20),0xDEC59B,-.7),49,12,168);
+        label(line(title,[NSFont systemFontOfSize:12],0xB6AA90,0),49,39,171);
+        NSAttributedString *code=line(value,[NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular],
+            on?0x9ABA7A:err?0xD47C66:wait?0xDBB276:0xA19884,1);
+        [code drawAtPoint:NSMakePoint(261-code.size.width,26)];
+        return;
+    }
+    if (self.hot || self.highlighted) fillBox(self.bounds,4,self.highlighted?0x514733:0x403B2E);
+    BOOL checked=[row[@"checked"] boolValue];
+    CGFloat end=261;
+    if ([key isEqual:@"vpn_on"] || [key isEqual:@"vpn_off"]) {
+        fillBox(NSMakeRect(232,9,29,15),3,0x6B604C);
+        fillBox(NSMakeRect(233,10,27,13),2,0x1B1A15);
+        fillBox(NSMakeRect(checked?248:235,12,10,9),1,checked?0x9ABA7A:0x887E69);
+        end=226;
+    } else if ([row[@"children"] count]) {
+        label(line(@"›",[NSFont systemFontOfSize:19],0xB6AA90,0),252,4,12);
+        end=242;
+        if (value.length) {
+            NSAttributedString *detail=line(value,[NSFont systemFontOfSize:12],0xB6AA90,0);
+            end-=MIN(125,detail.size.width);
+            label(detail,end,9,126); end-=6;
+        }
+    } else if (checked || [key isEqual:@"ui"]) {
+        label(line(checked?@"✓":@"↗",[NSFont systemFontOfSize:13],checked?0x9ABA7A:0xB6AA90,0),247,8,16);
+        end=241;
+    }
+    label(line(title,[NSFont systemFontOfSize:13.5],!self.enabled?0x9E9178:[key isEqual:@"quit"]?0xC3B69C:0xEEE0BF,0),11,8,end-11);
+}
+@end
+
+@interface MLList : NSView @end
+@implementation MLList
+- (BOOL)isFlipped { return YES; }
+@end
+@interface MLBorder : NSView @end
+@implementation MLBorder
+- (void)drawRect:(NSRect)dirty {
+    fillBox(self.bounds,8,0x7A6950);
+    fillBox(NSInsetRect(self.bounds,1,1),7,0x26241E);
+}
+@end
+
+@implementation MLMenu
+- (void)close {
+    self.list=nil;
+    self.contentView=nil;
+    [super close];
+}
+- (BOOL)canBecomeKeyWindow { return self==rootMenu; }
+- (void)resignKeyWindow {
+    [super resignKeyWindow];
+    if (self==rootMenu) ml_close_tweed();
+}
+- (void)discardChild {
+    if (!self.child) return;
+    [self.child discardChild];
+    [self removeChildWindow:self.child];
+    [self.child close]; self.child=nil;
+}
+- (void)select:(MLRow *)row {
+    if (self.selection==row) return;
+    [self discardChild];
+    self.selection.hot=NO; self.selection.needsDisplay=YES;
+    self.selection=row.enabled?row:nil;
+    self.selection.hot=YES; self.selection.needsDisplay=YES;
+    if (self.selection) NSAccessibilityPostNotification(row,NSAccessibilityFocusedUIElementChangedNotification);
+}
+- (void)moveBy:(NSInteger)step {
+    NSArray *rows=self.list.subviews;
+    NSInteger n=rows.count, i=self.selection?[rows indexOfObjectIdenticalTo:self.selection]:(step>0?-1:0);
+    for (NSInteger k=0;k<n;k++) {
+        i=(i+step+n)%n;
+        MLRow *r=rows[i];
+        if (r.enabled) { [self select:r]; [r scrollRectToVisible:r.bounds]; return; }
+    }
+}
+- (void)keyDown:(NSEvent *)event {
+    MLMenu *m=self;
+    while (m.child) m=m.child;
+    switch (event.keyCode) {
+        case 53: ml_close_tweed(); break;
+        case 125: case 126: [m moveBy:event.keyCode==125?1:-1]; break;
+        case 123: [(MLMenu *)m.parentWindow discardChild]; break;
+        case 124: case 36: case 76: case 49:
+            if (!m.selection || (event.keyCode==124 && ![m.selection.entry[@"children"] count])) return;
+            [m open:m.selection]; [m.child moveBy:1]; break;
+        default: [super keyDown:event];
+    }
+}
+- (void)open:(MLRow *)row {
+    if (!row.enabled) return;
+    NSArray *children=row.entry[@"children"];
+    if (!children.count) {
+        NSString *key=row.entry[@"id"];
+        ml_close_tweed(); invoke(key.UTF8String); return;
+    }
+    [self select:row];
+    if (self.child) return;
+    NSRect r=[self convertRectToScreen:[row convertRect:row.bounds toView:nil]];
+    self.child=[[MLMenu alloc] initRows:children anchor:r work:self.work submenu:YES];
+    [self addChildWindow:self.child ordered:NSWindowAbove];
+    [self.child orderFrontRegardless];
+    NSAccessibilityPostNotification(self.child.list,NSAccessibilityCreatedNotification);
+}
+- (instancetype)initRows:(NSArray *)rows anchor:(NSRect)a work:(NSRect)work submenu:(BOOL)sub {
+    MLList *list=[[MLList alloc] initWithFrame:NSZeroRect];
+    CGFloat y=0;
+    for (NSDictionary *entry in rows) {
+        NSString *key=entry[@"id"];
+        CGFloat h=[key isEqual:@"hdr"]?66:[key isEqual:@"separator"]?11:33;
+        MLRow *r=[[MLRow alloc] initWithFrame:NSMakeRect(0,y,272,h)];
+        r.entry=entry; r.bordered=NO; r.enabled=[entry[@"enabled"] boolValue];
+        r.title=entry[@"title"]; if (r.title.length>24) r.toolTip=r.title;
+        r.accessibilityLabel=[NSString stringWithFormat:@"%@ %@",r.title,entry[@"value"]];
+        r.accessibilityValue=entry[@"checked"];
+        if ([key isEqual:@"separator"]) r.accessibilityElement=NO;
+        r.action=@selector(open:);
+        [r addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+            options:NSTrackingMouseEnteredAndExited|NSTrackingActiveAlways|NSTrackingInVisibleRect owner:r userInfo:nil]];
+        [list addSubview:r]; y+=h;
+    }
+    list.frame=NSMakeRect(0,0,272,y);
+    CGFloat h=MIN(y+14,NSHeight(work));
+    CGFloat x=sub?NSMaxX(a)+7:NSMidX(a)-143;
+    if (sub && x+286>NSMaxX(work)) x=NSMinX(a)-293;
+    x=MAX(NSMinX(work),MIN(x,NSMaxX(work)-286));
+    CGFloat top=MIN(NSMaxY(work),sub?NSMaxY(a)+7:NSMinY(a)-3);
+    NSRect frame=NSMakeRect(round(x),MAX(NSMinY(work),top-h),286,h);
+    self=[super initWithContentRect:frame styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
+        backing:NSBackingStoreBuffered defer:NO];
+    if (!self) return nil;
+    for (MLRow *r in list.subviews) r.target=self;
+    self.work=work; self.list=list; self.releasedWhenClosed=NO; self.opaque=NO; self.backgroundColor=NSColor.clearColor;
+    self.hasShadow=YES; self.hidesOnDeactivate=NO; self.level=NSPopUpMenuWindowLevel;
+    self.animationBehavior=NSWindowAnimationBehaviorNone;
+    self.contentView=[[MLBorder alloc] initWithFrame:NSMakeRect(0,0,286,h)];
+    NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSMakeRect(7,7,272,h-14)];
+    scroll.drawsBackground=NO; scroll.documentView=list;
+    [self.contentView addSubview:scroll];
+    return self;
+}
+@end
+
+void ml_close_tweed(void) {
+    if (outside) { [NSEvent removeMonitor:outside]; outside=nil; }
+    MLMenu *old=rootMenu; rootMenu=nil;
+    [old discardChild]; [old close];
+}
+void ml_tweed(const char *json, void (*action)(const char *)) {
+    if (rootMenu) { ml_close_tweed(); return; }
+    invoke=action;
+    NSArray *rows=[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:strlen(json)] options:0 error:nil];
+    NSWindow *anchor=NSApp.currentEvent.window;
+    rootMenu=[[MLMenu alloc] initRows:rows anchor:anchor.frame work:(anchor.screen?:NSScreen.mainScreen).visibleFrame submenu:NO];
+    [rootMenu makeKeyAndOrderFront:nil];
+    outside=[NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown|NSEventMaskRightMouseDown|NSEventMaskOtherMouseDown
+        handler:^(NSEvent *e){ (void)e; ml_close_tweed(); }];
+}
+#import <AppKit/AppKit.h>
+
+bool ml_tray_dark_appearance(void) {
+    NSAppearanceName appearance = [NSApp.effectiveAppearance
+        bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
+    return [appearance isEqualToString:NSAppearanceNameDarkAqua];
+}

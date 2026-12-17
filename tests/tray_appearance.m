@@ -1,0 +1,97 @@
+// Standalone AppKit smoke test. Run with no arguments for the offscreen menu test.
+// An optional output directory also exports the four preview PNGs.
+#import "../src/tray/native/toast.m"
+#import "../src/tray/native/tweed.m"
+
+static NSDictionary *row(NSString *key, NSString *title, NSString *value, NSArray *children) {
+    BOOL enabled = ![key isEqual:@"separator"] && ![key isEqual:@"hdr"];
+    return @{@"id":key, @"title":title, @"value":value, @"children":children,
+             @"enabled":@(enabled), @"checked":@([key isEqual:@"vpn_off"])};
+}
+
+static void capture(NSView *view, NSString *dir, NSString *name) {
+    [view displayIfNeeded];
+    NSSize size = view.bounds.size;
+    NSBitmapImageRep *image = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+        pixelsWide:size.width*2 pixelsHigh:size.height*2 bitsPerSample:8 samplesPerPixel:4
+        hasAlpha:YES isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    image.size = size;
+    [view cacheDisplayInRect:view.bounds toBitmapImageRep:image];
+    NSData *png = [image representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    BOOL written = [png writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES];
+    NSCAssert(written, @"Cannot write %@", name);
+}
+
+static void ignoreInput(int input) { (void)input; }
+static NSString *selected;
+static void action(const char *key) { selected = @(key); }
+static void key(unsigned short code) {
+    [rootMenu keyDown:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:0 timestamp:0 windowNumber:rootMenu.windowNumber context:nil
+        characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:code]];
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [NSApp finishLaunching];
+        NSString *out = argc > 1 ? @(argv[1]) : nil;
+        for (int i=0; out && i<3; i++) {
+            NSApp.appearance = [NSAppearance appearanceNamed:i==0?NSAppearanceNameAqua:NSAppearanceNameDarkAqua];
+            ml_toast("Подключено","Нидерланды · 32 мс","ON",0x7cac65,0x9aba7a,1,0,i==2,ignoreInput);
+            capture(toast.contentView,out,[NSString stringWithFormat:@"notify%d.png",i]);
+            ml_hide_toast();
+        }
+        NSMutableArray *servers = [NSMutableArray new];
+        for (int i=0; i<100; i++) {
+            [servers addObject:row([NSString stringWithFormat:@"node:%d",i],
+                @"Очень длинное название сервера, которое не помещается в одну строку",@"",@[])];
+        }
+        NSDictionary *sep = row(@"separator",@"",@"",@[]);
+        NSArray *rows = @[
+            row(@"hdr",@"Нидерланды · Hysteria 2",@"ON",@[]),sep,
+            row(@"vpn_off",@"VPN",@"",@[]),row(@"mode:direct",@"Приостановить VPN",@"",@[]),sep,
+            row(@"",@"Сменить сервер",@"",servers),
+            row(@"",@"Режим",@"По правилам",@[row(@"mode:rule",@"По правилам",@"",@[])]),sep,
+            row(@"ui",@"Открыть zashboard",@"",@[]),row(@"update_sub",@"Обновить подписку",@"",@[]),
+            row(@"",@"Настройки",@"",@[row(@"",@"Оформление",@"",@[])]),sep,
+            row(@"quit",@"Закрыть трей",@"",@[])
+        ];
+        invoke = action;
+        NSHashTable *windows = [NSHashTable weakObjectsHashTable];
+        NSHashTable *lists = [NSHashTable weakObjectsHashTable];
+        for (int i=0; i<101; i++) @autoreleasepool {
+            @autoreleasepool { [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.005]]; }
+
+            NSRect work = NSMakeRect(i%2?-1200:0,0,1200,800);
+            NSRect anchor = NSMakeRect(i%2?-40:20,800,20,22);
+            rootMenu = [[MLMenu alloc] initRows:rows anchor:anchor work:work submenu:NO];
+            [rootMenu orderFrontRegardless];
+            if (!i && out) capture(rootMenu.contentView,out,@"menu.png");
+            key(125);
+            NSCAssert([rootMenu.selection.entry[@"id"] isEqual:@"vpn_off"],@"Skip disabled header");
+            key(125); key(125); key(124);
+            NSCAssert(rootMenu.child && NSContainsRect(work,rootMenu.frame) &&
+                      NSContainsRect(work,rootMenu.child.frame), @"Popup outside work area");
+            [windows addObject:rootMenu]; [windows addObject:rootMenu.child];
+            [lists addObject:rootMenu.list]; [lists addObject:rootMenu.child.list];
+            key(126);
+            NSCAssert([rootMenu.child.selection.entry[@"id"] isEqual:@"node:99"],@"Wrap to last server");
+            if (i%2) {
+                selected = nil;
+                key(36);
+                NSCAssert([selected isEqual:@"node:99"],@"Wrong action");
+            } else {
+                key(123);
+                NSCAssert(!rootMenu.child, @"Left closes submenu");
+                key(53);
+            }
+            NSCAssert(!rootMenu, @"Root menu not closed");
+        }
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        NSLog(@"After 101 cycles: %lu windows, %lu lists", windows.allObjects.count, lists.allObjects.count);
+        NSCAssert(windows.allObjects.count<=1 && !lists.allObjects.count, @"Retained views");
+        for (NSWindow *w in windows) NSCAssert(!w.visible, @"Popup still visible");
+    }
+}

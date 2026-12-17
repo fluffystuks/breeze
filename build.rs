@@ -6,7 +6,14 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=src/tray/native/panel.m");
         println!("cargo:rerun-if-changed=src/tray/native/toast.m");
-        cc::Build::new().file("src/tray/native/panel.m").file("src/tray/native/toast.m").flag("-fobjc-arc").compile("tray_panel");
+        println!("cargo:rerun-if-changed=src/tray/native/tweed.h");
+        println!("cargo:rerun-if-changed=src/tray/native/tweed.m");
+        cc::Build::new()
+            .file("src/tray/native/panel.m")
+            .file("src/tray/native/toast.m")
+            .file("src/tray/native/tweed.m")
+            .flag("-fobjc-arc")
+            .compile("tray_panel");
         println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=QuartzCore");
     }

@@ -13,12 +13,17 @@ thread_local! {
 extern "C" {
     fn ml_update(json: *const c_char, action: extern "C" fn(*const c_char));
     fn ml_toggle();
+    fn ml_tweed(json: *const c_char, action: extern "C" fn(*const c_char));
+    fn ml_close_tweed();
     fn ml_shown() -> bool;
     fn ml_settings(menu: *mut std::ffi::c_void);
 }
 
 pub(super) fn set_settings(settings: Option<&tray_icon::menu::Submenu>) {
     use tray_icon::menu::ContextMenu;
+    if !super::appearance::tweed() {
+        unsafe { ml_close_tweed() };
+    }
     // AppKit retains the menu. The tray owns its items until the next rebuild.
     if settings.is_none() {
         LATEST.with(|latest| latest.replace(Weak::new()));
@@ -43,11 +48,23 @@ pub(super) fn install(proxy: EventLoopProxy<UserEvent>) {
     TrayIconEvent::set_event_handler(Some(|event| {
         // tray-icon dispatches synchronously from the status item's mouseDown:.
         if let TrayIconEvent::Click {
-            button: MouseButton::Left,
+            button,
             button_state: MouseButtonState::Down,
             ..
         } = event
         {
+            if super::appearance::tweed() {
+                if matches!(button, MouseButton::Left | MouseButton::Right) {
+                    if let Some(rows) = super::appearance::snapshot() {
+                        let json = CString::new(serde_json::to_vec(&rows).unwrap()).unwrap();
+                        unsafe { ml_tweed(json.as_ptr(), send) }
+                    }
+                }
+                return;
+            }
+            if button != MouseButton::Left {
+                return;
+            }
             if !unsafe { ml_shown() } {
                 let Some(state) = LATEST.with(|latest| latest.borrow().upgrade()) else {
                     return;

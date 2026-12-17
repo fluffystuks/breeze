@@ -9,6 +9,7 @@ extern "C" {
         ink: u32,
         opacity: f64,
         y: f64,
+        tweed: bool,
         event: extern "C" fn(i32),
     );
     fn ml_hide_toast();
@@ -43,6 +44,7 @@ pub(super) fn show(t: &Toast, frame: Frame) {
             ink,
             frame.opacity,
             frame.y,
+            super::super::appearance::tweed(),
             callback,
         )
     }

@@ -32,18 +32,20 @@ pub fn run_tray(paths: &Paths) -> i32 {
 
 #[cfg(any(target_os = "macos", windows, feature = "linux-tray"))]
 mod native {
+    mod appearance;
     mod client;
     mod icon;
     mod menu;
     mod notify;
     pub(super) mod toast;
+    #[cfg(windows)]
+    mod tweed_win;
     use toast::{Center, Dialog, Toast};
     #[cfg(target_os = "macos")]
     mod panel;
     #[cfg(windows)]
     mod windows_panel;
 
-    use icon::make_shield_icon;
     use menu::build_menu;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
@@ -57,7 +59,8 @@ mod native {
     use tray_icon::TrayIconBuilder;
 
     use crate::api::{
-        api_get, api_request, last_delay, percent_encode, resolve_active_chain, resolve_group_name, tray_get,
+        api_get, api_request, last_delay, percent_encode, resolve_active_chain, resolve_group_name,
+        tray_get,
     };
     use crate::paths::{Paths, VERSION};
     use crate::presets::save_mode;
@@ -119,6 +122,18 @@ mod native {
     }
 
     impl TrayState {
+        fn light(&self) -> &'static str {
+            if self.process_error.is_some()
+                || self.core_error.is_some()
+                || (self.running && (!self.api_ok || self.tun_enabled == Some(false)))
+            {
+                "ERR"
+            } else if !self.running || self.mode == "direct" {
+                "OFF"
+            } else {
+                "ON"
+            }
+        }
         fn indicator(&self) -> (Indicator, String) {
             if let Some(e) = &self.process_error {
                 return (Indicator::Paused, format!("mihomo-lite: {e}"));
@@ -144,7 +159,10 @@ mod native {
         state.api_ok = true;
         state.mode = "rule".into();
         state.server = "Test".into();
-        assert_eq!(state.indicator(), (Indicator::Active, "mihomo-lite: Test".into()));
+        assert_eq!(
+            state.indicator(),
+            (Indicator::Active, "mihomo-lite: Test".into())
+        );
         state.mode = "direct".into();
         assert_eq!(state.indicator().0, Indicator::Paused);
     }
@@ -162,6 +180,10 @@ mod native {
         Ask(Dialog),
         Answer(Option<&'static str>),
         UpgradeFinished,
+        #[cfg(windows)]
+        TweedClick(tray_icon::Rect, i32, i32),
+        #[cfg(windows)]
+        ThemeChanged,
         #[cfg(windows)]
         PanelClick(i32, i32),
         #[cfg(windows)]
@@ -252,7 +274,9 @@ mod native {
         let previous = {
             st.tun_enabled = config.tun.and_then(|tun| tun.enable);
             previous.filter(|old| {
-                old.cores == st.cores && old.core_error.is_none() && old.tun_enabled == st.tun_enabled
+                old.cores == st.cores
+                    && old.core_error.is_none()
+                    && old.tun_enabled == st.tun_enabled
             })
         };
         if let Some(old) = previous.filter(|old| can_reuse_nodes(old, &config.mode, update)) {
@@ -270,7 +294,11 @@ mod native {
                 let group = resolve_group_name(proxies, "");
                 st.group = group.clone();
                 if let Some(info) = proxies.get(&group) {
-                    st.current = info.get("now").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    st.current = info
+                        .get("now")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     st.nodes = info
                         .get("all")
                         .and_then(|v| v.as_array())
@@ -293,7 +321,9 @@ mod native {
                             && node.get("now").is_none()
                             && !matches!(
                                 node.get("type").and_then(|v| v.as_str()),
-                                None | Some("Direct" | "Reject" | "Pass" | "Compatible" | "RejectDrop")
+                                None | Some(
+                                    "Direct" | "Reject" | "Pass" | "Compatible" | "RejectDrop"
+                                )
                             )
                     })
                 };
@@ -343,7 +373,8 @@ mod native {
         };
         let reason = if text.starts_with("Не найден файл со ссылкой") {
             "Подписка не добавлена"
-        } else if text.starts_with("Не удалось заблокировать обновление") {
+        } else if text.starts_with("Не удалось заблокировать обновление")
+        {
             "Обновление уже выполняется"
         } else if text.starts_with("Проверка не прошла") {
             "Профиль не прошёл проверку"
@@ -392,7 +423,10 @@ mod native {
         assert_ne!(selected, initial);
         assert_eq!(selected.preferred, Ok(Core::MeowZ));
         assert_eq!(selected.managed, Ok(Core::Mihomo));
-        assert_eq!(selected.summary(), "Ядро клиента: mihomo | Предпочтение: meowz");
+        assert_eq!(
+            selected.summary(),
+            "Ядро клиента: mihomo | Предпочтение: meowz"
+        );
         assert_eq!(selected.running(None), Ok(None));
         assert_eq!(selected.running(Some(Core::Mihomo)), Ok(Some(Core::Mihomo)));
         assert!(selected.running(Some(Core::MeowZ)).is_err());
@@ -420,42 +454,38 @@ mod native {
         let event_loop = tray_loop();
         let proxy = event_loop.create_proxy();
 
-        let icon_active = make_shield_icon(0x22, 0xC5, 0x5E);
-        let icon_paused = make_shield_icon(0xF5, 0x9E, 0x0B);
-        let icon_off = make_shield_icon(0x6B, 0x72, 0x80);
-
-        let icon_for = move |indicator: &Indicator| {
-            let icon = match indicator {
-                Indicator::Off => &icon_off,
-                Indicator::Paused => &icon_paused,
-                Indicator::Active => &icon_active,
-            };
-            icon.clone()
-        };
+        #[cfg(any(windows, target_os = "macos"))]
+        appearance::load(&paths);
         let initial_state = Arc::new(fetch_state(&paths, &cached_update(&paths)));
-        let (mut indicator, mut tooltip) = initial_state.indicator();
+        let mut light = initial_state.light();
+        let (_, mut tooltip) = initial_state.indicator();
         #[cfg(any(windows, target_os = "macos"))]
         let mut lite = matches!(crate::system::tray_mode(&paths), Ok("lite"));
         #[cfg(not(any(windows, target_os = "macos")))]
         let lite = true;
         let mut notice = String::new();
-        if std::env::var("MIHOMO_TRAY_PREVIOUS_VERSION").is_ok_and(|old| is_version_greater(VERSION, &old)) {
+        if std::env::var("MIHOMO_TRAY_PREVIOUS_VERSION")
+            .is_ok_and(|old| is_version_greater(VERSION, &old))
+        {
             notice = format!("Клиент обновлён до v{VERSION}");
             let _ = proxy.send_event(UserEvent::Toast(Toast::updated()));
         }
         let initial_menu = build_menu(&paths, &initial_state, false, lite, &notice);
 
-        let tray_icon = TrayIconBuilder::new()
-            .with_menu(Box::new(initial_menu))
+        let mut builder = TrayIconBuilder::new();
+        if let Some(menu) = appearance::present(initial_menu, &initial_state) {
+            builder = builder.with_menu(menu);
+        }
+        let tray_icon = builder
             .with_tooltip(&tooltip)
-            .with_icon(icon_for(&indicator))
+            .with_icon(icon::pilot(light))
             .build()
             .expect("failed to build tray icon");
 
         #[cfg(target_os = "macos")]
         {
             panel::install(proxy.clone());
-            if !lite {
+            if !lite && !appearance::tweed() {
                 panel::update(&initial_state);
             }
             tray_icon.set_show_menu_on_left_click(lite);
@@ -463,8 +493,9 @@ mod native {
 
         #[cfg(windows)]
         let mut panel = {
+            icon::watch_theme(proxy.clone());
             windows_panel::Panel::listen(proxy.clone());
-            if lite {
+            if lite || appearance::tweed() {
                 None
             } else {
                 windows_panel::Panel::install(&tray_icon, proxy.clone())
@@ -497,7 +528,10 @@ mod native {
                     (ticks % 5 != 0).then_some(previous.as_ref()),
                 );
                 if let Some(next) = next.filter(|next| next != previous.as_ref()) {
-                    if poll_proxy.send_event(UserEvent::Polled(previous, next)).is_err() {
+                    if poll_proxy
+                        .send_event(UserEvent::Polled(previous, next))
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -512,6 +546,8 @@ mod native {
         let mut last_state = initial_state;
         event_loop.run(move |event, _, control_flow| {
             if matches!(event, Event::LoopDestroyed) {
+                #[cfg(windows)]
+                tweed_win::close();
                 center.hide();
                 return;
             }
@@ -555,7 +591,7 @@ mod native {
                         #[cfg(target_os = "linux")]
                         if !failed && !notice.is_empty() { notify::show(&notice); }
                         let menu = build_menu(&paths, &last_state, false, lite, &notice);
-                        tray_icon.set_menu(Some(Box::new(menu)));
+                        tray_icon.set_menu(appearance::present(menu,&last_state));
                     }
                     // An action may have finished while an earlier poll was in flight.
                     UserEvent::Polled(previous, _) if !Arc::ptr_eq(&previous, &last_state) => {}
@@ -571,22 +607,30 @@ mod native {
                                 center.show(Toast::connected(server, st.delays.get(server).copied()));
                             }
                         }
-                        if next != indicator && tray_icon.set_icon(Some(icon_for(&next))).is_ok() {
-                            indicator = next;
+                        let target=if awaiting_connection.is_some() {"WAIT"} else {st.light()};
+                        if light!=target && tray_icon.set_icon(Some(icon::pilot(target))).is_ok(){
+                            light=target;
                         }
                         if text != tooltip && tray_icon.set_tooltip(Some(&text)).is_ok() {
                             tooltip = text;
                         }
                         let new_menu = build_menu(&paths, &st, false, lite, &notice);
-                        tray_icon.set_menu(Some(Box::new(new_menu)));
+                        tray_icon.set_menu(appearance::present(new_menu,&st));
+                        appearance::set_light(light);
                         #[cfg(windows)]
                         if let Some(panel) = &mut panel {
                             panel.refresh(&paths, &st, false);
                         }
                         last_state = Arc::new(st);
                         #[cfg(target_os = "macos")]
-                        if !lite { panel::update(&last_state); }
+                        if !lite && !appearance::tweed() { panel::update(&last_state); }
                         *shared_state.lock().unwrap() = last_state.clone();
+                    }
+                    #[cfg(windows)]
+                    UserEvent::TweedClick(rect,x,y) => {
+                        if let Some(rows)=appearance::snapshot(){
+                            tweed_win::open(rows,rect,x,y,proxy.clone());
+                        }
                     }
                     #[cfg(windows)]
                     UserEvent::PanelClick(x, y) => {
@@ -618,7 +662,17 @@ mod native {
                             }
                         }
                     }
+                    #[cfg(windows)]
+                    UserEvent::ThemeChanged => {
+                        if !appearance::tweed(){center.restyle();}
+                    }
                     UserEvent::RefreshClient => {
+                        if awaiting_connection.is_some_and(|t|t.elapsed()>Duration::from_secs(30)){
+                            awaiting_connection=None;
+                            light=last_state.light();
+                            let _=tray_icon.set_icon(Some(icon::pilot(light)));
+                            appearance::set_light(light);
+                        }
                         if let Some(client) = &running_client {
                             match client.restart_if_replaced(&paths.cfg_dir) {
                                 Ok(true) => {
@@ -642,7 +696,7 @@ mod native {
                             lite = mode == "lite";
                             #[cfg(windows)]
                             {
-                                panel = if lite { None } else {
+                                panel = if lite || appearance::tweed() { None } else {
                                     windows_panel::Panel::install(&tray_icon, proxy.clone())
                                 };
                                 tray_icon.set_show_menu_on_left_click(panel.is_none());
@@ -650,17 +704,38 @@ mod native {
                             #[cfg(target_os = "macos")]
                             {
                                 tray_icon.set_show_menu_on_left_click(lite);
-                                if !lite { panel::update(&last_state); }
+                                if !lite && !appearance::tweed() { panel::update(&last_state); }
                             }
-                            tray_icon.set_menu(Some(Box::new(build_menu(&paths, &last_state, false, lite, &notice))));
+                            tray_icon.set_menu(appearance::present(build_menu(&paths, &last_state, false, lite, &notice),&last_state));
                         }
                     }
                     UserEvent::MenuClicked(id) => {
                         #[cfg(any(windows, target_os = "macos"))]
+                        if let Some(value)=id.0.strip_prefix("appearance:"){
+                            if let Err(e)=appearance::save(&paths,value){
+                                eprintln!("Не удалось сохранить оформление: {e}");
+                                notice="Не удалось сохранить оформление".into();
+                            }
+                            #[cfg(windows)]
+                            tweed_win::close();
+                            center.restyle();
+                            #[cfg(windows)]
+                            {
+                                panel=None;
+                                if !lite && !appearance::tweed(){panel=windows_panel::Panel::install(&tray_icon,proxy.clone());}
+                                tray_icon.set_show_menu_on_left_click(panel.is_none());
+                            }
+                            tray_icon.set_menu(appearance::present(build_menu(&paths,&last_state,false,lite,&notice),&last_state));
+                            appearance::set_light(light);
+                            #[cfg(target_os="macos")]
+                            if !lite && !appearance::tweed(){panel::update(&last_state);}
+                            return;
+                        }
+                        #[cfg(any(windows,target_os="macos"))]
                         if let Some(mode) = id.0.strip_prefix("tray:") {
                             if let Err(e) = crate::system::set_tray_mode(&paths, mode) {
                                 eprintln!("Не удалось сохранить интерфейс трея: {e}");
-                                tray_icon.set_menu(Some(Box::new(build_menu(&paths, &last_state, false, lite, &notice))));
+                                tray_icon.set_menu(appearance::present(build_menu(&paths, &last_state, false, lite, &notice),&last_state));
                             } else {
                                 let _ = proxy.send_event(UserEvent::RefreshClient);
                             }
@@ -687,12 +762,17 @@ mod native {
                             if let Some(panel) = &mut panel {
                                 panel.refresh(&paths, &last_state, result.is_err());
                             }
-                            tray_icon.set_menu(Some(Box::new(new_menu)));
+                            tray_icon.set_menu(appearance::present(new_menu,&last_state));
                             return;
                         }
 
                         if matches!(id_str, "vpn_on" | "vpn_off") {
                             awaiting_connection = None;
+                            if id_str=="vpn_on"{
+                                light="WAIT";
+                                appearance::set_light(light);
+                                let _=tray_icon.set_icon(Some(icon::pilot(light)));
+                            }
                         }
                         let check_id = if id_str=="check_update" {
                             if dialog_open {return}

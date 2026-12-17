@@ -1,4 +1,5 @@
-use super::{input, Input, Toast};
+use super::super::appearance::tweed;
+use super::{input, Frame, Input, Toast};
 use std::{
     cell::Cell,
     mem::{size_of, zeroed},
@@ -19,6 +20,8 @@ use windows_sys::{
 };
 
 thread_local! {
+    static ORIGIN:Cell<(i32,i32,u32,i32)>=const {Cell::new((0,0,96,0))};
+    static LAMP:Cell<u32>=const {Cell::new(0)};
     static WINDOW:Cell<HWND>=const {Cell::new(null_mut())};
     static IMAGE:Cell<HBITMAP>=const {Cell::new(null_mut())};
     static INSIDE:Cell<bool>=const {Cell::new(false)};
@@ -139,7 +142,29 @@ unsafe fn rows(dc: HDC, text: &str, font: HFONT, spacing: f64, ink: u32, max: i3
     result
 }
 
-unsafe fn render(hwnd: HWND, t: &Toast, dpi: u32) -> (HBITMAP, i32, i32) {
+pub(crate) unsafe fn draw_lamp(dc: HDC, cy: i32, scale: f64, lamp: u32, tweed: bool) {
+    let px = |n: i32| (n as f64 * scale).round() as i32;
+    if !tweed {
+        SetDCBrushColor(dc, rgb(lamp));
+        let y = cy - px(13) / 2;
+        Ellipse(dc, px(16), y, px(29) + 1, y + px(13) + 1);
+        return;
+    }
+    let highlight = (0..3)
+        .map(|i| ((((lamp >> (8 * i)) & 255) * 66 + 255 * 34) / 100) << (8 * i))
+        .sum::<u32>();
+    for (x, y, d, c) in [
+        (17, -13, 26, 0x918775),
+        (19, -11, 22, 0x161710),
+        (22, -8, 16, lamp),
+        (25, -5, 5, highlight),
+    ] {
+        SetDCBrushColor(dc, rgb(c));
+        Ellipse(dc, px(x), cy + px(y), px(x + d) + 1, cy + px(y + d) + 1);
+    }
+}
+
+unsafe fn render(hwnd: HWND, t: &Toast, dpi: u32, lamp: u32) -> (HBITMAP, i32, i32) {
     let scale = dpi as f64 / 96.;
     let px = |n: i32| (n as f64 * scale).round() as i32;
     let screen = GetDC(hwnd);
@@ -162,49 +187,74 @@ unsafe fn render(hwnd: HWND, t: &Toast, dpi: u32) -> (HBITMAP, i32, i32) {
             name,
         )
     };
-    let brand = face(w!("Georgia"), 17, 700, 1);
-    let old = SelectObject(dc, brand);
-    let mut family = [0u16; 64];
-    GetTextFaceW(dc, 64, family.as_mut_ptr());
-    SelectObject(dc, old);
-    let brand = if String::from_utf16_lossy(&family).starts_with("Georgia") {
-        brand
+    let brand = if !tweed() {
+        face(w!("Segoe UI"), 12, 600, 0)
     } else {
-        DeleteObject(brand);
-        face(w!("Times New Roman"), 17, 700, 1)
+        let brand = face(w!("Georgia"), 17, 700, 1);
+        let old = SelectObject(dc, brand);
+        let mut family = [0u16; 64];
+        GetTextFaceW(dc, 64, family.as_mut_ptr());
+        SelectObject(dc, old);
+        if String::from_utf16_lossy(&family).starts_with("Georgia") {
+            brand
+        } else {
+            DeleteObject(brand);
+            face(w!("Times New Roman"), 17, 700, 1)
+        }
     };
-    let main = face(w!("Segoe UI"), 15, 500, 0);
+    let main = face(w!("Segoe UI"), if tweed() { 15 } else { 14 }, 500, 0);
     let small = face(w!("Segoe UI"), 12, 400, 0);
     let mono = face(w!("Consolas"), 11, 400, 0);
-    let (lamp, ink) = t.colors();
-    let mut lines = rows(dc, "mihomo-lite", brand, -0.7 * scale, 0xDEC59B, px(231));
-    lines.extend(rows(dc, t.title, main, -0.2 * scale, 0xEEE0BF, px(231)));
-    lines.extend(rows(dc, &t.detail, small, 0., 0xB6AA90, px(231)));
-    let status = rows(dc, t.status, mono, scale, ink, px(44));
+    let (_, ink) = t.colors();
+    let (bg, border, primary, secondary) = if tweed() {
+        (0x26241E, 0x7A6950, 0xEEE0BF, 0xB6AA90)
+    } else if super::super::icon::light(w!("AppsUseLightTheme")) {
+        (0xF7F6F3, 0xD9D7D2, 0x292A28, 0x74726E)
+    } else {
+        (0x252526, 0x434345, 0xF2F1ED, 0xA8A8A9)
+    };
+    let max = px(if tweed() { 231 } else { 292 });
+    let tracking = if tweed() { scale } else { 0. };
+    let mut lines = rows(
+        dc,
+        "mihomo-lite",
+        brand,
+        -0.7 * tracking,
+        if tweed() { 0xDEC59B } else { primary },
+        max,
+    );
+    lines.extend(rows(dc, t.title, main, -0.2 * tracking, primary, max));
+    lines.extend(rows(dc, &t.detail, small, 0., secondary, max));
+    let status = if tweed() {
+        rows(dc, t.status, mono, scale, ink, px(44))
+    } else {
+        vec![]
+    };
+    let diameter = if tweed() { 12 } else { 30 };
     let block = lines.iter().map(|r| r.height + px(3)).sum::<i32>() - px(3);
-    let (width, height) = (px(350), px(84).max(block + px(30)));
+    let (width, height) = (
+        px(350),
+        px(if tweed() { 84 } else { 82 }).max(block + px(if tweed() { 30 } else { 28 })),
+    );
     let image = CreateCompatibleBitmap(screen, width, height);
     let previous = SelectObject(dc, image);
     let pen = SelectObject(dc, GetStockObject(NULL_PEN));
     let brush = SelectObject(dc, GetStockObject(DC_BRUSH));
-    SetDCBrushColor(dc, rgb(0x7A6950));
-    RoundRect(dc, 0, 0, width + 1, height + 1, px(12), px(12));
+    SetDCBrushColor(dc, rgb(border));
+    RoundRect(dc, 0, 0, width + 1, height + 1, px(diameter), px(diameter));
     let b = px(1);
-    SetDCBrushColor(dc, rgb(0x26241E));
-    RoundRect(dc, b, b, width + 1 - b, height + 1 - b, px(10), px(10));
+    SetDCBrushColor(dc, rgb(bg));
+    RoundRect(
+        dc,
+        b,
+        b,
+        width + 1 - b,
+        height + 1 - b,
+        px(diameter - 2),
+        px(diameter - 2),
+    );
     let cy = height / 2;
-    let highlight = (0..3)
-        .map(|i| ((((lamp >> (8 * i)) & 255) * 66 + 255 * 34) / 100) << (8 * i))
-        .sum::<u32>();
-    for (x, y, d, c) in [
-        (17, -13, 26, 0x918775),
-        (19, -11, 22, 0x161710),
-        (22, -8, 16, lamp),
-        (25, -5, 5, highlight),
-    ] {
-        SetDCBrushColor(dc, rgb(c));
-        Ellipse(dc, px(x), cy + px(y), px(x + d) + 1, cy + px(y + d) + 1);
-    }
+    draw_lamp(dc, cy, scale, lamp, tweed());
     SelectObject(dc, brush);
     SelectObject(dc, pen);
     SetBkMode(dc, TRANSPARENT as _);
@@ -225,7 +275,7 @@ unsafe fn render(hwnd: HWND, t: &Toast, dpi: u32) -> (HBITMAP, i32, i32) {
     };
     let mut y = (height - block) / 2;
     for r in &lines {
-        paint(r, px(58), y);
+        paint(r, px(if tweed() { 58 } else { 42 }), y);
         y += r.height + px(3);
     }
     if let Some(r) = status.first() {
@@ -240,7 +290,7 @@ unsafe fn render(hwnd: HWND, t: &Toast, dpi: u32) -> (HBITMAP, i32, i32) {
     (image, width, height)
 }
 
-pub(super) fn show(t: &Toast) {
+pub(super) fn show(t: &Toast, frame: Frame) {
     // All HWND and GDI resources belong to the tray event thread.
     unsafe {
         let mut hwnd = WINDOW.get();
@@ -268,7 +318,7 @@ pub(super) fn show(t: &Toast) {
             };
             RegisterClassW(&class);
             hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
                 CLASS,
                 null(),
                 WS_POPUP,
@@ -288,7 +338,7 @@ pub(super) fn show(t: &Toast) {
         }
         let (mut dpi, mut dy) = (96, 96);
         GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy);
-        let (image, w, h) = render(hwnd, t, dpi);
+        let (image, w, h) = render(hwnd, t, dpi, frame.lamp);
         let old = IMAGE.replace(image);
         if !old.is_null() {
             DeleteObject(old);
@@ -296,16 +346,19 @@ pub(super) fn show(t: &Toast) {
         let margin = (20 * dpi as i32 + 48) / 96;
         let x = work.right - w - margin;
         let y = work.bottom - h - margin;
-        let d = (12 * dpi as i32 + 48) / 96;
+        let d = ((if tweed() { 12 } else { 30 }) * dpi as i32 + 48) / 96;
         let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
         if SetWindowRgn(hwnd, region, 0) == 0 {
             DeleteObject(region);
         }
+        ORIGIN.set((x, y, dpi, h));
+        LAMP.set(frame.lamp);
+        SetLayeredWindowAttributes(hwnd, 0, (frame.opacity * 255.).round() as u8, LWA_ALPHA);
         SetWindowPos(
             hwnd,
             HWND_TOPMOST,
             x,
-            y,
+            y + (frame.y * dpi as f64 / 96.).round() as i32,
             w,
             h,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -329,5 +382,55 @@ pub(super) fn hide() {
             DeleteObject(image);
         }
         INSIDE.set(false);
+    }
+}
+
+#[cfg(not(test))]
+pub(super) fn motion_enabled() -> bool {
+    let mut enabled = 0i32;
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut enabled as *mut i32).cast(),
+            0,
+        ) != 0
+            && enabled != 0
+    }
+}
+pub(super) fn apply(frame: Frame) {
+    unsafe {
+        let hwnd = WINDOW.get();
+        if hwnd.is_null() {
+            return;
+        }
+        let (x, y, dpi, h) = ORIGIN.get();
+        let scale = dpi as f64 / 96.;
+        if LAMP.replace(frame.lamp) != frame.lamp {
+            let dc = CreateCompatibleDC(null_mut());
+            let old = SelectObject(dc, IMAGE.get());
+            SelectObject(dc, GetStockObject(NULL_PEN));
+            SelectObject(dc, GetStockObject(DC_BRUSH));
+            draw_lamp(dc, h / 2, scale, frame.lamp, tweed());
+            SelectObject(dc, old);
+            DeleteDC(dc);
+            let dirty = RECT {
+                left: 0,
+                top: 0,
+                right: (45. * scale).ceil() as i32,
+                bottom: h,
+            };
+            InvalidateRect(hwnd, &dirty, 0);
+        }
+        SetLayeredWindowAttributes(hwnd, 0, (frame.opacity * 255.).round() as u8, LWA_ALPHA);
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            x,
+            y + (frame.y * scale).round() as i32,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
     }
 }

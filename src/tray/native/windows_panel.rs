@@ -194,13 +194,24 @@ impl Panel {
     pub(super) fn listen(proxy: EventLoopProxy<UserEvent>) {
         TrayIconEvent::set_event_handler(Some(move |event| {
             if let TrayIconEvent::Click {
-                button: MouseButton::Left,
+                button,
                 button_state: MouseButtonState::Up,
                 position,
+                rect,
                 ..
             } = event
             {
-                if CONTROLS.with(|slot| slot.borrow().is_none()) {
+                if super::appearance::tweed() {
+                    if button != MouseButton::Middle {
+                        let _ = proxy.send_event(UserEvent::TweedClick(
+                            rect,
+                            position.x as i32,
+                            position.y as i32,
+                        ));
+                    }
+                    return;
+                }
+                if button != MouseButton::Left || CONTROLS.with(|slot| slot.borrow().is_none()) {
                     return;
                 }
                 let _ =
@@ -466,7 +477,14 @@ impl Panel {
             controls.nodes = state.nodes.clone();
         });
         if self.settings {
-            self.label("Настройки", 14, true);
+            self.control(
+                "STATIC",
+                "Настройки",
+                0,
+                SS_CENTER as u32,
+                [88, 18, 107, 24],
+                true,
+            );
             self.control(
                 "BUTTON",
                 "‹ Назад",
@@ -475,6 +493,7 @@ impl Panel {
                 [14, 12, 72, 30],
                 true,
             );
+            self.button("Tweed", "appearance:tweed", [198, 12, 74, 30], true);
             self.button("Lite", "tray:lite", [276, 12, 64, 30], true);
             let settings = menu::build_settings(paths, state, self.toggle_failed, true);
             self.settings_rows(&settings, &mut 54);

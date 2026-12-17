@@ -21,6 +21,8 @@ pub(super) enum Kind {
     Error,
     Pending,
 }
+#[cfg(windows)]
+pub(super) use platform::draw_lamp;
 use Kind::*;
 
 #[derive(PartialEq, Debug)]
@@ -82,7 +84,7 @@ impl Toast {
             if !detail.is_empty() {
                 detail.push_str(" · ");
             }
-            detail.push_str(&format!("{ms} ms"));
+            detail.push_str(&format!("{ms} мс"));
         }
         Self::new(Success, "Подключено", detail, "ON")
     }
@@ -204,9 +206,9 @@ impl Center {
     fn motion_enabled(&self) -> bool {
         #[cfg(test)]
         return self.animate;
-        #[cfg(all(not(test), target_os = "macos"))]
+        #[cfg(all(not(test), any(windows, target_os = "macos")))]
         return platform::motion_enabled();
-        #[cfg(all(not(test), not(target_os = "macos")))]
+        #[cfg(all(not(test), target_os = "linux"))]
         false
     }
     fn frame(&self, now: Instant) -> Option<Frame> {
@@ -228,19 +230,25 @@ impl Center {
             None => Drift::show(now, self.frame(now), next.colors().0),
         });
         if !cfg!(test) {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             platform::show(
                 &next,
                 self.animation
                     .as_ref()
                     .map_or_else(|| Frame::steady(next.colors().0), |a| a.sample(now)),
             );
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             platform::show(&next);
         }
         self.active = Some(next);
         if self.animation.is_none() {
             self.start_hold(now);
+        }
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) fn restyle(&self) {
+        if let (Some(t), Some(frame)) = (&self.active, self.frame(Instant::now())) {
+            platform::show(t, frame);
         }
     }
     fn start_hold(&mut self, now: Instant) {
@@ -307,7 +315,7 @@ impl Center {
             self.hide();
             return;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         if !cfg!(test) {
             platform::apply(a.sample(now));
         }
@@ -417,6 +425,7 @@ impl Dialog {
 #[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
 pub(crate) fn preview(example: &str) {
     use tao::event::{Event, StartCause};
+    super::appearance::load(&crate::paths::Paths::detect());
     let event_loop = super::tray_loop();
     let proxy = event_loop.create_proxy();
     let mut center = Center::new(proxy.clone());
@@ -508,7 +517,7 @@ mod tests {
     use super::*;
     #[test]
     fn optional_and_private_details() {
-        assert_eq!(Toast::connected("NL-01", Some(32)).detail, "NL-01 · 32 ms");
+        assert_eq!(Toast::connected("NL-01", Some(32)).detail, "NL-01 · 32 мс");
         for name in [
             "",
             "DIRECT",
@@ -522,7 +531,7 @@ mod tests {
         ] {
             assert_eq!(Toast::connected(name, Some(0)).detail, "");
         }
-        assert_eq!(Toast::connected("", Some(50)).detail, "50 ms");
+        assert_eq!(Toast::connected("", Some(50)).detail, "50 мс");
         assert!(Toast::subscription(None).detail.is_empty());
         assert_eq!(Toast::subscription(Some(5)).detail, "Доступно серверов: 5");
         let err = super::super::subscription_result(Err("https://example.com/secret".into()), None);

@@ -4,39 +4,47 @@ static NSPanel *toast;
 static NSPoint restingOrigin;
 static void (*sendInput)(int);
 
-static NSColor *color(unsigned hex) {
-    return [NSColor colorWithSRGBRed:(hex >> 16) / 255.0 green:((hex >> 8) & 255) / 255.0
-                              blue:(hex & 255) / 255.0 alpha:1];
-}
+#import "tweed.h"
 
-static NSAttributedString *line(NSString *text, NSFont *font, unsigned ink, CGFloat spacing) {
-    return [[NSAttributedString alloc] initWithString:text attributes:@{
-        NSFontAttributeName:font, NSForegroundColorAttributeName:color(ink), NSKernAttributeName:@(spacing)
-    }];
-}
-
-@interface TweedView : NSView
+@interface MLToastView : NSView
 @property(copy) NSArray<NSAttributedString *> *lines;
 @property(strong) NSAttributedString *status;
 @property unsigned lamp;
-@property BOOL inside;
+@property BOOL inside, tweed;
+@property(copy) NSString *headline, *detail;
 @end
 
-@implementation TweedView
+@implementation MLToastView
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)mouseDown:(NSEvent *)event { sendInput(0); }
 - (void)mouseEntered:(NSEvent *)event { if (toast && self.window == toast) { self.inside = YES; sendInput(1); } }
 - (void)mouseExited:(NSEvent *)event { if (toast && self.window == toast) { self.inside = NO; sendInput(2); } }
 
+- (BOOL)dark {
+    return [[self.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua,NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua];
+}
+- (void)nativeLines {
+    unsigned main=self.dark ? 0xF2F1ED : 0x292A28;
+    NSMutableArray *lines=[NSMutableArray arrayWithObjects:
+        line(@"mihomo-lite",[NSFont systemFontOfSize:12 weight:NSFontWeightSemibold],main,0),
+        line(self.headline,[NSFont systemFontOfSize:14 weight:NSFontWeightMedium],main,0),nil];
+    if (self.detail.length) [lines addObject:line(self.detail,[NSFont systemFontOfSize:12],self.dark?0xA8A8A9:0x74726E,0)];
+    self.lines=lines;
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    if (!self.tweed && self.headline) { [self nativeLines]; self.needsDisplay=YES; }
+}
 - (CGFloat)layoutLines:(BOOL)draw {
+    CGFloat w=self.tweed?231:292;
     CGFloat y = 0;
     CGFloat offset = draw ? (self.bounds.size.height - [self layoutLines:NO])/2 : 0;
     for (NSAttributedString *s in self.lines) {
         if (y) y += 3;
-        CGFloat h = ceil([s boundingRectWithSize:NSMakeSize(231, CGFLOAT_MAX)
+        CGFloat h = ceil([s boundingRectWithSize:NSMakeSize(w, CGFLOAT_MAX)
                                   options:NSStringDrawingUsesLineFragmentOrigin].size.height);
-        if (draw) [s drawWithRect:NSMakeRect(58, y + offset, 231,h)
+        if (draw) [s drawWithRect:NSMakeRect(self.tweed?58:42, y + offset, w,h)
                           options:NSStringDrawingUsesLineFragmentOrigin];
         y += h;
     }
@@ -44,18 +52,17 @@ static NSAttributedString *line(NSString *text, NSFont *font, unsigned ink, CGFl
 }
 - (CGFloat)layoutHeight { return [self layoutLines:NO]; }
 - (void)drawRect:(NSRect)dirty {
+    CGFloat radius=self.tweed?5.5:14.5;
     NSBezierPath *box = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,.5,.5)
-                                                        xRadius:5.5 yRadius:5.5];
-    [color(0x26241E) setFill]; [box fill];
-    [color(0x7A6950) setStroke]; box.lineWidth = 1; [box stroke];
+                                                        xRadius:radius yRadius:radius];
+    [color(self.tweed?0x26241E:self.dark?0x252526:0xF7F6F3) setFill]; [box fill];
+    [color(self.tweed?0x7A6950:self.dark?0x434345:0xD9D7D2) setStroke]; box.lineWidth = 1; [box stroke];
     CGFloat cy = self.bounds.size.height/2;
-    for (NSNumber *d in @[@26,@22,@16]) {
-        CGFloat r = d.doubleValue/2;
-        [color(r==13 ? 0x918775 : r==11 ? 0x161710 : self.lamp) setFill];
-        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(30-r,cy-r,2*r,2*r)] fill];
+    if (self.tweed) drawLamp(cy,self.lamp);
+    else {
+        [color(self.lamp) setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(16,cy-6.5,13,13)] fill];
     }
-    [[NSColor colorWithWhite:1 alpha:.34] setFill];
-    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(25,cy-5,5,5)] fill];
     [self layoutLines:YES];
     NSSize size = self.status.size;
     [self.status drawAtPoint:NSMakePoint(333-size.width,cy-size.height/2)];
@@ -73,32 +80,38 @@ bool ml_toast_motion_enabled(void) {
 
 void ml_toast_frame(double opacity, double y, unsigned lamp) {
     if (!toast) return;
-    TweedView *view = (TweedView *)toast.contentView;
+    MLToastView *view = (MLToastView *)toast.contentView;
     // AppKit screen coordinates increase upwards.
-    NSPoint origin = NSMakePoint(restingOrigin.x, restingOrigin.y - y);
+    NSPoint origin = NSMakePoint(restingOrigin.x, restingOrigin.y + y);
     if (!NSEqualPoints(origin, toast.frame.origin)) [toast setFrameOrigin:origin];
     toast.alphaValue = opacity;
     if (view.lamp != lamp) {
         view.lamp = lamp;
-        [view setNeedsDisplayInRect:NSMakeRect(21, NSMidY(view.bounds)-9, 18, 18)];
+        [view setNeedsDisplayInRect:NSMakeRect(15, NSMidY(view.bounds)-9, 25, 18)];
     }
 }
 
-static CGFloat configureToast(TweedView *view, const char *title, const char *detail,
+static CGFloat configureToast(MLToastView *view, const char *title, const char *detail,
                               const char *status, unsigned lamp, unsigned ink) {
-    NSFont *brand = [NSFont systemFontOfSize:17 weight:NSFontWeightSemibold];
+    view.lamp=lamp;
+    if (!view.tweed) {
+        view.status=nil;
+        view.headline=@(title); view.detail=@(detail);
+        [view nativeLines];
+        return MAX(82,[view layoutHeight]+28);
+    }
+    NSFont *brand = brandFont(17);
     NSMutableArray *lines = [NSMutableArray arrayWithObjects:
-        line(@"mihomo-lite",brand,0xDEC59B,0),
+        line(@"mihomo-lite",brand,0xDEC59B,-.7),
         line(@(title),[NSFont systemFontOfSize:15 weight:NSFontWeightMedium],0xEEE0BF,-.2),nil];
     if (*detail) [lines addObject:line(@(detail),[NSFont systemFontOfSize:12],0xB6AA90,0)];
     view.lines = lines;
-    view.lamp = lamp;
     view.status = line(@(status),[NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular],ink,1);
     return MAX(84,[view layoutHeight]+30);
 }
 
 void ml_toast(const char *title, const char *detail, const char *status,
-              unsigned lamp, unsigned ink, double opacity, double y, void (*event)(int)) {
+              unsigned lamp, unsigned ink, double opacity, double y, bool tweed, void (*event)(int)) {
     sendInput = event;
     NSPoint cursor = NSEvent.mouseLocation;
     NSScreen *screen = toast.screen ?: NSScreen.mainScreen;
@@ -116,18 +129,19 @@ void ml_toast(const char *title, const char *detail, const char *status,
         toast.animationBehavior = NSWindowAnimationBehaviorNone;
         toast.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
             NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
-        TweedView *view = [[TweedView alloc] initWithFrame:toast.contentView.bounds];
+        MLToastView *view = [[MLToastView alloc] initWithFrame:toast.contentView.bounds];
         toast.contentView = view;
         [view addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
             options:NSTrackingActiveAlways | NSTrackingMouseEnteredAndExited | NSTrackingInVisibleRect
             owner:view userInfo:nil]];
     }
-    TweedView *view = (TweedView *)toast.contentView;
+    MLToastView *view = (MLToastView *)toast.contentView;
+    view.tweed=tweed;
     CGFloat h = configureToast(view, title, detail, status, lamp, ink);
     NSRect work = screen.visibleFrame;
-    NSRect rect = NSMakeRect(NSMaxX(work)-370,NSMinY(work)+20,350,h);
+    NSRect rect = NSMakeRect(NSMaxX(work)-370,NSMaxY(work)-20-h,350,h);
     restingOrigin = rect.origin;
-    rect.origin.y -= y;
+    rect.origin.y += y;
     toast.alphaValue = opacity;
     [toast setFrame:rect display:NO];
     view.needsDisplay = YES;
