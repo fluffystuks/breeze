@@ -50,7 +50,15 @@ fn offline_start_and_service_failures() {
     assert!(services.lines().all(|line| line.contains("mihomo") && !line.contains("meowz")));
     assert_eq!(fs::read_to_string(dir.join("core.txt")).unwrap(), "meowz\n");
     for mode in ["on", "off"] {
-        assert!(run(&["autostart", mode]).status.success());
+        let result = run(&["autostart", mode]);
+        // The real launchd registration is visible even with a temporary MIHOMO_DIR.
+        #[cfg(target_os = "macos")]
+        if mode == "on" && std::path::Path::new("/Library/LaunchDaemons/io.mihomo-lite.meowz.plist").exists() {
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("Сначала отключите автозапуск MeowZ"));
+            continue;
+        }
+        assert!(result.status.success(), "{mode}: {:?}", result.stderr);
     }
     assert!(run(&["autoupdate", "on", "3"]).status.success());
     assert_eq!(fs::read_to_string(dir.join("autoupdate.hours")).unwrap().trim(), "3");
