@@ -1,6 +1,4 @@
 //! Core handover. The original mihomo profile is never replaced.
-pub(crate) const RULES_ONLY_ERROR: &str =
-    "MeowZ пока поддерживает полную перезагрузку только при изменении списка rules";
 mod reload;
 mod startup;
 use startup::Startup;

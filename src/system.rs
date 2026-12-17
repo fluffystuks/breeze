@@ -211,12 +211,12 @@ fn mac_mihomo_service(start: bool, paths: &Paths) -> bool {
     if binary == std::path::Path::new(crate::paths::MAC_CORE) {
         if start {
             // After a crash the job can still be registered with launchd.
-            return cmd.args(["launchctl", "bootstrap", "system", MAC_SERVICE])
+            return cmd.args(["/bin/launchctl", "bootstrap", "system", MAC_SERVICE])
                 .status().is_ok_and(|s| s.success())
-                || Command::new("sudo").args(["launchctl", "kickstart", "system/io.mihomo-lite.core"])
+                || Command::new("sudo").args(["/bin/launchctl", "kickstart", "system/io.mihomo-lite.core"])
                     .status().is_ok_and(|s| s.success());
         } else {
-            cmd.args(["launchctl", "bootout", "system/io.mihomo-lite.core"]);
+            cmd.args(["/bin/launchctl", "bootout", "system/io.mihomo-lite.core"]);
         }
     } else {
         cmd.args(["brew", "services", if start { "start" } else { "stop" }, "mihomo"]);
@@ -250,8 +250,8 @@ fn unix_lifecycle(paths: &Paths, action: impl FnOnce() -> Result<(), String>, su
 }
 
 #[cfg(windows)]
-fn windows_lifecycle(paths: &Paths, start: bool) -> i32 {
-    match core_switch::windows_lifecycle(paths, start) {
+fn windows_lifecycle(paths: &Paths, start: bool, failed: &mut bool) -> i32 {
+    match core_switch::windows_lifecycle(paths, start, failed) {
         Ok(()) => {
             println!("{}", if start { "VPN включён" } else { "VPN выключен" });
             0
@@ -264,6 +264,11 @@ fn windows_lifecycle(paths: &Paths, start: bool) -> i32 {
 }
 
 pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
+    start_with_feedback(paths, no_update, &mut false)
+}
+
+// Distinguish a failed service start from subscription and configuration errors.
+pub(crate) fn start_with_feedback(paths: &Paths, no_update: bool, _service_failed: &mut bool) -> i32 {
     #[cfg(unix)]
     let mut started = false;
     #[cfg(unix)]
@@ -344,6 +349,7 @@ pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
             update_check::check_on_start(paths);
             0
         } else {
+            *_service_failed = true;
             eprintln!("Не удалось запустить службу mihomo");
             1
         }
@@ -366,7 +372,7 @@ pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
 
     #[cfg(windows)]
     {
-        let code = windows_lifecycle(paths, true);
+        let code = windows_lifecycle(paths, true, _service_failed);
         if code == 0 {
             update_check::check_on_start(paths);
         }
@@ -401,7 +407,7 @@ pub fn cmd_off(_paths: &Paths) -> i32 {
     }
 
     #[cfg(windows)]
-    windows_lifecycle(_paths, false)
+    windows_lifecycle(_paths, false, &mut false)
 }
 
 pub fn cmd_restart(paths: &Paths) -> i32 {
@@ -612,6 +618,20 @@ pub fn cmd_uninstall(paths: &Paths) -> i32 {
     if let Err(e) = core_switch::uninstall_helper(paths) {
         eprintln!("{e}");
         return 1;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        const VPN_SUDOERS: &str = "/private/etc/sudoers.d/mihomo-lite-vpn";
+        if std::path::Path::new(VPN_SUDOERS).exists()
+            && !Command::new("/usr/bin/sudo")
+                .args(["/bin/rm", "-f", VPN_SUDOERS])
+                .status()
+                .is_ok_and(|s| s.success())
+        {
+            eprintln!("Не удалось удалить правило sudo для VPN");
+            return 1;
+        }
     }
 
     #[cfg(target_os = "macos")]

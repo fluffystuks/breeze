@@ -289,7 +289,7 @@ pub(crate) fn check_trial(paths: &Paths) -> Result<()> {
     }
 }
 
-pub(crate) fn lifecycle(paths: &Paths, start: bool) -> Result<()> {
+pub(crate) fn lifecycle(paths: &Paths, start: bool, failed: &mut bool) -> Result<()> {
     paths.ensure_cfg_dir().map_err(|e| e.to_string())?;
     let _lock = update_lock(paths)?;
     let core = managed(paths)?;
@@ -298,6 +298,7 @@ pub(crate) fn lifecycle(paths: &Paths, start: bool) -> Result<()> {
     match (start, running) {
         (true, None) => {
             if let Err(cause) = service.start(core) {
+                *failed = core == Core::Mihomo;
                 if let Err(error) = service.stop(core) {
                     return Err(format!("{cause}. Не удалось остановить ядро: {error}"));
                 }

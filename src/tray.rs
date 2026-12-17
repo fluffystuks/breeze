@@ -1,5 +1,8 @@
 use crate::paths::Paths;
 
+#[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+pub(crate) use native::toast::preview;
+
 #[cfg(not(any(target_os = "macos", windows, feature = "linux-tray")))]
 pub fn run_tray(_paths: &Paths) -> i32 {
     eprintln!("Для системного трея на Linux нужна сборка с --features linux-tray.");
@@ -33,6 +36,8 @@ mod native {
     mod icon;
     mod menu;
     mod notify;
+    pub(super) mod toast;
+    use toast::{Center, Dialog, Toast};
     #[cfg(target_os = "macos")]
     mod panel;
     #[cfg(windows)]
@@ -54,12 +59,15 @@ mod native {
     use crate::api::{
         api_get, api_request, last_delay, percent_encode, resolve_active_chain, resolve_group_name, tray_get,
     };
-    use crate::{core::Core, system::core_switch::{self, CoreInfo}};
     use crate::paths::{Paths, VERSION};
     use crate::presets::save_mode;
     use crate::system::{
-        check_client_update, cmd_off, cmd_on, is_update_check_enabled, is_version_greater,
-        open_web_ui, read_update_state, set_update_check_enabled,
+        check_client_update, cmd_off, is_update_check_enabled, is_version_greater, open_web_ui,
+        read_update_state, set_update_check_enabled,
+    };
+    use crate::{
+        core::Core,
+        system::core_switch::{self, CoreInfo},
     };
 
     #[derive(Debug, Clone, PartialEq)]
@@ -73,6 +81,8 @@ mod native {
         mode: String,
         group: String,
         server: String,
+        endpoint: Option<String>,
+        server_count: Option<usize>,
         current: String,
         nodes: Vec<String>,
         delays: HashMap<String, u64>,
@@ -91,6 +101,8 @@ mod native {
                 mode: "off".to_string(),
                 group: String::new(),
                 server: String::new(),
+                endpoint: None,
+                server_count: None,
                 current: String::new(),
                 nodes: Vec::new(),
                 delays: HashMap::new(),
@@ -142,7 +154,13 @@ mod native {
         Polled(Arc<TrayState>, TrayState),
         MenuClicked(MenuId),
         RefreshClient,
-        Notice(String, bool, bool),
+        Notice(&'static str, bool),
+        Started(TrayState),
+        Toast(Toast),
+        ToastInput(toast::Input),
+        CheckDone(u64, Option<String>),
+        Ask(Dialog),
+        Answer(Option<&'static str>),
         UpgradeFinished,
         #[cfg(windows)]
         PanelClick(i32, i32),
@@ -169,8 +187,11 @@ mod native {
     // Only the active selector can tell us whether a manual choice changed.
     // For nested groups (including Auto), refresh the whole chain as before.
     fn can_reuse_nodes(st: &TrayState, mode: &str, update: &str) -> bool {
-        st.api_ok && !st.group.is_empty() && !st.current.is_empty()
-            && st.server == st.current && st.mode.eq_ignore_ascii_case(mode)
+        st.api_ok
+            && !st.group.is_empty()
+            && !st.current.is_empty()
+            && st.server == st.current
+            && st.mode.eq_ignore_ascii_case(mode)
             && st.available_update == update
     }
 
@@ -199,7 +220,8 @@ mod native {
     fn thin_poll_ignores_unneeded_proxy_data() {
         let selection: Selection = serde_json::from_value(json!({
             "now": "A", "all": ["A", "B"], "history": [{"delay": 100}]
-        })).unwrap();
+        }))
+        .unwrap();
         assert_eq!(selection.now, "A");
         assert!(serde_json::from_value::<Selection>(json!({"all": []})).is_err());
     }
@@ -230,9 +252,7 @@ mod native {
         let previous = {
             st.tun_enabled = config.tun.and_then(|tun| tun.enable);
             previous.filter(|old| {
-                old.cores == st.cores
-                    && old.core_error.is_none()
-                    && old.tun_enabled == st.tun_enabled
+                old.cores == st.cores && old.core_error.is_none() && old.tun_enabled == st.tun_enabled
             })
         };
         if let Some(old) = previous.filter(|old| can_reuse_nodes(old, &config.mode, update)) {
@@ -250,11 +270,7 @@ mod native {
                 let group = resolve_group_name(proxies, "");
                 st.group = group.clone();
                 if let Some(info) = proxies.get(&group) {
-                    st.current = info
-                        .get("now")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
+                    st.current = info.get("now").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     st.nodes = info
                         .get("all")
                         .and_then(|v| v.as_array())
@@ -271,6 +287,25 @@ mod native {
                     }
                 }
                 let chain = resolve_active_chain(proxies, &group);
+                let leaf = |name: &str| {
+                    proxies.get(name).is_some_and(|node| {
+                        node.get("all").is_none()
+                            && node.get("now").is_none()
+                            && !matches!(
+                                node.get("type").and_then(|v| v.as_str()),
+                                None | Some("Direct" | "Reject" | "Pass" | "Compatible" | "RejectDrop")
+                            )
+                    })
+                };
+                st.endpoint = chain.last().filter(|n| leaf(n)).cloned();
+                if let Some(name) = &st.endpoint {
+                    if let Some(delay) = last_delay(proxies, name) {
+                        st.delays.insert(name.clone(), delay);
+                    }
+                }
+                if !st.nodes.is_empty() && st.nodes.iter().all(|n| leaf(n)) {
+                    st.server_count = Some(st.nodes.len());
+                }
                 st.server = chain.last().cloned().unwrap_or(group);
             }
         }
@@ -280,7 +315,10 @@ mod native {
 
     fn cached_update(paths: &Paths) -> String {
         let version = read_update_state(paths).latest_version;
-        if is_version_greater(&version, VERSION) {
+        if version.len() <= 32
+            && version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && is_version_greater(&version, VERSION)
+        {
             version
         } else {
             String::new()
@@ -299,43 +337,22 @@ mod native {
         Ok(cmd)
     }
 
-    fn subscription_result(result: std::io::Result<std::process::Output>) -> &'static str {
-        match result {
-            Ok(output) if output.status.success() => "Подписка обновлена",
-            Ok(output) if String::from_utf8_lossy(&output.stderr)
-                .lines().any(|line| line == core_switch::RULES_ONLY_ERROR) =>
-            {
-                "MeowZ не применил подписку. На ходу можно менять только правила"
-            }
-            Ok(_) => "Не удалось обновить подписку. Подробности в vpn update",
-            Err(_) => "Не удалось запустить обновление подписки",
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn subscription_notice_only_exposes_known_errors() {
-        let failed = |reason: &str| std::process::Command::new("/bin/sh")
-            .args(["-c", r#"echo "$1" >&2; exit 1"#, "test", reason]).output();
-        assert!(subscription_result(failed(core_switch::RULES_ONLY_ERROR)).contains("MeowZ"));
-        assert!(!subscription_result(failed("https://example.org/secret")).contains("secret"));
-        assert_eq!(subscription_result(std::process::Command::new("/usr/bin/true").output()),
-                   "Подписка обновлена");
-    }
-
-    fn check_message(found: Option<&str>) -> String {
-        match found {
-            None => "Не удалось проверить обновления".into(),
-            Some("") => format!("Установлена последняя версия v{VERSION}"),
-            Some(version) => format!("Доступно обновление до v{version}"),
-        }
-    }
-
-    #[test]
-    fn manual_check_distinguishes_failure_current_and_available() {
-        assert!(check_message(None).starts_with("Не удалось"));
-        assert!(check_message(Some("")).contains(VERSION));
-        assert_eq!(check_message(Some("2.0.0")), "Доступно обновление до v2.0.0");
+    fn subscription_result(result: Result<(), String>, count: Option<usize>) -> Toast {
+        let Err(text) = result else {
+            return Toast::subscription(count);
+        };
+        let reason = if text.starts_with("Не найден файл со ссылкой") {
+            "Подписка не добавлена"
+        } else if text.starts_with("Не удалось заблокировать обновление") {
+            "Обновление уже выполняется"
+        } else if text.starts_with("Проверка не прошла") {
+            "Профиль не прошёл проверку"
+        } else if text.starts_with("Не удалось применить") {
+            "Ядро не приняло новый профиль"
+        } else {
+            "Проверьте подключение и профиль подписки"
+        };
+        Toast::subscription_error(reason)
     }
 
     fn select_core(paths: &Paths, id: &str) -> Result<(), String> {
@@ -350,7 +367,10 @@ mod native {
     #[test]
     fn tray_install_rejects_non_service_directory_without_switching() {
         let dir = crate::paths::PrivateDir::new(&std::env::temp_dir()).unwrap();
-        let paths = Paths { cfg_dir: dir.0.clone(), mihomo_bin: dir.0.join("mihomo") };
+        let paths = Paths {
+            cfg_dir: dir.0.clone(),
+            mihomo_bin: dir.0.join("mihomo"),
+        };
         let initial = CoreInfo::read(&paths);
         let error = select_core(&paths, "install").unwrap_err();
         assert!(error.contains("системной службе"), "{error}");
@@ -360,7 +380,10 @@ mod native {
     #[test]
     fn tray_and_cli_share_preference_without_changing_the_managed_core() {
         let dir = crate::paths::PrivateDir::new(&std::env::temp_dir()).unwrap();
-        let paths = Paths { cfg_dir: dir.0.clone(), mihomo_bin: dir.0.join("mihomo") };
+        let paths = Paths {
+            cfg_dir: dir.0.clone(),
+            mihomo_bin: dir.0.join("mihomo"),
+        };
         let initial = CoreInfo::read(&paths);
         assert!(select_core(&paths, "invalid").is_err());
         assert_eq!(CoreInfo::read(&paths), initial);
@@ -381,8 +404,7 @@ mod native {
         assert_eq!(CoreInfo::read(&paths), initial);
     }
 
-    pub fn run(paths: Paths) -> i32 {
-        let running_client = client::RunningClient::detect();
+    fn tray_loop() -> tao::event_loop::EventLoop<UserEvent> {
         #[allow(unused_mut)]
         let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
         #[cfg(target_os = "macos")]
@@ -390,6 +412,12 @@ mod native {
             use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
             event_loop.set_activation_policy(ActivationPolicy::Accessory);
         }
+        event_loop
+    }
+
+    pub fn run(paths: Paths) -> i32 {
+        let running_client = client::RunningClient::detect();
+        let event_loop = tray_loop();
         let proxy = event_loop.create_proxy();
 
         let icon_active = make_shield_icon(0x22, 0xC5, 0x5E);
@@ -413,10 +441,7 @@ mod native {
         let mut notice = String::new();
         if std::env::var("MIHOMO_TRAY_PREVIOUS_VERSION").is_ok_and(|old| is_version_greater(VERSION, &old)) {
             notice = format!("Клиент обновлён до v{VERSION}");
-            #[cfg(target_os = "macos")]
-            panel::notice(&notice, false, false);
-            #[cfg(not(target_os = "macos"))]
-            notify::show(&notice);
+            let _ = proxy.send_event(UserEvent::Toast(Toast::updated()));
         }
         let initial_menu = build_menu(&paths, &initial_state, false, lite, &notice);
 
@@ -439,7 +464,11 @@ mod native {
         #[cfg(windows)]
         let mut panel = {
             windows_panel::Panel::listen(proxy.clone());
-            if lite { None } else { windows_panel::Panel::install(&tray_icon, proxy.clone()) }
+            if lite {
+                None
+            } else {
+                windows_panel::Panel::install(&tray_icon, proxy.clone())
+            }
         };
 
         let shared_state = Arc::new(Mutex::new(initial_state.clone()));
@@ -462,7 +491,11 @@ mod native {
                 let previous = poll_state.lock().unwrap().clone();
                 let update = cached_update(&poll_paths);
                 // Reconcile delays and provider changes every fifth tick even if the selection is stable.
-                let next = poll(&poll_paths, &update, (ticks % 5 != 0).then_some(previous.as_ref()));
+                let next = poll(
+                    &poll_paths,
+                    &update,
+                    (ticks % 5 != 0).then_some(previous.as_ref()),
+                );
                 if let Some(next) = next.filter(|next| next != previous.as_ref()) {
                     if poll_proxy.send_event(UserEvent::Polled(previous, next)).is_err() {
                         break;
@@ -473,25 +506,71 @@ mod native {
             }
         });
 
+        let mut center = Center::new(proxy.clone());
+        let mut dialog_open = false;
+        let mut awaiting_connection = None;
         let mut last_state = initial_state;
         event_loop.run(move |event, _, control_flow| {
-            *control_flow = ControlFlow::Wait;
+            if matches!(event, Event::LoopDestroyed) {
+                center.hide();
+                return;
+            }
+            if !matches!(event, Event::UserEvent(UserEvent::CheckDone(..))) {
+                center.schedule(control_flow);
+            }
 
             if let Event::UserEvent(user_ev) = event {
+                if matches!(user_ev, UserEvent::Started(_)) {
+                    awaiting_connection = Some(std::time::Instant::now());
+                }
                 match user_ev {
-                    UserEvent::Notice(message, _busy, _failed) => {
-                        notice = message;
-                        #[cfg(target_os = "macos")]
-                        panel::notice(&notice, _busy, _failed);
-                        #[cfg(not(target_os = "macos"))]
-                        notify::show(&notice);
+                    UserEvent::Toast(t) => center.show(t),
+                    UserEvent::ToastInput(input) => center.handle(input),
+                    UserEvent::CheckDone(id,found) => {
+                        if center.finish(id,found.as_deref()) {
+                            if let Some(v)=found { let _=proxy.send_event(UserEvent::Ask(Dialog::Upgrade(v))); }
+                        }
+                    }
+                    UserEvent::Ask(dialog) => {
+                        if !dialog_open {
+                            dialog_open=true;
+                            let reply=proxy.clone();
+                            thread::spawn(move || {
+                                let action=dialog.ask().then_some(match dialog {
+                                    Dialog::Startup=>"vpn_on", Dialog::Upgrade(_)=>"upgrade_client",
+                                });
+                                let _=reply.send_event(UserEvent::Answer(action));
+                            });
+                        }
+                    }
+                    UserEvent::Answer(action) => {
+                        dialog_open=false;
+                        if let Some(id)=action { let _=proxy.send_event(UserEvent::MenuClicked(MenuId::new(id))); }
+                    }
+                    UserEvent::Notice(message, failed) => {
+                        notice = message.into();
+                        if failed {
+                            center.show(Toast::upgrade_failed(message));
+                        }
+                        #[cfg(target_os = "linux")]
+                        if !failed && !notice.is_empty() { notify::show(&notice); }
                         let menu = build_menu(&paths, &last_state, false, lite, &notice);
                         tray_icon.set_menu(Some(Box::new(menu)));
                     }
                     // An action may have finished while an earlier poll was in flight.
                     UserEvent::Polled(previous, _) if !Arc::ptr_eq(&previous, &last_state) => {}
-                    UserEvent::StateUpdated(st) | UserEvent::Polled(_, st) => {
+                    UserEvent::Started(st) | UserEvent::StateUpdated(st) | UserEvent::Polled(_, st) => {
                         let (next, text) = st.indicator();
+                        if let Some(started) = awaiting_connection {
+                            let expired = started.elapsed() > Duration::from_secs(30);
+                            if st.api_ok || expired {
+                                awaiting_connection = None;
+                            }
+                            if !expired && next == Indicator::Active && st.tun_enabled != Some(false) {
+                                let server = st.endpoint.as_deref().unwrap_or("");
+                                center.show(Toast::connected(server, st.delays.get(server).copied()));
+                            }
+                        }
                         if next != indicator && tray_icon.set_icon(Some(icon_for(&next))).is_ok() {
                             indicator = next;
                         }
@@ -530,11 +609,11 @@ mod native {
                                 let mut state = (*last_state).clone();
                                 state.available_update.clear();
                                 let _ = proxy.send_event(UserEvent::StateUpdated(state));
-                                let _ = proxy.send_event(UserEvent::Notice(check_message(Some("")), false, false));
+                                let _ = proxy.send_event(UserEvent::Toast(Toast::current()));
                             }
                             None => {
                                 let _ = proxy.send_event(UserEvent::Notice(
-                                    "Перезапустите трей для проверки версии".into(), false, true,
+                                    "Перезапустите трей для проверки версии", true,
                                 ));
                             }
                         }
@@ -551,7 +630,7 @@ mod native {
                                     eprintln!("Не удалось перезапустить трей: {e}");
                                     let message = "Клиент обновлён. Перезапустите трей вручную";
                                     if notice != message {
-                                        let _ = proxy.send_event(UserEvent::Notice(message.into(), false, true));
+                                        let _ = proxy.send_event(UserEvent::Notice(message, true));
                                     }
                                 }
                             }
@@ -612,6 +691,15 @@ mod native {
                             return;
                         }
 
+                        if matches!(id_str, "vpn_on" | "vpn_off") {
+                            awaiting_connection = None;
+                        }
+                        let check_id = if id_str=="check_update" {
+                            if dialog_open {return}
+                            let Some(id)=center.begin() else {return};
+                            center.schedule(control_flow);
+                            Some(id)
+                        } else {None};
                         let action_id = id_str.to_string();
                         let act_paths = paths.clone();
                         let act_proxy = proxy.clone();
@@ -619,8 +707,8 @@ mod native {
                         let act_upd = last_state.available_update.clone();
 
                         thread::spawn(move || {
-                            let report = |message: &str, busy, failed| {
-                                let _ = act_proxy.send_event(UserEvent::Notice(message.into(), busy, failed));
+                            let report = |message: &'static str, failed| {
+                                let _ = act_proxy.send_event(UserEvent::Notice(message, failed));
                             };
                             if let Some(id) = action_id.strip_prefix("core:") {
                                 let result = select_core(&act_paths, id);
@@ -632,23 +720,39 @@ mod native {
                                 return;
                             }
                             if action_id == "vpn_on" {
-                                let code = cmd_on(&act_paths, false);
+                                let mut critical=false;
+                                let code = crate::system::start_with_feedback(&act_paths,false,&mut critical);
                                 let update = cached_update(&act_paths);
-                                if code == 0 && !update.is_empty() && update != act_upd {
-                                    notify::show(&check_message(Some(&update)));
-                                }
                                 let fresh = fetch_state(&act_paths, &update);
+                                if critical {
+                                    let _=act_proxy.send_event(UserEvent::Ask(Dialog::Startup));
+                                } else if code!=0 {
+                                    let reason=if !act_paths.config_yaml().exists() {
+                                        "Нет готового профиля VPN"
+                                    } else { "Не удалось включить VPN. Проверьте профиль и службу" };
+                                    let _=act_proxy.send_event(UserEvent::Toast(Toast::connection_error(reason)));
+                                } else {
+                                    // The service may start before its API is ready. Reuse the
+                                    // next state from the regular tray poll in that case.
+                                    let _ = act_proxy.send_event(UserEvent::Started(fresh));
+                                    if !update.is_empty() && update != act_upd {
+                                        let _=act_proxy.send_event(UserEvent::Toast(Toast::available(&update)));
+                                    }
+                                    return;
+                                }
                                 let _ = act_proxy.send_event(UserEvent::StateUpdated(fresh));
                                 return;
                             } else if action_id == "vpn_off" {
-                                cmd_off(&act_paths);
+                                if cmd_off(&act_paths)==0 {
+                                    let _=act_proxy.send_event(UserEvent::Toast(Toast::off()));
+                                }
                             } else if action_id == "update_sub" {
-                                report("Обновляем подписку…", true, false);
-                                let result = tray_command().and_then(|mut cmd| {
-                                    cmd.arg("update").stderr(std::process::Stdio::piped()).output()
-                                });
-                                let failed = !result.as_ref().is_ok_and(|out| out.status.success());
-                                report(subscription_result(result), false, failed);
+                                let result = crate::config::try_update_and_reload(&act_paths, None, None);
+                                let fresh=fetch_state(&act_paths,&act_upd);
+                                let toast=subscription_result(result,fresh.server_count);
+                                let _=act_proxy.send_event(UserEvent::Toast(toast));
+                                let _=act_proxy.send_event(UserEvent::StateUpdated(fresh));
+                                return;
                             } else if action_id == "ping" {
                                 let enc = percent_encode(&act_group);
                                 let _ = api_get(
@@ -670,15 +774,14 @@ mod native {
                                 if let Err(e) = crate::api::switch_node(&act_paths, &act_group, node) {
                                     eprintln!("Не удалось переключить сервер: {e}");
                                 }
-                            } else if action_id == "check_update" {
-                                report("Проверяем обновления…", true, false);
+                            } else if let Some(id) = check_id {
                                 let found = check_client_update(&act_paths);
-                                report(&check_message(found.as_deref()), false, found.is_none());
+                                let _=act_proxy.send_event(UserEvent::CheckDone(id,found.clone()));
                                 let fresh = fetch_state(&act_paths, found.as_deref().unwrap_or(&act_upd));
                                 let _ = act_proxy.send_event(UserEvent::StateUpdated(fresh));
                                 return;
                             } else if action_id == "upgrade_client" {
-                                report("Обновляем клиент…", true, false);
+                                report("Обновляем клиент…", false);
                                 if let Ok(mut updater) = tray_command() {
                                     updater.env("MIHOMO_TRAY_UPGRADE", "1").args(["upgrade", "client"]);
                                     match updater.status() {
@@ -689,7 +792,7 @@ mod native {
                                         _ => {}
                                     }
                                 }
-                                report("Не удалось обновить клиент", false, true);
+                                report("Не удалось обновить клиент", true);
                                 return;
                             }
 
@@ -698,6 +801,7 @@ mod native {
                         });
                     }
                 }
+                if !matches!(*control_flow, ControlFlow::ExitWithCode(_)) {center.schedule(control_flow);}
             }
         });
     }

@@ -50,27 +50,28 @@ pub(crate) fn update_profile(
     // Compare every other field as before and persist the migration atomically.
     let migrated = migrate_dashboard(&active)?;
     let active = migrated.as_deref().unwrap_or(&active);
-    let rules_changed = rules_only_reload(active, &candidate)?;
     let source = home.join("sub.txt");
+    let action = profile_update(active, &candidate, || {
+        raw.is_some_and(|new| fs::read_to_string(&source).as_deref().ok() != Some(new))
+    })?;
     let config = std::path::absolute(home.join("config.yaml")).map_err(|e| e.to_string())?;
-    if rules_changed
-        && raw.is_some_and(|new| fs::read_to_string(&source).as_deref().ok() != Some(new))
-    {
-        return Err("Одновременное изменение правил и подписки MeowZ пока недоступно".into());
-    }
     if service.running()? != Some(Core::MeowZ) {
         return Err(
             "Для проверки выбора серверов при обновлении запустите управляемый MeowZ".into(),
         );
     }
-    let _staged = prepare(
+    let staged = prepare(
         paths,
         &candidate,
         &Core::MeowZ.binary(paths),
         raw,
         timeout,
     )?;
-    if rules_changed {
+    if action == Update::Restart {
+        let preset = crate::presets::get_preset(paths);
+        return install_profile(paths, &mut service, staged, files, Some(&preset));
+    }
+    if action == Update::Rules {
         return reload_rules(
             &mut service,
             &config,
@@ -149,6 +150,9 @@ pub(super) fn install_profile(
         }
         return crate::config::commit_files(staged, prepared);
     };
+    if service.running()? != Some(Core::MeowZ) {
+        return Err("Во время проверки изменилось активное ядро".into());
+    }
     let original = service.groups()?;
     let mut expected = original.clone();
     if preset != crate::presets::get_preset(paths) {
@@ -201,12 +205,22 @@ fn migrate_dashboard(active: &str) -> Result<Option<String>> {
 fn migrate_only_dashboard() {
     let active = "external-ui: ui\nrules: [MATCH]\nmode: rule";
     let next = migrate_dashboard(active).unwrap().unwrap();
-    assert_eq!(rules_only_reload(&next, &active.replace(": ui", ": ../ui")), Ok(false));
-    assert!(rules_only_reload(&next, &next.replace("mode: rule", "mode: direct")).is_err());
+    assert_eq!(profile_update(&next, &active.replace(": ui", ": ../ui"), || false), Ok(Update::Unchanged));
     assert!(migrate_dashboard(&next).unwrap().is_none());
 }
 
-pub(super) fn rules_only_reload(active: &str, candidate: &str) -> Result<bool> {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Update {
+    Unchanged,
+    Rules,
+    Restart,
+}
+
+pub(super) fn profile_update(
+    active: &str,
+    candidate: &str,
+    subscription_changed: impl FnOnce() -> bool,
+) -> Result<Update> {
     let parse = |yaml: &str| {
         serde_yaml_ng::from_str::<serde_yaml_ng::Mapping>(yaml)
             .map_err(|_| "Некорректный профиль MeowZ".to_string())
@@ -215,14 +229,19 @@ pub(super) fn rules_only_reload(active: &str, candidate: &str) -> Result<bool> {
     let mut after = parse(candidate)?;
     let old_rules = before.remove("rules");
     let new_rules = after.remove("rules");
-    if before != after
-        || !new_rules
-            .as_ref()
-            .is_some_and(serde_yaml_ng::Value::is_sequence)
-    {
-        return Err(super::RULES_ONLY_ERROR.into());
+    if !new_rules.as_ref().is_some_and(serde_yaml_ng::Value::is_sequence) {
+        return Err("В профиле MeowZ отсутствует список rules".into());
     }
-    Ok(old_rules != new_rules)
+    if before != after {
+        return Ok(Update::Restart);
+    }
+    Ok(if old_rules == new_rules {
+        Update::Unchanged
+    } else if subscription_changed() {
+        Update::Restart
+    } else {
+        Update::Rules
+    })
 }
 
 pub(super) fn reload_rules(

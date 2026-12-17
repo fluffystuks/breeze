@@ -1,6 +1,6 @@
 use super::reload::{
     check_provider_update, refresh_subscription, reload_rules, replace_subscription,
-    rules_only_reload,
+    profile_update, Update,
 };
 use super::*;
 use Core::{MeowZ, Mihomo};
@@ -165,6 +165,18 @@ fn repeat_handover_with_nonwritable_runtime_files() {
         let retired = entry.path().join("meowz.previous/runtime-state");
         assert!(!retired.exists(), "retired runtime directory was left behind");
     }
+}
+
+#[test]
+fn choose_profile_update_for_running_meowz() {
+    let config = "mode: rule\nrules: ['MATCH,choice']".to_owned();
+    let blocked = config.replace("MATCH,choice", "MATCH,REJECT");
+    assert_eq!(profile_update(&config, &blocked, || false), Ok(Update::Rules));
+    assert_eq!(profile_update(&config, &blocked, || true), Ok(Update::Restart));
+    assert_eq!(profile_update(&config, &config, || true), Ok(Update::Unchanged));
+    let changed = config.replace("mode: rule", "mode: direct");
+    assert_eq!(profile_update(&config, &changed, || false), Ok(Update::Restart));
+    assert!(profile_update(&config, "rules: invalid", || true).is_err());
 }
 
 #[test]
@@ -647,8 +659,6 @@ fn local_provider_rollback() {
 
     let config_path = home.join("config.yaml");
     let blocked = config.replace("MATCH,choice", "MATCH,REJECT");
-    assert_eq!(rules_only_reload(&config, &blocked), Ok(true));
-    assert!(rules_only_reload(&config, &blocked.replace("mode: rule", "mode: direct")).is_err());
     let reload = || {
         ureq::put(&format!("{url}/configs?force=true"))
             .timeout(Duration::from_secs(3))

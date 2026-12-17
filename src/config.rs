@@ -332,18 +332,25 @@ pub fn update_and_reload(
     new_url: Option<&str>,
     new_preset: Option<&str>,
 ) -> i32 {
-    match update_cfg_inner(paths, new_url, new_preset, None) {
-        Ok(true) => return 0,
-        Ok(false) => {}
+    match try_update_and_reload(paths, new_url, new_preset) {
+        Ok(()) => 0,
         Err(e) => {
             eprintln!("{e}");
-            return 1;
+            1
         }
     }
-    if is_mihomo_running() && !reload_mihomo(paths, mihomo_ram_mb()) {
-        return 1;
+}
+
+pub(crate) fn try_update_and_reload(
+    paths: &Paths,
+    new_url: Option<&str>,
+    new_preset: Option<&str>,
+) -> Result<(), String> {
+    let handled = update_cfg_inner(paths, new_url, new_preset, None)?;
+    if !handled && is_mihomo_running() && !reload_mihomo(paths, mihomo_ram_mb()) {
+        return Err("Не удалось применить обновлённый профиль".into());
     }
-    0
+    Ok(())
 }
 
 #[cfg(test)]

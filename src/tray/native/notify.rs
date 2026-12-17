@@ -1,119 +1,107 @@
-use std::io;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+// Called on the action worker so the tray stays responsive.
+#[cfg(target_os = "macos")]
+pub(super) fn dialog(critical: bool, message: &str) -> bool {
+    extern "C" {
+        fn ml_dialog(critical: bool, message: *const std::ffi::c_char) -> bool;
+    }
+    let Ok(text) = std::ffi::CString::new(message) else {
+        return false;
+    };
+    // SAFETY: the worker keeps text alive through the synchronous AppKit call.
+    unsafe { ml_dialog(critical, text.as_ptr()) }
+}
 
-pub(super) fn show(message: &str) {
-    // Pass text as data. Never interpolate it into a script or display raw errors
-    // that may include a subscription URL.
-    #[cfg(target_os = "macos")]
+#[cfg(windows)]
+pub(super) fn dialog(critical: bool, message: &str) -> bool {
+    use windows_sys::core::w;
+    use windows_sys::Win32::UI::Controls::{
+        TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDCANCEL, IDYES};
+
+    let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
+    let buttons = [
+        TASKDIALOG_BUTTON {
+            nButtonID: IDYES,
+            pszButtonText: if critical {
+                w!("Повторить")
+            } else {
+                w!("Обновить")
+            },
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: IDCANCEL,
+            pszButtonText: if critical {
+                w!("Закрыть")
+            } else {
+                w!("Позже")
+            },
+        },
+    ];
+    // SAFETY: unused fields are nullable pointers, optional callbacks or integers.
+    let mut config: TASKDIALOGCONFIG = unsafe { std::mem::zeroed() };
+    config.cbSize = std::mem::size_of_val(&config) as u32;
+    config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION;
+    config.pszWindowTitle = w!("mihomo-lite");
+    config.pszMainInstruction = if critical {
+        w!("Не удалось запустить mihomo")
+    } else {
+        w!("Доступна новая версия")
+    };
+    config.pszContent = text.as_ptr();
+    config.cButtons = buttons.len() as u32;
+    config.pButtons = buttons.as_ptr();
+    config.nDefaultButton = IDCANCEL;
+    let mut choice = IDCANCEL;
+    // SAFETY: the button array and all UTF-16 strings outlive the modal call.
+    let result = unsafe {
+        TaskDialogIndirect(
+            &config,
+            &mut choice,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if result < 0 {
+        eprintln!("Не удалось открыть диалог mihomo-lite");
+        return false;
+    }
+    choice == IDYES
+}
+
+#[cfg(target_os = "linux")]
+use std::process::Command;
+#[cfg(target_os = "linux")]
+pub(super) fn confirm_upgrade(message: &str) -> bool {
     let mut command = {
-        let mut cmd = std::process::Command::new("/usr/bin/osascript");
+        let mut cmd = Command::new("zenity");
         cmd.args([
-            "-e",
-            "on run argv",
-            "-e",
-            "display notification (item 1 of argv) with title \"mihomo-lite\"",
-            "-e",
-            "end run",
-            "--",
+            "--question",
+            "--no-markup",
+            "--default-cancel",
+            "--title=mihomo-lite",
+            "--ok-label=Обновить",
+            "--cancel-label=Позже",
+            "--text",
             message,
         ]);
         cmd
     };
-    #[cfg(target_os = "linux")]
-    let mut command = {
-        let mut cmd = std::process::Command::new("notify-send");
-        cmd.args(["--app-name=mihomo-lite", "--", "mihomo-lite", message]);
-        cmd
-    };
-    #[cfg(windows)]
-    let mut command = {
-        let mut cmd = crate::windows::hidden("powershell.exe");
-        cmd.env("MIHOMO_NOTICE", message).args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            r#"
-            $ErrorActionPreference = 'Stop'
-            $manager = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime]
-            $xml = $manager::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
-            $text = $xml.GetElementsByTagName('text')
-            $text.Item(0).InnerText = 'mihomo-lite'
-            $text.Item(1).InnerText = $env:MIHOMO_NOTICE
-            $toast = [Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType=WindowsRuntime]::new($xml)
-            $manager::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe').Show($toast)
-        "#,
-        ]);
-        cmd
-    };
+    match command.output() {
+        Ok(out) if out.status.success() => true,
+        Ok(out) if out.status.code() == Some(1) => false,
+        _ => {
+            show(message);
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn show(message: &str) {
+    let mut cmd = Command::new("notify-send");
+    cmd.args(["--app-name=mihomo-lite", "--", "mihomo-lite", message]);
     std::thread::spawn(move || {
-        if let Err(error) = send(&mut command, Duration::from_secs(10)) {
-            eprintln!("Не удалось показать уведомление mihomo-lite: {error}");
-        }
+        let _ = cmd.status();
     });
-}
-
-// The desktop owns the banner. Only bound the lifetime of our delivery process.
-fn send(command: &mut Command, timeout: Duration) -> io::Result<()> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let start = Instant::now();
-    let error = loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => return Err(io::Error::other(status.to_string())),
-            Err(error) => break error,
-            Ok(None) => {}
-        }
-        let remaining = timeout.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            break io::ErrorKind::TimedOut.into();
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(100)));
-    };
-    let _ = child.kill();
-    child.wait()?;
-    Err(error)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn helper(hang: bool) -> Command {
-        #[cfg(unix)]
-        let mut command = Command::new("/bin/sh");
-        #[cfg(unix)]
-        command.args(["-c", if hang { "exec sleep 30" } else { "exit 0" }]);
-        #[cfg(windows)]
-        let mut command = crate::windows::hidden("powershell.exe");
-        #[cfg(windows)]
-        command.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            if hang {
-                "Start-Sleep -Seconds 30"
-            } else {
-                "exit 0"
-            },
-        ]);
-        command
-    }
-
-    #[test]
-    fn notification_helper_exits_normally() {
-        send(&mut helper(false), Duration::from_secs(10)).unwrap();
-    }
-
-    #[test]
-    fn stalled_notification_helper_is_terminated_and_reaped() {
-        let start = Instant::now();
-        let err = send(&mut helper(true), Duration::from_millis(150)).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        assert!(start.elapsed() < Duration::from_secs(10));
-    }
 }

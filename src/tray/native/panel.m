@@ -295,6 +295,22 @@ void ml_update(const char *json, void (*action)(const char *)) {
     if (popover.shown && !panel.showingSettings) [panel render];
 }
 
+// The action worker waits for the response while AppKit owns the dialog.
+bool ml_dialog(bool critical, const char *message) {
+    __block bool confirmed = false;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        [popover performClose:nil];
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = critical ? @"Не удалось запустить mihomo" : @"Доступна новая версия";
+        alert.informativeText = [NSString stringWithUTF8String:message];
+        [alert addButtonWithTitle:(critical ? @"Повторить" : @"Обновить")].keyEquivalent = @"";
+        [alert addButtonWithTitle:(critical ? @"Закрыть" : @"Позже")].keyEquivalent = @"\r";
+        [NSApp activateIgnoringOtherApps:YES];
+        confirmed = [alert runModal] == NSAlertFirstButtonReturn;
+    });
+    return confirmed;
+}
+
 bool ml_shown(void) { return popover.shown; }
 
 void ml_toggle(void) {
@@ -315,75 +331,4 @@ void ml_toggle(void) {
     panel.showingSettings = NO;
     [panel render];
     [popover showRelativeToRect:anchor.bounds ofView:anchor preferredEdge:NSMinYEdge];
-}
-
-// A single non-activating panel for user-initiated actions, including Lite mode.
-void ml_notice(const char *text, bool busy, bool failed) {
-    static NSPanel *card;
-    static NSUInteger generation;
-    NSUInteger current = ++generation;
-    if (!card) {
-        card = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 348, 90)
-            styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-            backing:NSBackingStoreBuffered defer:NO];
-        card.releasedWhenClosed = NO; // ARC owns the panel until the latest notice expires.
-        card.opaque = NO;
-        card.backgroundColor = NSColor.clearColor;
-        card.hasShadow = YES;
-        card.ignoresMouseEvents = YES;
-        card.hidesOnDeactivate = NO;
-        card.level = NSFloatingWindowLevel;
-        card.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
-            NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorTransient;
-        card.excludedFromWindowsMenu = YES;
-    }
-    NSScreen *screen = NSScreen.mainScreen;
-    for (NSScreen *candidate in NSScreen.screens) {
-        if (NSPointInRect(NSEvent.mouseLocation, candidate.frame)) {
-            screen = candidate;
-            break;
-        }
-    }
-    if (!card.visible || card.screen != screen) {
-        NSRect area = screen.visibleFrame;
-        [card setFrameOrigin:NSMakePoint(NSMaxX(area) - 366, NSMinY(area) + 18)];
-    }
-    NSView *body = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 348, 90)];
-    body.wantsLayer = YES;
-    body.layer.cornerRadius = 16;
-    body.layer.backgroundColor = rgb(0x151D2B).CGColor;
-    body.layer.borderWidth = 1;
-    body.layer.borderColor = rgb(0x354153).CGColor;
-    if (busy) {
-        NSProgressIndicator *spinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(16, 34, 22, 22)];
-        spinner.style = NSProgressIndicatorStyleSpinning;
-        spinner.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-        [spinner startAnimation:nil];
-        [body addSubview:spinner];
-    } else {
-        NSTextField *symbol = [NSTextField labelWithString:failed ? @"!" : @"✓"];
-        symbol.alignment = NSTextAlignmentCenter;
-        symbol.font = [NSFont boldSystemFontOfSize:20];
-        symbol.textColor = rgb(failed ? 0xFFB36B : 0x55DBA5);
-        symbol.frame = NSMakeRect(12, 31, 30, 28);
-        [body addSubview:symbol];
-    }
-    NSTextField *title = [NSTextField labelWithString:@"mihomo-lite"];
-    title.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
-    title.textColor = rgb(0xA7B9D2);
-    title.frame = NSMakeRect(50, 59, 280, 17);
-    [body addSubview:title];
-    NSTextField *message = [NSTextField wrappingLabelWithString:[NSString stringWithUTF8String:text]];
-    message.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
-    message.textColor = NSColor.whiteColor;
-    message.frame = NSMakeRect(50, 7, 282, 50);
-    [body addSubview:message];
-    card.contentView = body;
-    [card orderFrontRegardless];
-    int seconds = failed ? 8 : 4;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, seconds * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if (generation != current) return;
-        [card close];
-        card = nil;
-    });
 }

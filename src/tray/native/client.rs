@@ -43,7 +43,7 @@ impl RunningClient {
         executable_id(&self.exe).is_ok_and(|id| id != self.id)
     }
 
-    // Only Windows needs the caller to exit after starting the replacement.
+    // Returns true when the replacement has started and the old tray should exit.
     pub(super) fn restart_if_replaced(&self, cfg_dir: &Path) -> io::Result<bool> {
         if !self.replaced() {
             return Ok(false);
@@ -59,7 +59,7 @@ impl RunningClient {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::CommandExt;
             Err(std::process::Command::new(&self.exe)
@@ -67,11 +67,26 @@ impl RunningClient {
                 .args(["tray", "run"])
                 .exec())
         }
-        #[cfg(windows)]
+        #[cfg(any(target_os = "macos", windows))]
         {
-            crate::windows::hidden(&self.exe)
+            // AppKit registers the status item with the graphical session.
+            // Start a fresh process so it gets its own registration.
+            #[cfg(target_os = "macos")]
+            let mut command = {
+                use std::os::unix::process::CommandExt;
+                let mut command = std::process::Command::new(&self.exe);
+                // launchd cleans up the old LaunchAgent's process group on exit.
+                command.process_group(0);
+                command
+            };
+            #[cfg(windows)]
+            let mut command = crate::windows::hidden(&self.exe);
+            command
                 .env("MIHOMO_TRAY_PREVIOUS_VERSION", crate::paths::VERSION)
                 .args(["tray", "run"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .spawn()?;
             Ok(true)
         }

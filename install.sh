@@ -184,6 +184,59 @@ if [ "${MIHOMO_INSTALL_MEOWZ:-0}" = 1 ]; then
   "$TARGET_VPN" upgrade meowz
 fi
 
+if [[ "$OS" == Darwin ]] && { [[ -x "$HELPER/mihomo" ]] || [[ -x "$HELPER/meowz" ]]; }; then
+  vpn_uid="$(/usr/bin/id -u)"
+  if [[ "$vpn_uid" != 0 ]] && /usr/bin/id -Gn | /usr/bin/grep -qw admin; then
+    # Keep the grant tied to the administrator who installed the client.
+    /usr/bin/sudo /bin/bash -s -- "$vpn_uid" <<'SUDOERS'
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export LC_ALL=C
+
+helper=/Library/PrivilegedHelperTools/mihomo-lite
+for path in /Library /Library/PrivilegedHelperTools "$helper" \
+    "$helper/service.plist" "$helper/mihomo" "$helper/meowz.plist" "$helper/meowz"; do
+  [[ ! -L "$path" ]] || exit 1
+  [[ -e "$path" ]] || continue
+  read -r owner mode < <(stat -f '%u %Lp' "$path")
+  if [[ "$owner" != 0 ]] || (( (8#$mode & 022) != 0 )) ||
+      ls -lde "$path" | awk 'NR > 1 {acl=1} END {exit !acl}'; then
+    echo "Недостаточно защищён системный путь: $path" >&2
+    exit 1
+  fi
+done
+
+rules=/private/etc/sudoers.d/mihomo-lite-vpn
+stage="$(mktemp -d /private/etc/sudoers.d/.mihomo-lite.XXXXXXXX)"
+trap 'rm -rf "$stage"' EXIT
+cat > "$stage/rules" <<RULES
+#$1 ALL=(root) NOPASSWD: NOSETENV: /bin/launchctl bootstrap system $helper/service.plist
+#$1 ALL=(root) NOPASSWD: NOSETENV: /bin/launchctl kickstart system/io.mihomo-lite.core
+#$1 ALL=(root) NOPASSWD: NOSETENV: /bin/launchctl bootout system/io.mihomo-lite.core
+#$1 ALL=(root) NOPASSWD: NOSETENV: /bin/launchctl bootstrap system $helper/meowz.plist
+#$1 ALL=(root) NOPASSWD: NOSETENV: /bin/launchctl bootout system/io.mihomo-lite.meowz
+RULES
+chown root:wheel "$stage/rules"
+chmod 0440 "$stage/rules"
+visudo -cf "$stage/rules"
+visudo -c >/dev/null
+if [[ -f "$rules" ]]; then
+  cp -p "$rules" "$stage/previous"
+fi
+mv -f "$stage/rules" "$rules"
+if ! visudo -c | grep -Fx -e "$rules: parsed OK" -e "${rules#/private}: parsed OK" >/dev/null; then
+  if [[ -f "$stage/previous" ]]; then
+    mv -f "$stage/previous" "$rules"
+  else
+    rm -f "$rules"
+  fi
+  echo "Не удалось подключить правило sudo для VPN" >&2
+  exit 1
+fi
+SUDOERS
+  fi
+fi
+
 case "${SHELL:-}" in
   */zsh)
     SHELL_RC="$HOME/.zshrc"

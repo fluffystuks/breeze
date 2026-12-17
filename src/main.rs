@@ -29,6 +29,11 @@ use crate::system::{
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    #[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
+    if let Ok(example) = env::var("MIHOMO_TOAST_PREVIEW") {
+        tray::preview(&example);
+        return;
+    }
     let paths = Paths::detect();
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("status");
 
