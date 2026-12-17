@@ -70,6 +70,7 @@ struct Popup {
     list: HWND,
     parent: HWND,
     child: Cell<HWND>,
+    child_row: Cell<Option<usize>>,
     rows: Vec<Row>,
     scale: f64,
     selected: Cell<Option<usize>>,
@@ -326,6 +327,7 @@ impl Popup {
             proxy,
             fonts,
             child: Cell::new(null_mut()),
+            child_row: Cell::new(None),
             selected: Cell::new(None),
             pressed: Cell::new(None),
         });
@@ -369,6 +371,7 @@ impl Popup {
         hwnd
     }
     unsafe fn collapse(&self) {
+        self.child_row.set(None);
         let child = self.child.replace(null_mut());
         if !child.is_null() {
             DestroyWindow(child);
@@ -406,7 +409,11 @@ impl Popup {
                     .send_event(UserEvent::MenuClicked(MenuId(row.id.clone())));
             }
         } else {
+            let closing = self.child_row.get() == Some(i);
             self.collapse();
+            if closing {
+                return;
+            }
             let mut a = zeroed();
             GetWindowRect(self.hwnd, &mut a);
             let mut item: RECT = zeroed();
@@ -419,6 +426,7 @@ impl Popup {
             a.top += item.top;
             let child = Self::create(row.children.clone(), a, self.hwnd, self.proxy.clone());
             self.child.set(child);
+            self.child_row.set((!child.is_null()).then_some(i));
             if keyboard {
                 if let Some(m) = get(child) {
                     m.navigate(true);

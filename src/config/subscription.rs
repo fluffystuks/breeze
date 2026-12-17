@@ -134,19 +134,32 @@ pub(super) fn fetch_subscription(url: &str, timeout_secs: u64, local_fixture: bo
         return Err("Локальная подписка должна вернуть Clash YAML с HTTP 200".into());
     }
 
-    let (hwid, dev_os, ver_os, model) = detect_device_headers();
-    let first = agent
-        .get(url)
-        .timeout(remaining()?)
-        .set(
-            "User-Agent",
-            "FlClashX/v0.5.0-pre.8 core/v1.19.34 Platform/macos",
-        )
-        .set("x-hwid", &hwid)
-        .set("x-device-os", dev_os)
-        .set("x-ver-os", &ver_os)
-        .set("x-device-model", model)
-        .call();
+    let device = detect_device_headers();
+    if device.0.trim().is_empty() {
+        return Err("Не удалось определить HWID устройства для обновления подписки".into());
+    }
+    fetch_remote(&agent, url, remaining, device)
+}
+
+fn fetch_remote(
+    agent: &ureq::Agent,
+    url: &str,
+    remaining: impl Fn() -> Result<Duration, &'static str>,
+    (hwid, dev_os, ver_os, model): (String, &str, String, &str),
+) -> Result<(String, bool), String> {
+    let request = |ua: &str| {
+        agent.get(url)
+            .set("User-Agent", ua)
+            .set("x-hwid", &hwid)
+            .set("x-device-os", dev_os)
+            .set("x-ver-os", &ver_os)
+            .set("x-device-model", model)
+    };
+    let ua = format!(
+        "FlClashX/v0.5.0-pre.8 core/v1.19.34 Platform/{}",
+        dev_os.to_ascii_lowercase()
+    );
+    let first = request(&ua).timeout(remaining()?).call();
 
     let mut last_body = String::new();
     match first {
@@ -164,7 +177,7 @@ pub(super) fn fetch_subscription(url: &str, timeout_secs: u64, local_fixture: bo
     }
 
     for ua in FALLBACK_UAS {
-        match agent.get(url).timeout(remaining()?).set("User-Agent", ua).call() {
+        match request(ua).timeout(remaining()?).call() {
             Ok(resp) => {
                 if let Ok(body) = resp.into_string() {
                     if is_clash_yaml(&body) {
@@ -186,4 +199,33 @@ pub(super) fn fetch_subscription(url: &str, timeout_secs: u64, local_fixture: bo
     }
 
     Err("Ошибка: сервер не вернул ни Clash YAML, ни V2Ray/base64 подписку.".to_string())
+}
+
+#[test]
+fn fallback_preserves_windows_device_headers() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for body in ["unsupported", "proxies: []"] {
+            let (mut socket, _) = listener.accept().unwrap();
+            let headers = BufReader::new(&socket)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .map(|line| line.to_ascii_lowercase())
+                .collect::<Vec<_>>();
+            for expected in ["x-hwid: test-pc", "x-device-os: windows", "x-ver-os: 10.0", "x-device-model: pc"] {
+                assert!(headers.iter().any(|line| line == expected));
+            }
+            write!(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let agent = ureq::AgentBuilder::new().try_proxy_from_env(false).build();
+    let device = ("TEST-PC".into(), "Windows", "10.0".into(), "PC");
+    let result = fetch_remote(&agent, &url, || Ok(Duration::from_secs(3)), device).unwrap();
+    server.join().unwrap();
+    assert_eq!(result, ("proxies: []".into(), true));
 }

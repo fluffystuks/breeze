@@ -14,6 +14,7 @@ void ml_close_tweed(void);
 @interface MLMenu : NSPanel
 @property(strong) MLMenu *child;
 @property(weak) MLRow *selection;
+@property(weak) MLRow *childRow;
 @property(strong) NSView *list;
 @property NSRect work;
 - (void)select:(MLRow *)row;
@@ -119,6 +120,7 @@ static void label(NSAttributedString *s, CGFloat x, CGFloat y, CGFloat width) {
 }
 - (void)discardChild {
     if (!self.child) return;
+    self.childRow=nil;
     [self.child discardChild];
     [self removeChildWindow:self.child];
     [self.child close]; self.child=nil;
@@ -154,7 +156,9 @@ static void label(NSAttributedString *s, CGFloat x, CGFloat y, CGFloat width) {
 }
 - (void)open:(MLRow *)row {
     if (!row.enabled) return;
+    BOOL closing=self.child && self.childRow==row;
     [self discardChild];
+    if (closing) return;
     NSArray *children=row.entry[@"children"];
     if (!children.count) {
         NSString *key=row.entry[@"id"];
@@ -164,6 +168,7 @@ static void label(NSAttributedString *s, CGFloat x, CGFloat y, CGFloat width) {
     [self select:row];
     NSRect r=[self convertRectToScreen:[row convertRect:row.bounds toView:nil]];
     self.child=[[MLMenu alloc] initRows:children anchor:r work:self.work submenu:YES];
+    self.childRow=row;
     [self addChildWindow:self.child ordered:NSWindowAbove];
     [self.child orderFrontRegardless];
     NSAccessibilityPostNotification(self.child.list,NSAccessibilityCreatedNotification);

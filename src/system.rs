@@ -207,13 +207,15 @@ fn mac_mihomo_service(start: bool, paths: &Paths) -> bool {
         return false;
     }
     let binary = Core::Mihomo.binary(paths);
-    let mut cmd = Command::new("sudo");
+    // Debug lifecycle tests provide a stub via PATH.
+    let sudo = if cfg!(debug_assertions) { "sudo" } else { "/usr/bin/sudo" };
+    let mut cmd = Command::new(sudo);
     if binary == std::path::Path::new(crate::paths::MAC_CORE) {
         if start {
             // After a crash the job can still be registered with launchd.
             return cmd.args(["/bin/launchctl", "bootstrap", "system", MAC_SERVICE])
                 .status().is_ok_and(|s| s.success())
-                || Command::new("sudo").args(["/bin/launchctl", "kickstart", "system/io.mihomo-lite.core"])
+                || Command::new(sudo).args(["/bin/launchctl", "kickstart", "system/io.mihomo-lite.core"])
                     .status().is_ok_and(|s| s.success());
         } else {
             cmd.args(["/bin/launchctl", "bootout", "system/io.mihomo-lite.core"]);

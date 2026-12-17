@@ -115,6 +115,11 @@ int main(int argc, char **argv) {
                 NSCAssert(settings.hot && popup && rootMenu.child==popup, @"Hover closed server list");
                 [rootMenu open:settings];
                 NSCAssert(rootMenu.child && rootMenu.child!=popup, @"Click must switch submenu");
+                [rootMenu open:settings];
+                NSCAssert(!rootMenu.child, @"Second click closes settings");
+                [rootMenu open:serversRow];
+                [rootMenu open:serversRow];
+                NSCAssert(!rootMenu.child, @"Second click closes servers");
                 [rootMenu open:serversRow];
                 key(125);
             } else {

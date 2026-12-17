@@ -88,6 +88,84 @@ fn windows_ram_mb(core: Core) -> Option<f64> {
     Some(bytes as f64 / 1048576.0)
 }
 
+#[cfg(unix)]
+fn tray_ram_mb() -> Option<f64> {
+    let output = Command::new("ps")
+        .args(["-Aww", "-o", "rss=,args="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let name = exe.file_name()?.to_str()?;
+    Some(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let (rss, args) = line.trim_start().split_once(char::is_whitespace)?;
+                let program = args.trim().strip_suffix(" tray run")?;
+                let program = program.rsplit('/').next()?;
+                if program != "vpn" && program != name {
+                    return None;
+                }
+                rss.parse::<u64>().ok().map(|kib| kib as f64 / 1024.0)
+            })
+            .sum(),
+    )
+}
+
+#[cfg(windows)]
+fn tray_ram_mb() -> Option<f64> {
+    let command = r#"
+        $ErrorActionPreference = 'Stop'
+        $trays = Get-CimInstance Win32_Process -Filter "Name='vpn.exe'" |
+            Where-Object { $_.CommandLine -match '\s+"?tray"?\s+"?run"?\s*$' }
+        [uint64](($trays | Measure-Object -Property WorkingSetSize -Sum).Sum)
+    "#;
+    let output = hidden("powershell.exe")
+        .args(["-NoProfile", "-Command", command])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let bytes = String::from_utf8_lossy(&output.stdout).trim().parse::<u64>().ok()?;
+    Some(bytes as f64 / 1048576.0)
+}
+
+fn show_status_memory(core: Option<Core>) {
+    #[cfg(unix)]
+    let core_memory = core.and_then(process_memory);
+    #[cfg(unix)]
+    let (metric, core_mb) = (
+        "RSS",
+        match core {
+            Some(_) => core_memory.map(|(_, rss)| rss),
+            None => Some(0.0),
+        },
+    );
+    #[cfg(windows)]
+    let (metric, core_mb) = ("рабочий набор", core.map_or(Some(0.0), windows_ram_mb));
+
+    let tray_mb = tray_ram_mb();
+    let total_mb = core_mb.zip(tray_mb).map(|(core, tray)| core + tray);
+    let format = |value: Option<f64>| match value {
+        Some(mb) => format!("{mb:.1} МиБ"),
+        None => "н/д".to_owned(),
+    };
+    println!(
+        "Память ({metric}): ядро {} + трей {} = {}",
+        format(core_mb),
+        format(tray_mb),
+        format(total_mb),
+    );
+    #[cfg(target_os = "macos")]
+    if let Some(footprint) = core_memory.and_then(|(pid, _)| mac_memory(pid)) {
+        println!("Память ядра по macOS: {footprint}");
+    }
+}
+
 pub fn cmd_status(paths: &Paths, measure: bool) -> i32 {
     let preset = get_preset(paths);
     let saved_mode = get_mode(paths);
@@ -105,13 +183,14 @@ pub fn cmd_status(paths: &Paths, measure: bool) -> i32 {
     };
     let Some(core) = active else {
         println!("Статус: ВЫКЛЮЧЕН");
+        show_status_memory(None);
         println!("Пресет: {preset} | Режим: {saved_mode}");
         show_update_hint(paths);
         return 0;
     };
 
-    let ram_str = memory_label(core);
-    println!("Статус: ВКЛЮЧЁН ({}){ram_str}", core.name());
+    println!("Статус: ВКЛЮЧЁН ({})", core.name());
+    show_status_memory(Some(core));
 
     let mode = match api_get(paths, "/configs", 2) {
         Ok(cfg) => {
