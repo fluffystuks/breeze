@@ -171,7 +171,7 @@ pub(crate) fn autostart(paths: &Paths, sub: &str) -> Result<()> {
                 "$ErrorActionPreference = 'Stop'; \
                  $a = New-ScheduledTaskAction -Execute {} -Argument '{args}' -WorkingDirectory {}; \
                  $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name; \
-                 $t = New-ScheduledTaskTrigger -AtLogOn -User $user; $t.Delay = 'PT5S'; \
+                 $t = New-ScheduledTaskTrigger -AtLogOn -User $user; \
                  $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero); \
                  $p = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest; \
                  Register-ScheduledTask -TaskName '{STARTUP_TASK}' -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null",

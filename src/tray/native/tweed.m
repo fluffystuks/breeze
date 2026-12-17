@@ -37,7 +37,14 @@ static void label(NSAttributedString *s, CGFloat x, CGFloat y, CGFloat width) {
 - (void)mouseEntered:(NSEvent *)e {
     MLMenu *menu=(MLMenu *)self.window;
     [menu select:self];
-    if (self.enabled && [self.entry[@"children"] count]) [menu open:self];
+}
+- (void)mouseExited:(NSEvent *)e {
+    MLMenu *menu=(MLMenu *)self.window;
+    // Keep an explicitly opened submenu reachable across the window gap.
+    if (menu.selection!=self) return;
+    self.hot=NO;
+    self.needsDisplay=YES;
+    menu.selection=nil;
 }
 - (void)drawRect:(NSRect)dirty {
     NSDictionary *row=self.entry;
@@ -118,7 +125,6 @@ static void label(NSAttributedString *s, CGFloat x, CGFloat y, CGFloat width) {
 }
 - (void)select:(MLRow *)row {
     if (self.selection==row) return;
-    [self discardChild];
     self.selection.hot=NO; self.selection.needsDisplay=YES;
     self.selection=row.enabled?row:nil;
     self.selection.hot=YES; self.selection.needsDisplay=YES;
@@ -148,6 +154,7 @@ static void label(NSAttributedString *s, CGFloat x, CGFloat y, CGFloat width) {
 }
 - (void)open:(MLRow *)row {
     if (!row.enabled) return;
+    [self discardChild];
     NSArray *children=row.entry[@"children"];
     if (!children.count) {
         NSString *key=row.entry[@"id"];
@@ -155,7 +162,6 @@ static void label(NSAttributedString *s, CGFloat x, CGFloat y, CGFloat width) {
         invoke(key.UTF8String); return;
     }
     [self select:row];
-    if (self.child) return;
     NSRect r=[self convertRectToScreen:[row convertRect:row.bounds toView:nil]];
     self.child=[[MLMenu alloc] initRows:children anchor:r work:self.work submenu:YES];
     [self addChildWindow:self.child ordered:NSWindowAbove];

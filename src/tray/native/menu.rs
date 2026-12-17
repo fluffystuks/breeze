@@ -81,6 +81,10 @@ fn append_cores(menu: &Submenu, state: &TrayState) {
 pub(super) fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool, notice: &str) -> Menu {
     let menu = Menu::new();
 
+    if st.checking {
+        let _ = menu.append(&MenuItem::with_id("hdr", "Проверка подключения…", false, None));
+        return menu;
+    }
     let status = status_label(st);
     let _ = menu.append(&MenuItem::with_id("hdr", status, false, None));
     if !notice.is_empty() {

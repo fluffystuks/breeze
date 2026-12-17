@@ -15,8 +15,9 @@ use windows_sys::{
         Graphics::Gdi::*,
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT},
+            Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, WM_MOUSELEAVE},
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+            Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
             Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
@@ -72,7 +73,7 @@ struct Popup {
     rows: Vec<Row>,
     scale: f64,
     selected: Cell<Option<usize>>,
-    pressed: Cell<bool>,
+    pressed: Cell<Option<usize>>,
     proxy: EventLoopProxy<UserEvent>,
     fonts: [HFONT; 5],
 }
@@ -326,7 +327,7 @@ impl Popup {
             fonts,
             child: Cell::new(null_mut()),
             selected: Cell::new(None),
-            pressed: Cell::new(false),
+            pressed: Cell::new(None),
         });
         let ptr = Rc::into_raw(menu.clone());
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
@@ -376,7 +377,6 @@ impl Popup {
     unsafe fn select(&self, i: Option<usize>) {
         let i = i.filter(|&n| self.rows.get(n).is_some_and(|r| r.enabled));
         if self.selected.replace(i) != i {
-            self.collapse();
             SendMessageW(self.list, LB_SETCURSEL, i.unwrap_or(usize::MAX), 0);
             InvalidateRect(self.list, null(), 0);
         }
@@ -397,6 +397,7 @@ impl Popup {
         let row = &self.rows[i];
         if row.children.is_empty() {
             if execute {
+                self.collapse();
                 if row.id != "vpn_on" {
                     close();
                 }
@@ -404,7 +405,8 @@ impl Popup {
                     .proxy
                     .send_event(UserEvent::MenuClicked(MenuId(row.id.clone())));
             }
-        } else if self.child.get().is_null() {
+        } else {
+            self.collapse();
             let mut a = zeroed();
             GetWindowRect(self.hwnd, &mut a);
             let mut item: RECT = zeroed();
@@ -480,7 +482,7 @@ impl Popup {
                 272,
                 height(row),
                 7,
-                if self.pressed.get() {
+                if self.pressed.get() == Some(item.itemID as usize) {
                     0x514733
                 } else {
                     0x403B2E
@@ -616,19 +618,29 @@ unsafe extern "system" fn events(
             }
             return 0;
         }
+        WM_MOUSELEAVE => {
+            // Clear hover without destroying a submenu across the window gap.
+            m.pressed.set(None);
+            m.select(None);
+            return 0;
+        }
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            let mut tracking: TRACKMOUSEEVENT = zeroed();
+            tracking.cbSize = std::mem::size_of::<TRACKMOUSEEVENT>() as u32;
+            tracking.dwFlags = TME_LEAVE;
+            tracking.hwndTrack = list;
+            TrackMouseEvent(&mut tracking);
             let hit = SendMessageW(list, LB_ITEMFROMPOINT, 0, lp) as usize;
             m.select((hit >> 16 == 0).then_some(hit & 65535));
             if msg == WM_LBUTTONDOWN {
-                m.pressed.set(true);
+                m.pressed.set(m.selected.get());
                 InvalidateRect(list, null(), 0);
             } else if msg == WM_LBUTTONUP {
-                if m.pressed.replace(false) {
-                    InvalidateRect(list, null(), 0);
+                let pressed = m.pressed.take();
+                InvalidateRect(list, null(), 0);
+                if pressed.is_some() && pressed == m.selected.get() {
                     m.activate(true, false);
                 }
-            } else {
-                m.activate(false, false);
             }
             return 0;
         }

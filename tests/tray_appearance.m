@@ -98,7 +98,28 @@ int main(int argc, char **argv) {
             if (!i && out) capture(rootMenu.contentView,out,@"menu.png");
             key(125);
             NSCAssert([rootMenu.selection.entry[@"id"] isEqual:@"vpn_off"],@"Skip disabled header");
-            key(125); key(125); key(124);
+            MLRow *button=rootMenu.selection;
+            MLRow *serversRow=rootMenu.list.subviews[5];
+            [serversRow mouseEntered:[NSEvent new]];
+            [button mouseExited:[NSEvent new]];
+            NSCAssert(serversRow.hot && !rootMenu.child, @"Hover must only highlight");
+            [serversRow mouseExited:[NSEvent new]];
+            NSCAssert(!serversRow.hot && !rootMenu.selection, @"Stale hover");
+            [serversRow mouseEntered:[NSEvent new]];
+            if (i%2) {
+                [rootMenu open:serversRow];
+                MLMenu *popup=rootMenu.child;
+                [serversRow mouseExited:[NSEvent new]];
+                MLRow *settings=rootMenu.list.subviews[10];
+                [settings mouseEntered:[NSEvent new]];
+                NSCAssert(settings.hot && popup && rootMenu.child==popup, @"Hover closed server list");
+                [rootMenu open:settings];
+                NSCAssert(rootMenu.child && rootMenu.child!=popup, @"Click must switch submenu");
+                [rootMenu open:serversRow];
+                key(125);
+            } else {
+                key(124);
+            }
             NSCAssert(rootMenu.child && NSContainsRect(work,rootMenu.frame) &&
                       NSContainsRect(work,rootMenu.child.frame), @"Popup outside work area");
             [windows addObject:rootMenu]; [windows addObject:rootMenu.child];

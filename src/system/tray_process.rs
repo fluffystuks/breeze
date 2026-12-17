@@ -14,11 +14,6 @@ use crate::paths::Paths;
 #[cfg(windows)]
 use crate::windows::{hidden, install_launcher};
 
-#[cfg(any(windows, test))]
-fn tray_startup_command(launcher: &str, exe: &str) -> String {
-    format!(r#""{launcher}" tray "{exe}""#)
-}
-
 pub fn is_tray_running() -> bool {
     #[cfg(unix)]
     {
@@ -232,62 +227,39 @@ pub fn cmd_tray(paths: &Paths, args: &[String]) -> i32 {
 
             #[cfg(target_os = "windows")]
             {
-                let reg_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-                let reg_name = "mihomo-lite-tray";
-                match as_sub {
-                    "on" => {
-                        let launcher = match install_launcher(paths) {
-                            Ok(path) => path,
-                            Err(e) => {
-                                eprintln!("Не удалось установить vpn-launcher.exe: {e}");
-                                return 1;
-                            }
-                        };
-                        let val = tray_startup_command(&launcher.to_string_lossy(), &exe.to_string_lossy());
-                        let result = Command::new("reg")
-                            .args(["add", reg_key, "/v", reg_name, "/t", "REG_SZ", "/d", &val, "/f"])
-                            .status();
-                        if !result.is_ok_and(|s| s.success()) {
-                            eprintln!("Не удалось включить автозапуск иконки в трее");
+                if !matches!(as_sub, "on" | "off" | "status") {
+                    eprintln!("Использование: vpn tray autostart <on|off|status>");
+                    return 1;
+                }
+                let mut cmd = hidden("powershell.exe");
+                if as_sub == "on" {
+                    match install_launcher(paths) {
+                        Ok(path) => { cmd.env("MIHOMO_LAUNCHER", path); }
+                        Err(e) => {
+                            eprintln!("Не удалось установить vpn-launcher.exe: {e}");
                             return 1;
                         }
-                        println!("Автозапуск иконки в трее включён");
-                        0
-                    }
-                    "off" => {
-                        let result = Command::new("reg")
-                            .args(["delete", reg_key, "/v", reg_name, "/f"])
-                            .stderr(Stdio::null())
-                            .status();
-                        if !result.is_ok_and(|s| s.success()) && Command::new("reg")
-                            .args(["query", reg_key, "/v", reg_name])
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status()
-                            .is_ok_and(|s| s.success())
-                        {
-                            eprintln!("Не удалось выключить автозапуск иконки в трее");
-                            return 1;
-                        }
-                        println!("Автозапуск иконки в трее выключен");
-                        0
-                    }
-                    "status" => {
-                        let ok = Command::new("reg")
-                            .args(["query", reg_key, "/v", reg_name])
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status()
-                            .map(|s| s.success())
-                            .unwrap_or(false);
-                        println!("Автозапуск трея: {}", if ok { "включён" } else { "выключен" });
-                        0
-                    }
-                    _ => {
-                        eprintln!("Использование: vpn tray autostart <on|off|status>");
-                        1
                     }
                 }
+                let script = concat!(
+                    include_str!("../../windows/tray-startup.ps1"),
+                    "\nSet-TrayStartup $env:MIHOMO_ACTION $env:MIHOMO_LAUNCHER $env:MIHOMO_CLIENT"
+                );
+                let output = cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
+                    .env("MIHOMO_CLIENT", exe)
+                    .env("MIHOMO_ACTION", as_sub)
+                    .stderr(Stdio::inherit())
+                    .output();
+                let Ok(result) = output else {
+                    eprintln!("Не удалось запустить PowerShell");
+                    return 1;
+                };
+                if !result.status.success() {
+                    return 1;
+                }
+                let on = as_sub == "on" || String::from_utf8_lossy(&result.stdout).trim() == "on";
+                println!("Автозапуск трея: {}", if on { "включён" } else { "выключен" });
+                0
             }
 
             #[cfg(all(target_os = "linux", feature = "linux-tray"))]
@@ -308,17 +280,10 @@ pub fn cmd_tray(paths: &Paths, args: &[String]) -> i32 {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
-    #[test]
-    fn hidden_tray_startup_quotes_path() {
-        let cmd = tray_startup_command(r"C:\Мой VPN\vpn-launcher.exe", r"C:\O'Brien & Co\vpn.exe");
-        assert_eq!(cmd, r#""C:\Мой VPN\vpn-launcher.exe" tray "C:\O'Brien & Co\vpn.exe""#);
-    }
-
-    #[cfg(windows)]
     #[test]
     fn embedded_launcher_uses_gui_subsystem() {
         let temp = crate::paths::PrivateDir::new(&env::temp_dir()).unwrap();

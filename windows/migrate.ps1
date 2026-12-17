@@ -1,16 +1,8 @@
-# Embedded in vpn.exe. Change only existing actions, preserving triggers and principals.
+# Embedded in vpn.exe. Migrate enabled startup entries and retain custom VPN delays.
 $ErrorActionPreference = 'Stop'
 $launcher = $env:MIHOMO_LAUNCHER
 $client = $env:MIHOMO_CLIENT
-$run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-$name = 'mihomo-lite-tray'
-if (Test-Path -LiteralPath $run) {
-    $old = (Get-ItemProperty -LiteralPath $run).$name
-    $value = '"{0}" tray "{1}"' -f $launcher, $client
-    if ($old -and $old -ne $value) {
-        Set-ItemProperty -LiteralPath $run -Name $name -Value $value
-    }
-}
+Set-TrayStartup 'migrate' $launcher $client
 
 $tasks = Get-ScheduledTask -TaskPath '\' | Where-Object { $_.TaskName -in 'mihomo-lite-autoupdate','mihomo-lite-autostart' }
 foreach ($task in $tasks) {
@@ -27,7 +19,8 @@ foreach ($task in $tasks) {
 
     $dir = $env:MIHOMO_CONFIG_DIR
     $core = $env:MIHOMO_CORE
-    if ($old.Execute -eq $launcher -and $old.Arguments -eq ('core "{0}"' -f $core) -and $old.WorkingDirectory -eq $dir) {
+    $defaultDelay = $task.Triggers.Count -eq 1 -and $task.Triggers[0].CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and $task.Triggers[0].Delay -eq 'PT5S'
+    if (!$defaultDelay -and $old.Execute -eq $launcher -and $old.Arguments -eq ('core "{0}"' -f $core) -and $old.WorkingDirectory -eq $dir) {
         continue
     }
     # Only the existing highest-privilege task may need elevation.
@@ -35,7 +28,14 @@ foreach ($task in $tasks) {
         param($launcher, $core, $dir)
         $ErrorActionPreference = 'Stop'
         $action = New-ScheduledTaskAction -Execute $launcher -Argument ('core "{0}"' -f $core) -WorkingDirectory $dir
-        Set-ScheduledTask -TaskPath '\' -TaskName 'mihomo-lite-autostart' -Action $action | Out-Null
+        $task = Get-ScheduledTask -TaskPath '\' -TaskName 'mihomo-lite-autostart'
+        $params = @{ Action = $action }
+        if ($task.Triggers.Count -eq 1 -and $task.Triggers[0].CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and $task.Triggers[0].Delay -eq 'PT5S') {
+            $trigger = $task.Triggers[0]
+            $trigger.Delay = 'PT0S'
+            $params.Trigger = $trigger
+        }
+        Set-ScheduledTask -TaskPath '\' -TaskName 'mihomo-lite-autostart' @params | Out-Null
     }
     $values = @($launcher, $core, $dir) | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }
     $script = '& {' + $change.ToString() + '} ' + ($values -join ' ')

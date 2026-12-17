@@ -91,7 +91,7 @@ fn main() -> ExitCode {
     } else if mode == "login" {
         child.args(["on", "--no-update"]);
     } else if mode == "tray" {
-        child.args(["tray", "on"]);
+        child.args(["tray", "run"]);
     } else if mode == "update" {
         child.arg("update");
     } else {

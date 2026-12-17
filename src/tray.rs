@@ -23,8 +23,19 @@ pub fn run_tray(paths: &Paths) -> i32 {
         unsafe {
             FreeConsole();
         }
-        if let Err(e) = crate::windows::sync_launcher(paths, false) {
-            eprintln!("Не удалось настроить лаунчер: {e}");
+        use windows_sys::Win32::{
+            Foundation::{GetLastError, ERROR_ALREADY_EXISTS},
+            System::Threading::CreateMutexW,
+        };
+        let name: Vec<_> = "Local\\mihomo-lite-tray\0".encode_utf16().collect();
+        // SAFETY: NUL-terminated name, default security. Keep the handle until process exit.
+        unsafe {
+            if CreateMutexW(std::ptr::null(), 0, name.as_ptr()).is_null() {
+                return 1;
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                return 0;
+            }
         }
     }
     native::run(paths.clone())
@@ -73,6 +84,7 @@ mod native {
 
     #[derive(Debug, Clone, PartialEq)]
     struct TrayState {
+        checking: bool,
         cores: Option<CoreInfo>,
         core_error: Option<String>,
         process_error: Option<String>,
@@ -93,6 +105,7 @@ mod native {
     impl Default for TrayState {
         fn default() -> Self {
             Self {
+                checking: false,
                 cores: None,
                 core_error: None,
                 process_error: None,
@@ -121,6 +134,9 @@ mod native {
 
     impl TrayState {
         fn light(&self) -> &'static str {
+            if self.checking {
+                return "WAIT";
+            }
             if self.process_error.is_some()
                 || self.core_error.is_some()
                 || (self.running && (!self.api_ok || self.tun_enabled == Some(false)))
@@ -133,6 +149,9 @@ mod native {
             }
         }
         fn indicator(&self) -> (Indicator, String) {
+            if self.checking {
+                return (Indicator::Paused, "mihomo-lite: Проверка подключения…".into());
+            }
             if let Some(e) = &self.process_error {
                 return (Indicator::Paused, format!("mihomo-lite: {e}"));
             }
@@ -243,10 +262,21 @@ mod native {
     }
 
     fn fetch_state(paths: &Paths, update: &str) -> TrayState {
-        poll(paths, update, None).expect("a full poll always returns state")
+        poll(paths, update, None, None).expect("a full poll always returns state")
     }
 
-    fn poll(paths: &Paths, update: &str, previous: Option<&TrayState>) -> Option<TrayState> {
+    struct StartupTiming {
+        start: std::time::Instant,
+        process: Option<(Core, Duration)>,
+        api: Option<Duration>,
+    }
+
+    fn poll(
+        paths: &Paths,
+        update: &str,
+        previous: Option<&TrayState>,
+        mut timing: Option<&mut StartupTiming>,
+    ) -> Option<TrayState> {
         let mut st = TrayState {
             cores: Some(CoreInfo::read(paths)),
             available_update: update.to_string(),
@@ -254,7 +284,12 @@ mod native {
         };
         if let Some(info) = &st.cores {
             match core_switch::observed(paths).and_then(|process| info.running(process)) {
-                Ok(Some(_)) => st.running = true,
+                Ok(Some(core)) => {
+                    st.running = true;
+                    if let Some(t) = timing.as_deref_mut() {
+                        t.process.get_or_insert((core, t.start.elapsed()));
+                    }
+                }
                 Ok(None) => return Some(st),
                 Err(e) => {
                     st.process_error = Some(e);
@@ -265,6 +300,9 @@ mod native {
         let Some(config) = tray_get::<Mode>(paths, "/configs") else {
             return Some(st);
         };
+        if let Some(t) = timing {
+            t.api.get_or_insert(t.start.elapsed());
+        }
         let previous = {
             st.tun_enabled = config.tun.and_then(|tun| tun.enable);
             previous.filter(|old| {
@@ -443,14 +481,29 @@ mod native {
         event_loop
     }
 
+    fn startup_retry(elapsed: Duration, api_ok: bool) -> bool {
+        !api_ok && elapsed < Duration::from_secs(15)
+    }
+
+    #[test]
+    fn startup_polling_is_bounded() {
+        let initial = TrayState { checking: true, ..TrayState::default() };
+        assert_eq!(initial.light(), "WAIT");
+        assert!(initial.indicator().1.contains("Проверка"));
+        assert!(startup_retry(Duration::ZERO, false));
+        assert!(!startup_retry(Duration::ZERO, true));
+        assert!(!startup_retry(Duration::from_secs(15), false));
+    }
+
     pub fn run(paths: Paths) -> i32 {
+        let started_at = std::time::Instant::now();
         let running_client = client::RunningClient::detect();
         let event_loop = tray_loop();
         let proxy = event_loop.create_proxy();
 
         #[cfg(any(windows, target_os = "macos"))]
         appearance::load(&paths);
-        let initial_state = Arc::new(fetch_state(&paths, &cached_update(&paths)));
+        let initial_state = Arc::new(TrayState { checking: true, ..TrayState::default() });
         let mut light = initial_state.light();
         let (_, mut tooltip) = initial_state.indicator();
         let mut notice = String::new();
@@ -491,11 +544,26 @@ mod native {
             let _ = menu_proxy.send_event(UserEvent::MenuClicked(ev.id));
         }));
 
+        let icon_ms = started_at.elapsed().as_millis();
+        #[cfg(windows)]
+        {
+            let paths = paths.clone();
+            thread::spawn(move || {
+                if let Err(e) = crate::windows::sync_launcher(&paths, false) {
+                    eprintln!("Не удалось настроить лаунчер: {e}");
+                }
+            });
+        }
         let poll_paths = paths.clone();
         let poll_proxy = proxy.clone();
         let poll_state = shared_state.clone();
         thread::spawn(move || {
             let mut ticks: u64 = 0;
+            let mut warming_up = true;
+            let mut seen = StartupTiming { start: started_at, process: None, api: None };
+            let log = poll_paths.cfg_dir.join("tray-startup.log");
+            let mut timing = format!("os={} client={VERSION} icon_ms={icon_ms}\n", std::env::consts::OS);
+            let _ = std::fs::write(&log, &timing);
             loop {
                 if poll_proxy.send_event(UserEvent::RefreshClient).is_err() {
                     break;
@@ -503,11 +571,29 @@ mod native {
                 let previous = poll_state.lock().unwrap().clone();
                 let update = cached_update(&poll_paths);
                 // Reconcile delays and provider changes every fifth tick even if the selection is stable.
+                let before = (seen.process, seen.api);
                 let next = poll(
                     &poll_paths,
                     &update,
                     (ticks % 5 != 0).then_some(previous.as_ref()),
+                    Some(&mut seen),
                 );
+                let state = next.as_ref().unwrap_or(&previous);
+                let elapsed = started_at.elapsed();
+                if before.0.is_none() {
+                    if let Some((core, elapsed)) = seen.process {
+                        timing.push_str(&format!("core={} process_seen_ms={}\n", core.name(), elapsed.as_millis()));
+                    }
+                }
+                if before.1.is_none() {
+                    if let Some(elapsed) = seen.api {
+                        timing.push_str(&format!("api_seen_ms={}\n", elapsed.as_millis()));
+                    }
+                }
+                if before != (seen.process, seen.api) {
+                    let _ = std::fs::write(&log, &timing);
+                }
+                warming_up &= startup_retry(elapsed, state.api_ok);
                 if let Some(next) = next.filter(|next| next != previous.as_ref()) {
                     if poll_proxy
                         .send_event(UserEvent::Polled(previous, next))
@@ -517,7 +603,18 @@ mod native {
                     }
                 }
                 ticks = ticks.wrapping_add(1);
-                thread::sleep(Duration::from_secs(12));
+                if warming_up {
+                    // Avoid spawning PowerShell repeatedly while the API is still offline.
+                    while started_at.elapsed() < Duration::from_secs(15) {
+                        thread::sleep(Duration::from_millis(500));
+                        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 9090));
+                        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+                            break;
+                        }
+                    }
+                } else {
+                    thread::sleep(Duration::from_secs(12));
+                }
             }
         });
 

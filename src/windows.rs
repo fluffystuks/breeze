@@ -45,7 +45,7 @@ pub fn sync_launcher(paths: &Paths, force: bool) -> io::Result<()> {
         crate::core::Core::MeowZ => paths.cfg_dir.join("meowz"),
         crate::core::Core::Mihomo => paths.cfg_dir.clone(),
     };
-    let script = include_str!("../windows/migrate.ps1");
+    let script = concat!(include_str!("../windows/tray-startup.ps1"), "\n", include_str!("../windows/migrate.ps1"));
     let encoded = base64::engine::general_purpose::STANDARD
         .encode(script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
     let status = hidden("powershell.exe")
