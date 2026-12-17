@@ -21,6 +21,15 @@ static void drawLamp(CGFloat cy,unsigned lamp) {
 }
 
 static NSFont *brandFont(CGFloat size) {
-    return [NSFont fontWithName:@"Georgia-BoldItalic" size:size] ?:
-        [NSFont fontWithName:@"TimesNewRomanPS-BoldItalicMT" size:size] ?: [NSFont boldSystemFontOfSize:size];
+    return [NSFont fontWithName:@"AvenirNext-Bold" size:size] ?: [NSFont boldSystemFontOfSize:size];
+}
+
+static NSFont *tweedText(CGFloat size) {
+    return [NSFont fontWithName:@"AvenirNext-Medium" size:size] ?:
+        [NSFont systemFontOfSize:size weight:NSFontWeightMedium];
+}
+
+static NSFont *tweedStatus(void) {
+    return [NSFont fontWithName:@"Menlo-Regular" size:11] ?:
+        [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
 }

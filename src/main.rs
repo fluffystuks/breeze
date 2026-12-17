@@ -198,9 +198,6 @@ fn main() {
         "autostart" => cmd_autostart(&paths, args.get(1).map(|s| s.as_str()).unwrap_or("")),
         "autoupdate" => cmd_autoupdate(&paths, &args[1..]),
         "update-check" => cmd_update_check(&paths, args.get(1).map(|s| s.as_str()).unwrap_or("")),
-        "tray" if args.get(1).map(String::as_str) == Some("mode") => {
-            crate::system::cmd_tray_mode(&paths, &args[2..])
-        }
         "tray" => cmd_tray(&paths, &args[1..]),
         "upgrade" => cmd_upgrade(&paths, &args[1..]),
         #[cfg(windows)]

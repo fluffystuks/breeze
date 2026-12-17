@@ -187,23 +187,18 @@ unsafe fn render(hwnd: HWND, t: &Toast, dpi: u32, lamp: u32) -> (HBITMAP, i32, i
             name,
         )
     };
-    let brand = if !tweed() {
-        face(w!("Segoe UI"), 12, 600, 0)
+    let family = if tweed() {
+        super::super::tweed_win::text_family()
     } else {
-        let brand = face(w!("Georgia"), 17, 700, 1);
-        let old = SelectObject(dc, brand);
-        let mut family = [0u16; 64];
-        GetTextFaceW(dc, 64, family.as_mut_ptr());
-        SelectObject(dc, old);
-        if String::from_utf16_lossy(&family).starts_with("Georgia") {
-            brand
-        } else {
-            DeleteObject(brand);
-            face(w!("Times New Roman"), 17, 700, 1)
-        }
+        w!("Segoe UI")
     };
-    let main = face(w!("Segoe UI"), if tweed() { 15 } else { 14 }, 500, 0);
-    let small = face(w!("Segoe UI"), 12, 400, 0);
+    let brand = if tweed() {
+        face(family, 17, 700, 0)
+    } else {
+        face(family, 12, 600, 0)
+    };
+    let main = face(family, if tweed() { 15 } else { 14 }, 500, 0);
+    let small = face(family, 12, if tweed() { 500 } else { 400 }, 0);
     let mono = face(w!("Consolas"), 11, 400, 0);
     let (_, ink) = t.colors();
     let (bg, border, primary, secondary) = if tweed() {
@@ -230,7 +225,7 @@ unsafe fn render(hwnd: HWND, t: &Toast, dpi: u32, lamp: u32) -> (HBITMAP, i32, i
     } else {
         vec![]
     };
-    let diameter = if tweed() { 12 } else { 30 };
+    let diameter = 30;
     let block = lines.iter().map(|r| r.height + px(3)).sum::<i32>() - px(3);
     let (width, height) = (
         px(350),
@@ -346,7 +341,7 @@ pub(super) fn show(t: &Toast, frame: Frame) {
         let margin = (20 * dpi as i32 + 48) / 96;
         let x = work.right - w - margin;
         let y = work.bottom - h - margin;
-        let d = ((if tweed() { 12 } else { 30 }) * dpi as i32 + 48) / 96;
+        let d = (30 * dpi as i32 + 48) / 96;
         let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
         if SetWindowRgn(hwnd, region, 0) == 0 {
             DeleteObject(region);

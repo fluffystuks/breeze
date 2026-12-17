@@ -23,6 +23,32 @@ static void capture(NSView *view, NSString *dir, NSString *name) {
 }
 
 static void ignoreInput(int input) { (void)input; }
+static unsigned trayAppearanceChanges;
+static void trayAppearanceChangedForTest(void) { trayAppearanceChanges++; }
+
+static void checkTrayAppearance(void) {
+    NSAppearance *original = NSApp.appearance;
+    NSAppearance *light = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    NSAppearance *dark = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    NSApp.appearance = dark;
+
+    NSStatusItem *item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+    item.button.appearance = light;
+    ml_tray_watch_appearance((__bridge const void *)item, trayAppearanceChangedForTest);
+    NSCAssert(!ml_tray_dark_appearance(), @"The light button must override the dark application");
+    NSCAssert(trayAppearanceChanges == 1, @"Refresh the icon when observation starts");
+
+    item.button.appearance = dark;
+    NSCAssert(ml_tray_dark_appearance(), @"Use the button's new appearance");
+    NSCAssert(trayAppearanceChanges == 2, @"Refresh the icon after an appearance change");
+
+    ml_tray_stop_watching_appearance();
+    item.button.appearance = light;
+    NSCAssert(trayAppearanceChanges == 2, @"Stop refreshing after removing the observer");
+    [NSStatusBar.systemStatusBar removeStatusItem:item];
+    NSApp.appearance = original;
+}
+
 static NSString *selected;
 static void action(const char *key) { selected = @(key); }
 static void key(unsigned short code) {
@@ -36,6 +62,7 @@ int main(int argc, char **argv) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         [NSApp finishLaunching];
+        checkTrayAppearance();
         NSString *out = argc > 1 ? @(argv[1]) : nil;
         for (int i=0; out && i<3; i++) {
             NSApp.appearance = [NSAppearance appearanceNamed:i==0?NSAppearanceNameAqua:NSAppearanceNameDarkAqua];
@@ -55,7 +82,7 @@ int main(int argc, char **argv) {
             row(@"",@"Сменить сервер",@"",servers),
             row(@"",@"Режим",@"По правилам",@[row(@"mode:rule",@"По правилам",@"",@[])]),sep,
             row(@"ui",@"Открыть zashboard",@"",@[]),row(@"update_sub",@"Обновить подписку",@"",@[]),
-            row(@"",@"Настройки",@"",@[row(@"",@"Оформление",@"",@[])]),sep,
+            row(@"",@"Настройки",@"",@[row(@"",@"Интерфейс трея",@"",@[])]),sep,
             row(@"quit",@"Закрыть трей",@"",@[])
         ];
         invoke = action;

@@ -51,33 +51,39 @@ static void label(NSAttributedString *s, CGFloat x, CGFloat y, CGFloat width) {
         drawLamp(33,on?0x7CAC65:err?0xB44E39:wait?0xCC9547:0x524E42);
         [NSGraphicsContext restoreGraphicsState];
         label(line(@"mihomo-lite",brandFont(20),0xDEC59B,-.7),49,12,168);
-        label(line(title,[NSFont systemFontOfSize:12],0xB6AA90,0),49,39,171);
-        NSAttributedString *code=line(value,[NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular],
+        label(line(title,tweedText(12),0xB6AA90,0),49,39,171);
+        NSAttributedString *code=line(value,tweedStatus(),
             on?0x9ABA7A:err?0xD47C66:wait?0xDBB276:0xA19884,1);
         [code drawAtPoint:NSMakePoint(261-code.size.width,26)];
         return;
     }
-    if (self.hot || self.highlighted) fillBox(self.bounds,4,self.highlighted?0x514733:0x403B2E);
+    if (self.hot || self.highlighted) fillBox(self.bounds,7,self.highlighted?0x514733:0x403B2E);
     BOOL checked=[row[@"checked"] boolValue];
     CGFloat end=261;
     if ([key isEqual:@"vpn_on"] || [key isEqual:@"vpn_off"]) {
         fillBox(NSMakeRect(232,9,29,15),3,0x6B604C);
         fillBox(NSMakeRect(233,10,27,13),2,0x1B1A15);
-        fillBox(NSMakeRect(checked?248:235,12,10,9),1,checked?0x9ABA7A:0x887E69);
+        fillBox(NSMakeRect(checked?248:235,12,10,9),1,[value isEqual:@"WAIT"]?0xCC9547:checked?0x9ABA7A:0x887E69);
         end=226;
     } else if ([row[@"children"] count]) {
         label(line(@"›",[NSFont systemFontOfSize:19],0xB6AA90,0),252,4,12);
         end=242;
         if (value.length) {
-            NSAttributedString *detail=line(value,[NSFont systemFontOfSize:12],0xB6AA90,0);
+            NSAttributedString *detail=line(value,tweedText(12),0xB6AA90,0);
             end-=MIN(125,detail.size.width);
             label(detail,end,9,126); end-=6;
         }
     } else if (checked || [key isEqual:@"ui"]) {
-        label(line(checked?@"✓":@"↗",[NSFont systemFontOfSize:13],checked?0x9ABA7A:0xB6AA90,0),247,8,16);
+        label(line(checked?@"✓":@"↗",[NSFont systemFontOfSize:13],checked?0x9ABA7A:0xB6AA90,0),247,NSMidY(self.bounds)-8,16);
         end=241;
     }
-    label(line(title,[NSFont systemFontOfSize:13.5],!self.enabled?0x9E9178:[key isEqual:@"quit"]?0xC3B69C:0xEEE0BF,0),11,8,end-11);
+    if ([key isEqual:@"toggle_autocheck"]) {
+        [line(title,tweedText(13.5),self.enabled?0xEEE0BF:0x9E9178,0)
+            drawWithRect:NSMakeRect(11,7,226,42)
+            options:NSStringDrawingUsesLineFragmentOrigin|NSStringDrawingTruncatesLastVisibleLine];
+        return;
+    }
+    label(line(title,tweedText(13.5),!self.enabled?0x9E9178:[key isEqual:@"quit"]?0xC3B69C:0xEEE0BF,0),11,8,end-11);
 }
 @end
 
@@ -88,8 +94,8 @@ static void label(NSAttributedString *s, CGFloat x, CGFloat y, CGFloat width) {
 @interface MLBorder : NSView @end
 @implementation MLBorder
 - (void)drawRect:(NSRect)dirty {
-    fillBox(self.bounds,8,0x7A6950);
-    fillBox(NSInsetRect(self.bounds,1,1),7,0x26241E);
+    fillBox(self.bounds,15,0x7A6950);
+    fillBox(NSInsetRect(self.bounds,1,1),14,0x26241E);
 }
 @end
 
@@ -145,7 +151,8 @@ static void label(NSAttributedString *s, CGFloat x, CGFloat y, CGFloat width) {
     NSArray *children=row.entry[@"children"];
     if (!children.count) {
         NSString *key=row.entry[@"id"];
-        ml_close_tweed(); invoke(key.UTF8String); return;
+        if (![key isEqual:@"vpn_on"]) ml_close_tweed();
+        invoke(key.UTF8String); return;
     }
     [self select:row];
     if (self.child) return;
@@ -160,7 +167,7 @@ static void label(NSAttributedString *s, CGFloat x, CGFloat y, CGFloat width) {
     CGFloat y=0;
     for (NSDictionary *entry in rows) {
         NSString *key=entry[@"id"];
-        CGFloat h=[key isEqual:@"hdr"]?66:[key isEqual:@"separator"]?11:33;
+        CGFloat h=[key isEqual:@"hdr"]?66:[key isEqual:@"separator"]?11:[key isEqual:@"toggle_autocheck"]?50:33;
         MLRow *r=[[MLRow alloc] initWithFrame:NSMakeRect(0,y,272,h)];
         r.entry=entry; r.bordered=NO; r.enabled=[entry[@"enabled"] boolValue];
         r.title=entry[@"title"]; if (r.title.length>24) r.toolTip=r.title;
@@ -199,6 +206,20 @@ void ml_close_tweed(void) {
     MLMenu *old=rootMenu; rootMenu=nil;
     [old discardChild]; [old close];
 }
+bool ml_tweed_visible(void) { return rootMenu.visible; }
+
+void ml_refresh_tweed(const char *json) {
+    if (!rootMenu.visible) return;
+    NSArray *rows=[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:strlen(json)] options:0 error:nil];
+    NSRect frame=rootMenu.frame;
+    NSRect anchor=NSMakeRect(NSMidX(frame),NSMaxY(frame)+3,0,0);
+    MLMenu *old=rootMenu;
+    rootMenu=[[MLMenu alloc] initRows:rows anchor:anchor work:old.work submenu:NO];
+    [old discardChild];
+    [rootMenu makeKeyAndOrderFront:nil];
+    [old close];
+}
+
 void ml_tweed(const char *json, void (*action)(const char *)) {
     if (rootMenu) { ml_close_tweed(); return; }
     invoke=action;
@@ -209,10 +230,50 @@ void ml_tweed(const char *json, void (*action)(const char *)) {
     outside=[NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown|NSEventMaskRightMouseDown|NSEventMaskOtherMouseDown
         handler:^(NSEvent *e){ (void)e; ml_close_tweed(); }];
 }
-#import <AppKit/AppKit.h>
+static NSStatusBarButton *trayButton;
+
+static bool darkAppearance(NSAppearance *appearance) {
+    NSAppearanceName match = [appearance
+        bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
+    return [match isEqualToString:NSAppearanceNameDarkAqua];
+}
 
 bool ml_tray_dark_appearance(void) {
-    NSAppearanceName appearance = [NSApp.effectiveAppearance
-        bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
-    return [appearance isEqualToString:NSAppearanceNameDarkAqua];
+    return darkAppearance(trayButton.effectiveAppearance ?: NSApp.effectiveAppearance);
+}
+
+@interface MLTrayAppearanceObserver : NSObject
+@end
+
+static MLTrayAppearanceObserver *trayAppearanceObserver;
+static void (*trayAppearanceChanged)(void);
+static bool lastTrayDarkAppearance;
+
+@implementation MLTrayAppearanceObserver
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
+                       change:(NSDictionary *)change context:(void *)context {
+    bool dark = ml_tray_dark_appearance();
+    if (dark != lastTrayDarkAppearance) {
+        lastTrayDarkAppearance = dark;
+        trayAppearanceChanged();
+    }
+}
+@end
+
+void ml_tray_watch_appearance(const void *statusItem, void (*changed)(void)) {
+    trayButton = ((__bridge NSStatusItem *)statusItem).button;
+    if (!trayButton) return;
+    trayAppearanceChanged = changed;
+    lastTrayDarkAppearance = ml_tray_dark_appearance();
+    trayAppearanceObserver = [MLTrayAppearanceObserver new];
+    [trayButton addObserver:trayAppearanceObserver forKeyPath:@"effectiveAppearance" options:0 context:NULL];
+    changed();
+}
+
+void ml_tray_stop_watching_appearance(void) {
+    if (!trayAppearanceObserver) return;
+    [trayButton removeObserver:trayAppearanceObserver forKeyPath:@"effectiveAppearance"];
+    trayAppearanceObserver = nil;
+    trayButton = nil;
+    trayAppearanceChanged = NULL;
 }

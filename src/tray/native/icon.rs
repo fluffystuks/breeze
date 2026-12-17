@@ -99,6 +99,48 @@ fn pilot_states() {
     assert_eq!(at("ON", 0.), [58, 235, 135]);
 }
 
+#[cfg(target_os = "macos")]
+thread_local! {
+    static THEME_EVENTS: std::cell::OnceCell<tao::event_loop::EventLoopProxy<super::UserEvent>> =
+        const { std::cell::OnceCell::new() };
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn watch_theme(
+    tray: &tray_icon::TrayIcon,
+    proxy: tao::event_loop::EventLoopProxy<super::UserEvent>,
+) {
+    extern "C" {
+        fn ml_tray_watch_appearance(
+            status_item: *const std::ffi::c_void,
+            changed: extern "C" fn(),
+        );
+    }
+
+    extern "C" fn changed() {
+        THEME_EVENTS.with(|slot| {
+            if let Some(proxy) = slot.get() {
+                let _ = proxy.send_event(super::UserEvent::ThemeChanged);
+            }
+        });
+    }
+
+    if let Some(item) = tray.ns_status_item() {
+        THEME_EVENTS.with(|slot| {
+            let _ = slot.set(proxy);
+        });
+        unsafe { ml_tray_watch_appearance(std::ptr::from_ref(&*item).cast(), changed) };
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn stop_watching_theme() {
+    extern "C" {
+        fn ml_tray_stop_watching_appearance();
+    }
+    unsafe { ml_tray_stop_watching_appearance() };
+}
+
 // Register on the existing tray-icon HWND. No polling, extra window or worker.
 #[cfg(windows)]
 pub(super) fn watch_theme(proxy: tao::event_loop::EventLoopProxy<super::UserEvent>) {

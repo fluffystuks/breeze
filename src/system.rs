@@ -7,7 +7,7 @@ mod upgrade;
 
 pub use autoupdate::cmd_autoupdate;
 pub use diagnostics::{cmd_doctor, cmd_status, mihomo_ram_mb};
-pub use tray_process::{cmd_tray, cmd_tray_mode};
+pub use tray_process::cmd_tray;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) use tray_process::{set_tray_mode, tray_mode};
 #[cfg(any(not(target_os = "linux"), feature = "linux-tray"))]
@@ -75,7 +75,7 @@ pub fn show_help() {
   autoupdate [on [часы]|часы|off|status]
                                       Обновлять подписку каждые 1–{max_hours} ч. (по умолчанию 2 ч.)
   update-check [on|off|status]         Автопроверка обновлений клиента при запуске VPN
-  tray mode [graphical|lite]           Интерфейс трея (macOS, Windows)
+  tray mode [native|tweed]             Интерфейс трея (macOS, Windows)
   tray [on|off|status|autostart]       Иконка в системном трее / Menu Bar
   upgrade [client|core]                Обновить клиент или ядро
   upgrade meowz                        Установить официальный MeowZ 1.4.1

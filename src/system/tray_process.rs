@@ -91,33 +91,31 @@ pub(super) fn spawn_tray_at(exe: &Path) -> io::Result<()> {
 
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn tray_mode(paths: &Paths) -> io::Result<&'static str> {
-    match std::fs::read_to_string(paths.cfg_dir.join("tray-mode.txt")) {
-        Ok(value) => match value.trim() {
-            "lite" => Ok("lite"),
-            "graphical" => Ok("graphical"),
-            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "Некорректный tray-mode.txt")),
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok("graphical"),
+    match std::fs::read_to_string(paths.cfg_dir.join("appearance.txt")) {
+        Ok(value) if value.trim() == "tweed" => Ok("tweed"),
+        Ok(_) => Ok("native"),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok("native"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok("native"),
         Err(e) => Err(e),
     }
 }
 
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn set_tray_mode(paths: &Paths, mode: &str) -> io::Result<()> {
-    if !matches!(mode, "graphical" | "lite") {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "vpn tray mode [graphical|lite]"));
+    if !matches!(mode, "native" | "tweed") {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "vpn tray mode [native|tweed]"));
     }
-    crate::paths::write_utf8_file(&paths.cfg_dir.join("tray-mode.txt"), mode)
+    crate::paths::write_utf8_file(&paths.cfg_dir.join("appearance.txt"), mode)
 }
 
-pub fn cmd_tray_mode(paths: &Paths, args: &[String]) -> i32 {
+fn cmd_tray_mode(paths: &Paths, args: &[String]) -> i32 {
     #[cfg(any(windows, target_os = "macos"))]
     {
         let result = match args {
             [] => tray_mode(paths),
             [mode] => set_tray_mode(paths, mode).map(|_| mode.as_str()),
             _ => {
-                eprintln!("vpn tray mode [graphical|lite]");
+                eprintln!("vpn tray mode [native|tweed]");
                 return 1;
             }
         };
@@ -147,6 +145,7 @@ pub fn cmd_tray(paths: &Paths, args: &[String]) -> i32 {
         return crate::tray::run_tray(paths);
     }
     match sub {
+        "mode" => cmd_tray_mode(paths, &args[1..]),
         "run" => crate::tray::run_tray(paths),
         "on" => {
             if is_tray_running() {

@@ -36,7 +36,7 @@ _vpn_zsh_complete() {{
   elif [ "$CURRENT" -eq 4 ] && [ "${{words[2]}}" = "autoupdate" ] && [ "${{words[3]}}" = "on" ]; then
     compadd {hours}
   elif [ "$CURRENT" -eq 4 ] && [ "${{words[2]}}" = "tray" ] && [ "${{words[3]}}" = "mode" ]; then
-    compadd graphical lite
+    compadd native tweed
   elif [ "$CURRENT" -eq 4 ] && [ "${{words[2]}}" = "tray" ] && [ "${{words[3]}}" = "autostart" ]; then
     compadd -a toggles
   fi
@@ -73,7 +73,7 @@ fi"#
   elif [ "$COMP_CWORD" -eq 3 ] && [ "${{COMP_WORDS[1]}}" = "autoupdate" ] && [ "${{COMP_WORDS[2]}}" = "on" ]; then
     COMPREPLY=($(compgen -W "{hours}" -- "$cur"))
   elif [ "$COMP_CWORD" -eq 3 ] && [ "${{COMP_WORDS[1]}}" = "tray" ] && [ "${{COMP_WORDS[2]}}" = "mode" ]; then
-    COMPREPLY=($(compgen -W "graphical lite" -- "$cur"))
+    COMPREPLY=($(compgen -W "native tweed" -- "$cur"))
   elif [ "$COMP_CWORD" -eq 3 ] && [ "${{COMP_WORDS[1]}}" = "tray" ] && [ "${{COMP_WORDS[2]}}" = "autostart" ]; then
     COMPREPLY=($(compgen -W "on off status" -- "$cur"))
   fi
@@ -116,7 +116,7 @@ complete -F _vpn_bash_complete vpn"#
     }} elseif ($tokens[1] -eq "autoupdate" -and $tokens[2] -eq "on") {{
       $list = "{hours}".Split(" ")
     }} elseif ($tokens[1] -eq "tray" -and $tokens[2] -eq "mode") {{
-      $list = @("graphical","lite")
+      $list = @("native","tweed")
     }} elseif ($tokens[1] -eq "tray" -and $tokens[2] -eq "autostart") {{
       $list = @("on","off","status")
     }}

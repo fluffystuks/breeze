@@ -1,4 +1,5 @@
-use super::{Paths, TrayState};
+#[cfg(any(windows, target_os = "macos"))]
+use super::Paths;
 use std::cell::{Cell, RefCell};
 use tray_icon::menu::{Menu, MenuItemKind};
 
@@ -18,31 +19,37 @@ thread_local! {
 pub(super) fn tweed() -> bool {
     CURRENT.get() == Tweed
 }
+#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn load(paths: &Paths) {
-    let value = std::fs::read_to_string(paths.cfg_dir.join("appearance.txt")).unwrap_or_default();
-    CURRENT.set(if value.trim() == "tweed" {
-        Tweed
-    } else {
-        Native
-    });
+    if let Ok(value) = crate::system::tray_mode(paths) {
+        CURRENT.set(if value == "tweed" { Tweed } else { Native });
+    }
 }
+#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn save(paths: &Paths, value: &str) -> std::io::Result<()> {
-    let theme = if value == "tweed" { Tweed } else { Native };
-    crate::paths::write_utf8_file(
-        &paths.cfg_dir.join("appearance.txt"),
-        if theme == Tweed { "tweed" } else { "native" },
-    )?;
-    CURRENT.set(theme);
+    crate::system::set_tray_mode(paths, value)?;
+    CURRENT.set(if value == "tweed" { Tweed } else { Native });
     Ok(())
 }
 
 // Keep the same menu tree for both presenters. Only flatten it when opening Tweed.
-pub(super) fn present(menu: Menu, st: &TrayState) -> Option<Box<dyn tray_icon::menu::ContextMenu>> {
+pub(super) fn present(
+    menu: Menu,
+    light: &'static str,
+) -> Option<Box<dyn tray_icon::menu::ContextMenu>> {
     if tweed() {
-        MODEL.with(|m| *m.borrow_mut() = Some((menu, st.light())));
+        let previous = MODEL.with(|m| m.replace(Some((menu, light))));
+        if let Some((_, old)) = previous {
+            refresh_transition(old, light);
+        }
         None
     } else {
-        MODEL.with(|m| m.borrow_mut().take());
+        if MODEL.with(|m| m.borrow_mut().take()).is_some() {
+            #[cfg(target_os = "macos")]
+            super::panel::close();
+            #[cfg(windows)]
+            super::tweed_win::close();
+        }
         Some(Box::new(menu))
     }
 }
@@ -94,12 +101,26 @@ fn rows(items: Vec<MenuItemKind>) -> Vec<Row> {
         })
         .collect()
 }
+// Refresh only a visible popup when entering or leaving the pending state.
+fn refresh_transition(old: &str, new: &str) {
+    if (old == "WAIT") == (new == "WAIT") {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    super::panel::refresh_tweed();
+    #[cfg(windows)]
+    super::tweed_win::refresh();
+}
+
 pub(super) fn set_light(light: &'static str) {
-    MODEL.with(|m| {
-        if let Some((_, status)) = m.borrow_mut().as_mut() {
-            *status = light;
-        }
+    let previous = MODEL.with(|m| {
+        m.borrow_mut()
+            .as_mut()
+            .map(|(_, status)| std::mem::replace(status, light))
     });
+    if let Some(old) = previous {
+        refresh_transition(old, light);
+    }
 }
 pub(super) fn snapshot() -> Option<Vec<Row>> {
     MODEL.with(|m| {
@@ -107,6 +128,17 @@ pub(super) fn snapshot() -> Option<Vec<Row>> {
         let (menu, status) = model.as_ref()?;
         let mut list = rows(menu.items());
         list.first_mut()?.value = status.to_string();
+        if *status == "WAIT" {
+            list[0].title = "Подключение…".into();
+            if let Some(toggle) = list
+                .iter_mut()
+                .find(|r| matches!(r.id.as_str(), "vpn_on" | "vpn_off"))
+            {
+                toggle.value = "WAIT".into();
+                toggle.checked = true;
+                toggle.enabled = false;
+            }
+        }
         list.insert(
             1,
             Row {
@@ -123,6 +155,7 @@ pub(super) fn snapshot() -> Option<Vec<Row>> {
         Some(list)
     })
 }
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn appearance_round_trip() {
     let dir = crate::paths::PrivateDir::new(&std::env::temp_dir()).unwrap();

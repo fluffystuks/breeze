@@ -52,7 +52,7 @@ static void (*sendInput)(int);
 }
 - (CGFloat)layoutHeight { return [self layoutLines:NO]; }
 - (void)drawRect:(NSRect)dirty {
-    CGFloat radius=self.tweed?5.5:14.5;
+    CGFloat radius=14.5; // 15 pt outside the centred 1 pt stroke.
     NSBezierPath *box = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,.5,.5)
                                                         xRadius:radius yRadius:radius];
     [color(self.tweed?0x26241E:self.dark?0x252526:0xF7F6F3) setFill]; [box fill];
@@ -103,10 +103,10 @@ static CGFloat configureToast(MLToastView *view, const char *title, const char *
     NSFont *brand = brandFont(17);
     NSMutableArray *lines = [NSMutableArray arrayWithObjects:
         line(@"mihomo-lite",brand,0xDEC59B,-.7),
-        line(@(title),[NSFont systemFontOfSize:15 weight:NSFontWeightMedium],0xEEE0BF,-.2),nil];
-    if (*detail) [lines addObject:line(@(detail),[NSFont systemFontOfSize:12],0xB6AA90,0)];
+        line(@(title),tweedText(15),0xEEE0BF,-.2),nil];
+    if (*detail) [lines addObject:line(@(detail),tweedText(12),0xB6AA90,0)];
     view.lines = lines;
-    view.status = line(@(status),[NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular],ink,1);
+    view.status = line(@(status),tweedStatus(),ink,1);
     return MAX(84,[view layoutHeight]+30);
 }
 

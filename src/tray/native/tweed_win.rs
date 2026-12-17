@@ -23,6 +23,41 @@ use windows_sys::{
     },
 };
 
+// Shared by the menu and toast. Resolve the optional local font once, on demand.
+pub(super) fn text_family() -> *const u16 {
+    static AVENIR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    unsafe extern "system" fn found(
+        _: *const LOGFONTW,
+        _: *const TEXTMETRICW,
+        _: u32,
+        data: LPARAM,
+    ) -> i32 {
+        *(data as *mut bool) = true;
+        0
+    }
+    let available = AVENIR.get_or_init(|| unsafe {
+        let dc = GetDC(null_mut());
+        if dc.is_null() {
+            return false;
+        }
+        let mut present = false;
+        // EnumFontFamiliesW calls the callback synchronously.
+        EnumFontFamiliesW(
+            dc,
+            w!("Avenir Next"),
+            Some(found),
+            (&mut present as *mut bool) as LPARAM,
+        );
+        ReleaseDC(null_mut(), dc);
+        present
+    });
+    if *available {
+        w!("Avenir Next")
+    } else {
+        w!("Segoe UI")
+    }
+}
+
 thread_local! {
     static ANCHOR:Cell<Option<RECT>>=const {Cell::new(None)};
     static DISMISSED:Cell<Option<std::time::Instant>>=const {Cell::new(None)};
@@ -76,6 +111,43 @@ pub(super) fn close() {
         }
     }
 }
+pub(super) fn listen(proxy: EventLoopProxy<UserEvent>) {
+    use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
+    TrayIconEvent::set_event_handler(Some(move |event| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left | MouseButton::Right,
+            button_state: MouseButtonState::Up,
+            position,
+            rect,
+            ..
+        } = event
+        {
+            if super::appearance::tweed() {
+                let _ = proxy.send_event(UserEvent::TweedClick(
+                    rect,
+                    position.x as i32,
+                    position.y as i32,
+                ));
+            }
+        }
+    }));
+}
+
+pub(super) fn refresh() {
+    unsafe {
+        let (Some(old), Some(anchor)) = (get(ROOT.get()), ANCHOR.get()) else {
+            return;
+        };
+        if let Some(rows) = super::appearance::snapshot() {
+            // Create the replacement before retiring the old menu to retain focus.
+            let next = Popup::create(rows, anchor, null_mut(), old.proxy.clone());
+            if !next.is_null() {
+                DestroyWindow(old.hwnd);
+            }
+        }
+    }
+}
+
 pub(super) fn open(
     rows: Vec<Row>,
     rect: tray_icon::Rect,
@@ -124,6 +196,7 @@ fn height(row: &Row) -> i32 {
     match row.id.as_str() {
         "hdr" => 66,
         "separator" => 11,
+        "toggle_autocheck" => 50,
         _ => 33,
     }
 }
@@ -194,7 +267,7 @@ impl Popup {
         if hwnd.is_null() {
             return hwnd;
         }
-        let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, px(16), px(16));
+        let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, px(30), px(30));
         if SetWindowRgn(hwnd, region, 0) == 0 {
             DeleteObject(region);
         }
@@ -237,9 +310,9 @@ impl Popup {
             )
         };
         let fonts = [
-            face(w!("Segoe UI"), 13.5, 400, 0),
-            face(w!("Georgia"), 20., 700, 1),
-            face(w!("Segoe UI"), 12., 400, 0),
+            face(text_family(), 13.5, 500, 0),
+            face(text_family(), 20., 700, 0),
+            face(text_family(), 12., 500, 0),
             face(w!("Consolas"), 11., 400, 0),
             face(w!("Segoe UI"), 19., 400, 0),
         ];
@@ -324,7 +397,9 @@ impl Popup {
         let row = &self.rows[i];
         if row.children.is_empty() {
             if execute {
-                close();
+                if row.id != "vpn_on" {
+                    close();
+                }
                 let _ = self
                     .proxy
                     .send_event(UserEvent::MenuClicked(MenuId(row.id.clone())));
@@ -403,8 +478,8 @@ impl Popup {
                 0,
                 0,
                 272,
-                33,
-                4,
+                height(row),
+                7,
                 if self.pressed.get() {
                     0x514733
                 } else {
@@ -442,7 +517,13 @@ impl Popup {
                         10,
                         9,
                         1,
-                        if row.checked { 0x9ABA7A } else { 0x887E69 },
+                        if row.value == "WAIT" {
+                            0xCC9547
+                        } else if row.checked {
+                            0x9ABA7A
+                        } else {
+                            0x887E69
+                        },
                     );
                     end = 225;
                 } else if !row.children.is_empty() {
@@ -460,27 +541,46 @@ impl Popup {
                         242,
                         0,
                         261,
-                        33,
+                        height(row),
                         true,
                     );
                     end = 237;
                 }
-                label(
-                    &row.title,
-                    0,
-                    if !row.enabled {
-                        0x9E9178
-                    } else if row.id == "quit" {
-                        0xC3B69C
-                    } else {
-                        0xEEE0BF
-                    },
-                    11,
-                    0,
-                    end,
-                    33,
-                    false,
-                );
+                if row.id == "toggle_autocheck" {
+                    SelectObject(dc, self.fonts[0]);
+                    SetTextColor(dc, rgb(if row.enabled { 0xEEE0BF } else { 0x9E9178 }));
+                    let text: Vec<u16> = row.title.encode_utf16().collect();
+                    let mut bounds = RECT {
+                        left: p(11),
+                        top: p(7),
+                        right: p(237),
+                        bottom: p(49),
+                    };
+                    DrawTextW(
+                        dc,
+                        text.as_ptr(),
+                        text.len() as _,
+                        &mut bounds,
+                        DT_NOPREFIX | DT_WORDBREAK | DT_END_ELLIPSIS,
+                    );
+                } else {
+                    label(
+                        &row.title,
+                        0,
+                        if !row.enabled {
+                            0x9E9178
+                        } else if row.id == "quit" {
+                            0xC3B69C
+                        } else {
+                            0xEEE0BF
+                        },
+                        11,
+                        0,
+                        end,
+                        33,
+                        false,
+                    );
+                }
             }
         }
         RestoreDC(dc, saved);
@@ -601,7 +701,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             SelectObject(dc, GetStockObject(DC_BRUSH));
             for (b, c) in [(0, 0x7A6950), (1, 0x26241E)] {
                 SetDCBrushColor(dc, rgb(c));
-                let d = m.px(16 - 2 * b);
+                let d = m.px(30 - 2 * b);
                 let b = m.px(b);
                 RoundRect(dc, b, b, r.right - b + 1, r.bottom - b + 1, d, d);
             }

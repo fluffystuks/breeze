@@ -15,7 +15,6 @@ fn main() {
             .flag("-fobjc-arc")
             .compile("tray_panel");
         println!("cargo:rustc-link-lib=framework=AppKit");
-        println!("cargo:rustc-link-lib=framework=QuartzCore");
     }
     if env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;
