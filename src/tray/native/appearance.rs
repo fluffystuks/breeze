@@ -25,6 +25,7 @@ struct TweedModel {
 #[derive(Default)]
 struct NativeItems {
     header: Option<MenuItem>,
+    #[cfg(target_os = "linux")]
     nodes: Vec<CheckMenuItem>,
 }
 
@@ -72,9 +73,11 @@ fn append_native(handles: &mut NativeItems, entries: Vec<Entry>, append: &dyn Fn
                 enabled,
                 checked: Some(checked),
             } => {
+                #[cfg(target_os = "linux")]
                 let node = id.starts_with("node:");
                 let item = CheckMenuItem::with_id(id, title, enabled, checked, None);
                 append(&item);
+                #[cfg(target_os = "linux")]
                 if node {
                     handles.nodes.push(item);
                 }
@@ -138,12 +141,14 @@ pub(super) struct Row {
     pub checked: bool,
     pub children: Vec<Row>,
     pub value: String,
+    pub settings: bool,
 }
 fn rows(items: Vec<Entry>) -> Vec<Row> {
+    let settings = items.iter().any(|e| matches!(e, Entry::Item { id, .. } if id.starts_with("section:")));
     items
         .into_iter()
         .map(|item| {
-            let mut r = Row::default();
+            let mut r = Row { settings, ..Default::default() };
             match item {
                 Entry::Item {
                     id,
@@ -160,12 +165,14 @@ fn rows(items: Vec<Entry>) -> Vec<Row> {
                     r.title = title;
                     r.enabled = true;
                     r.children = rows(children);
-                    if let Some((title, value)) = r.title.split_once(" · ") {
-                        r.value = value.into();
-                        r.title = title.into();
-                    }
                 }
                 Entry::Separator => r.id = "separator".into(),
+            }
+            if r.id.is_empty() || r.id == "check_update" || r.id.starts_with("tool:preset:") {
+                if let Some((title, value)) = r.title.split_once(" · ") {
+                    r.value = value.into();
+                    r.title = title.into();
+                }
             }
             if r.id == "hdr" {
                 r.title = r.title.trim_start_matches(['●', '○', ' ']).into();
@@ -226,12 +233,14 @@ pub(super) fn update_poll(old: &TrayState, new: &Arc<TrayState>, light: &'static
         let Some(header) = &items.header else {
             return false;
         };
+        #[cfg(target_os = "linux")]
         if items.nodes.len() != new.nodes.len() {
             return false;
         }
         if old.server != new.server || old.delays.get(&old.server) != new.delays.get(&new.server) {
             header.set_text(menu::status_label(new));
         }
+        #[cfg(target_os = "linux")]
         for (node, item) in new.nodes.iter().zip(&items.nodes) {
             if old.delays.get(node) != new.delays.get(node) {
                 item.set_text(menu::node_label(new, node));
@@ -277,13 +286,13 @@ pub(super) fn snapshot() -> Option<Vec<Row>> {
                 toggle.enabled = false;
             }
         }
-        list.insert(
-            1,
-            Row {
+        // The subscription dates already end the header with a separator.
+        if !list.get(1).is_some_and(|r| r.id == "sub_updated") {
+            list.insert(1, Row {
                 id: "separator".into(),
                 ..Default::default()
-            },
-        );
+            });
+        }
         if let Some(i) = list.iter().position(|r| r.id == "vpn_off") {
             if i > 2 && list[i - 1].id.starts_with("mode:") {
                 list.swap(i - 1, i);
@@ -334,6 +343,7 @@ fn tweed_preserves_actions_nodes_and_wait_state() {
         mode: "rule".into(),
         group: "PROXY".into(),
         nodes: vec!["A&B".into(), "B".into()],
+        servers: vec!["A&B".into(), "B".into()],
         current: "A&B".into(),
         server: "A&B".into(),
         ..Default::default()
@@ -343,18 +353,42 @@ fn tweed_preserves_actions_nodes_and_wait_state() {
     let st = Arc::new(st);
     assert!(present(&paths, &st, false, "", "WAIT").is_none());
     let list = snapshot().unwrap();
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        assert_eq!(list.iter().filter(|row| row.id == "servers").count(), 1);
+        assert!(list.iter().any(|row| row.id == "servers" && row.title == "Выбор сервера…" && row.children.is_empty()));
+        assert!(!list.iter().any(|row| row.title == "Сменить сервер"));
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let mode = list.iter().position(|r| r.title == "Режим").unwrap();
+        let preset = &list[mode + 1];
+        assert_eq!(preset.title, "Пресет");
+        assert_eq!(preset.value, "provider");
+        assert_eq!(preset.children.len(), 4);
+    }
     assert_eq!(list[0].title, "Подключение…");
     assert_eq!(list[2].id, "vpn_off");
     assert!(!list[2].enabled);
     assert_eq!(list[3].id, "mode:direct");
-    let nodes = &list
-        .iter()
-        .find(|row| row.title == "Сменить сервер")
-        .unwrap()
-        .children;
-    assert_eq!(nodes[3].title, "A&B · 15 мс");
-    assert_eq!(nodes[3].id, "node:A&B");
-    assert!(nodes[3].checked && !nodes[4].checked);
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        std::fs::write(paths.subscription_url(), "https://example.invalid/test").unwrap();
+        let with_dates = snapshot().unwrap();
+        let ids: Vec<_> = with_dates.iter().take(6).map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["hdr", "sub_updated", "sub_expiry", "separator", "vpn_off", "mode:direct"]);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let nodes = &list
+            .iter()
+            .find(|row| row.title == "Сменить сервер")
+            .unwrap()
+            .children;
+        assert_eq!(nodes[3].title, "A&B · 15 мс");
+        assert_eq!(nodes[3].id, "node:A&B");
+        assert!(nodes[3].checked && !nodes[4].checked);
+    }
     assert!(list
         .iter()
         .any(|r| r.title == "Режим" && r.value == "По правилам"));
@@ -363,14 +397,78 @@ fn tweed_preserves_actions_nodes_and_wait_state() {
     next.current = "B".into();
     let next = Arc::new(next);
     assert!(update_poll(&st, &next, "WAIT"));
+    #[cfg(target_os = "linux")]
     let updated = snapshot().unwrap();
-    let nodes = &updated
-        .iter()
-        .find(|r| r.title == "Сменить сервер")
-        .unwrap()
-        .children;
-    assert_eq!(nodes[3].title, "A&B · 42 мс");
-    assert!(!nodes[3].checked && nodes[4].checked);
+    #[cfg(target_os = "linux")]
+    {
+        let nodes = &updated
+            .iter()
+            .find(|r| r.title == "Сменить сервер")
+            .unwrap()
+            .children;
+        assert_eq!(nodes[3].title, "A&B · 42 мс");
+        assert!(!nodes[3].checked && nodes[4].checked);
+    }
     CURRENT.set(Native);
     MODEL.with(|m| m.borrow_mut().take());
+}
+
+#[test]
+fn grouped_settings_show_current_values() {
+    let dir = crate::paths::PrivateDir::new(&std::env::temp_dir()).unwrap();
+    let paths = Paths {
+        cfg_dir: dir.0.clone(),
+        mihomo_bin: dir.0.join("missing"),
+    };
+    std::fs::write(paths.autoupdate_hours(), "2").unwrap();
+    save(&paths, "tweed").unwrap();
+    load(&paths);
+    let state = TrayState {
+        cores: Some(super::CoreInfo::read(&paths)),
+        ..Default::default()
+    };
+    let menu = rows(menu::build_menu(&paths, &state, false, ""));
+    let list = &menu.iter().find(|r| r.title == "Настройки").unwrap().children;
+    assert!(list.iter().all(|r| r.settings));
+    let titles: Vec<_> = list.iter().map(|r| r.title.as_str()).collect();
+    assert_eq!(titles, [
+        "Пользовательские правила", "Подключение и трафик", "",
+        "ОСНОВНЫЕ",
+        "Включать трей при запуске",
+        "Подключать VPN при запуске",
+        "Уведомления", "Оформление", "", "ПОДКЛЮЧЕНИЕ", "Ядро VPN",
+        "Обновление подписок", "", "ОБНОВЛЕНИЯ КЛИЕНТА",
+        "Проверить обновления", "Проверять автоматически",
+    ]);
+    assert!(list.iter().filter(|r| r.id.starts_with("section:")).all(|r| !r.enabled));
+    assert_eq!(list[7].value, "Tweed");
+    assert_eq!(list[10].value, "mihomo");
+    assert_eq!(list[11].value, "2 ч");
+    assert_eq!(list[14].value, format!("v{}", crate::paths::VERSION));
+}
+
+#[test]
+fn preset_descriptions_preserve_actions_and_selection() {
+    let dir = crate::paths::PrivateDir::new(&std::env::temp_dir()).unwrap();
+    let paths = Paths {
+        cfg_dir: dir.0.clone(),
+        mihomo_bin: dir.0.join("missing"),
+    };
+    std::fs::write(paths.cfg_dir.join("preset.txt"), "smart-ru-lite").unwrap();
+    let menu = rows(vec![super::tools::routing(&paths, true)]);
+    let options = &menu[0].children;
+    let expected = [
+        ("smart-ru", "Рекомендуемый"),
+        ("smart-ru-lite", "Облегчённый"),
+        ("custom", "Свои правила"),
+        ("provider", "Из подписки"),
+    ];
+    assert_eq!(options.len(), expected.len());
+    for (row, (name, description)) in options.iter().zip(expected) {
+        assert_eq!(row.id, format!("tool:preset:{name}"));
+        assert_eq!(row.title, name);
+        assert_eq!(row.value, description);
+        assert_eq!(row.checked, name == "smart-ru-lite");
+        assert_eq!(row.enabled, !row.checked);
+    }
 }

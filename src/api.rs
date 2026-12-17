@@ -452,3 +452,20 @@ pub fn cmd_trace(paths: &Paths, limit: usize) -> i32 {
     }
     0
 }
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn log_sample(paths: &Paths) -> Option<String> {
+    use std::io::{BufRead, Read};
+    let response = local_request(&build_agent(4), paths, "GET", "/logs?level=info")
+        .timeout(Duration::from_secs(4)).call().ok()?;
+    let stream = io::BufReader::new(response.into_reader().take(128 * 1024));
+    let mut lines = Vec::new();
+    for line in stream.lines().take(200).map_while(Result::ok) {
+        let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
+        if let Some(message) = value["payload"].as_str() {
+            let level = value["type"].as_str().unwrap_or("info");
+            lines.push(format!("[{level}] {message}"));
+        }
+    }
+    Some(lines.join("\n"))
+}

@@ -113,5 +113,5 @@ if ($PROFILE -and (!(Test-Path $PROFILE) -or !(Select-String -Path $PROFILE -Pat
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $PROFILE) | Out-Null
     [System.IO.File]::AppendAllText($PROFILE, "`r`n$CompLine`r`n", $encoding)
 }
-Write-Host "Installed $vpnExe. Next: vpn add '<URL>', vpn on, vpn tray on"
+Write-Host "Installed $vpnExe. Запустите vpn tray on. При первом запуске настройте подписку в окне приложения."
 }

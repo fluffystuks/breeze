@@ -42,7 +42,7 @@ fn last_sample<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error>
             while let Some(sample) = seq.next_element::<Sample>()? {
                 last = sample.delay;
             }
-            Ok(last.filter(|d| *d > 0))
+            Ok(last)
         }
     }
     d.deserialize_any(History)
@@ -74,12 +74,25 @@ impl Catalogue {
                 })
         };
         st.endpoint = chain.last().filter(|n| leaf(n)).cloned();
-        if !st.nodes.is_empty() && st.nodes.iter().all(leaf) {
+        st.servers = st.nodes.iter().filter(|n| leaf(n)).cloned().collect();
+        st.protocols = st
+            .servers
+            .iter()
+            .filter_map(|name| {
+                let kind = proxies.get(name)?.kind.as_ref()?;
+                Some((name.clone(), kind.clone()))
+            })
+            .collect();
+        if !st.nodes.is_empty() && st.nodes.len() == st.servers.len() {
             st.server_count = Some(st.nodes.len());
         }
         for name in st.nodes.iter().chain(st.endpoint.iter()) {
             if let Some(delay) = proxies.get(name).and_then(|p| p.delay) {
-                st.delays.insert(name.clone(), delay);
+                if delay == 0 {
+                    st.failed_servers.push(name.clone());
+                } else {
+                    st.delays.insert(name.clone(), delay);
+                }
             }
         }
         st.server = chain.last().cloned().unwrap_or_else(|| st.group.clone());
@@ -107,6 +120,8 @@ fn nested_selection_and_last_probe() {
     assert_eq!(st.server, "A");
     assert_eq!(st.chain, ["Auto", "A"]);
     assert_eq!(st.server_count, None);
+    assert_eq!(st.servers, ["B"]);
+    assert_eq!(st.failed_servers, ["B"]);
     assert_eq!(st.delays.len(), 1);
     assert_eq!(st.delays["A"], 12);
 }

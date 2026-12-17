@@ -4,13 +4,13 @@ static NSColor *color(unsigned hex) {
                               blue:(hex & 255) / 255.0 alpha:1];
 }
 
-static NSAttributedString *line(NSString *text, NSFont *font, unsigned ink, CGFloat spacing) {
+static inline NSAttributedString *line(NSString *text, NSFont *font, unsigned ink, CGFloat spacing) {
     return [[NSAttributedString alloc] initWithString:text attributes:@{
         NSFontAttributeName:font, NSForegroundColorAttributeName:color(ink), NSKernAttributeName:@(spacing)
     }];
 }
 
-static void drawLamp(CGFloat cy,unsigned lamp) {
+static inline void drawLamp(CGFloat cy,unsigned lamp) {
     for (NSNumber *d in @[@26,@22,@16]) {
         CGFloat r = d.doubleValue/2;
         [color(r==13 ? 0x918775 : r==11 ? 0x161710 : lamp) setFill];
@@ -20,7 +20,7 @@ static void drawLamp(CGFloat cy,unsigned lamp) {
     [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(25,cy-5,5,5)] fill];
 }
 
-static NSFont *brandFont(CGFloat size) {
+static inline NSFont *brandFont(CGFloat size) {
     return [NSFont fontWithName:@"AvenirNext-Bold" size:size] ?: [NSFont boldSystemFontOfSize:size];
 }
 

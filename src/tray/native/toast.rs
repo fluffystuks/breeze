@@ -52,6 +52,10 @@ impl Toast {
     pub(super) fn settings_error(reason: &str) -> Self {
         Self::new(Error, "Не удалось выполнить действие", reason, "ERR")
     }
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) fn completed(message: &'static str) -> Self {
+        Self::new(Success, message, "", "OK")
+    }
     fn colors(&self) -> (u32, u32) {
         match self.kind {
             Success | UpToDate => (drift::GREEN, 0x9ABA7A),

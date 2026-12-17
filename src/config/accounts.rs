@@ -42,24 +42,77 @@ impl Usage {
                 format!("Осталось {:.2} ГиБ", n as f64 / 1073741824.)
             });
         }
-        if let Some(t) = self.expire {
-            // Gregorian date from days since Unix epoch (civil_from_days).
-            let z = t / 86400 + 719468;
-            let d = z % 146097;
-            let y = (d - d / 1460 + d / 36524 - d / 146096) / 365;
-            let day = d - (365 * y + y / 4 - y / 100);
-            let m = (5 * day + 2) / 153;
-            let date = day - (153 * m + 2) / 5 + 1;
-            let month = (m + 2) % 12 + 1;
-            let year = z / 146097 * 400 + y + u64::from(month <= 2);
-            labels.push(format!(
-                "До {date:02}.{month:02}.{year} {:02}:{:02} UTC",
-                t / 3600 % 24,
-                t / 60 % 60
-            ));
+        if let Some(date) = self.expire.and_then(local_date) {
+            labels.push(format!("До {date}"));
         }
         labels
     }
+}
+
+// Keep Unix seconds in the catalogue. Format in the user's time zone
+// only when constructing the menu, including DST on the expiry date.
+fn local_date(seconds: u64) -> Option<String> {
+    if !(1..=253402300799).contains(&seconds) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let timestamp: libc::time_t = seconds.try_into().ok()?;
+        let mut out = std::mem::MaybeUninit::uninit();
+        // localtime_r writes a complete tm on success.
+        let t = unsafe {
+            if libc::localtime_r(&timestamp, out.as_mut_ptr()).is_null() {
+                return None;
+            }
+            out.assume_init()
+        };
+        Some(format!(
+            "{:02}.{:02}.{} {:02}:{:02}",
+            t.tm_mday,
+            t.tm_mon + 1,
+            t.tm_year + 1900,
+            t.tm_hour,
+            t.tm_min
+        ))
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::FILETIME,
+            System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx},
+        };
+        let ticks = (seconds + 11_644_473_600) * 10_000_000;
+        let file = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        let mut utc = std::mem::MaybeUninit::uninit();
+        let mut out = std::mem::MaybeUninit::uninit();
+        // A null time zone selects the system's current dynamic time zone.
+        let t = unsafe {
+            if FileTimeToSystemTime(&file, utc.as_mut_ptr()) == 0
+                || SystemTimeToTzSpecificLocalTimeEx(
+                    std::ptr::null(),
+                    utc.as_ptr(),
+                    out.as_mut_ptr(),
+                ) == 0
+            {
+                return None;
+            }
+            out.assume_init()
+        };
+        Some(format!(
+            "{:02}.{:02}.{} {:02}:{:02}",
+            t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute
+        ))
+    }
+}
+
+fn now() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -72,8 +125,26 @@ pub(crate) struct Account {
     pub url: String,
     #[serde(default)]
     pub usage: Usage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
 }
 impl Account {
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn dates(&self) -> [String; 2] {
+        let updated = self
+            .updated_at
+            .and_then(local_date)
+            .unwrap_or_else(|| "нет данных".into());
+        let expiry = self.usage.expire.and_then(local_date);
+        [
+            format!("Подписка обновлена · {updated}"),
+            match expiry {
+                Some(date) => format!("Окончание подписки · {date}"),
+                None => "Срок · не указан".into(),
+            },
+        ]
+    }
+
     pub fn scheduled(&self) -> bool {
         self.scheduled.unwrap_or(false)
     }
@@ -146,6 +217,7 @@ impl Accounts {
                     scheduled: Some(self.active.is_none() || self.active.as_deref() == Some(url)),
                     url: url.into(),
                     usage: Usage::default(),
+                    updated_at: None,
                 });
                 self.entries.len() - 1
             });
@@ -180,7 +252,11 @@ impl Accounts {
         url: &str,
         usage: Usage,
         title: Option<String>,
+        from_cache: bool,
     ) -> Result<(PathBuf, String), String> {
+        if !from_cache {
+            self.ensure(url).updated_at = now();
+        }
         self.apply_metadata(url, usage, title);
         self.file(paths)
     }
@@ -233,7 +309,7 @@ pub(crate) fn activate(
             .find(|a| a.url == url)
             .map(|a| a.cache(paths))
     });
-    let result = super::update_locked(paths, Some(url), preset, None, true, list, cached);
+    let result = super::update_locked(paths, Some(url), preset, None, true, list, cached, None);
     // Retry from the provider on the next attempt if a snapshot fails validation.
     if result.is_err() {
         if let Some(path) = cached_path {
@@ -247,7 +323,12 @@ pub(crate) fn activate(
 fn usage_headers() {
     let u = Usage::parse(Some("upload=2; download=4; total=5; expire=1709164800"));
     assert_eq!(u.remaining, Some(0));
-    assert_eq!(u.labels()[1], "До 29.02.2024 00:00 UTC");
+    assert_eq!(u.expire, Some(1709164800));
+    assert_eq!(
+        u.labels()[1],
+        format!("До {}", local_date(1709164800).unwrap())
+    );
+    assert!(local_date(u64::MAX).is_none());
     assert!(Usage::parse(Some("total=10; expire=0")).labels().is_empty());
 }
 
@@ -267,7 +348,7 @@ fn legacy_switch_rollback_and_removal() {
     list.ensure(next).name = "Новый".into();
     list.save(&paths).unwrap();
     let files = vec![
-        list.refreshed(&paths, next, Usage::parse(Some("expire=100")), None)
+        list.refreshed(&paths, next, Usage::parse(Some("expire=100")), None, false)
             .unwrap(),
         (paths.subscription_url(), next.into()),
         (paths.config_yaml(), "candidate".into()),
@@ -284,6 +365,7 @@ fn legacy_switch_rollback_and_removal() {
     assert_eq!(restored.active.as_deref(), Some(old));
     assert_eq!(restored.entries[0].name, "Старый");
     assert_eq!(restored.entries[1].usage, Usage::default());
+    assert_eq!(restored.entries[1].updated_at, None);
     restored.remove(&paths, 1).unwrap();
     assert_eq!(Accounts::load(&paths).unwrap().active.as_deref(), Some(old));
     restored.remove(&paths, 0).unwrap();
@@ -360,7 +442,7 @@ fn refresh_one(
             return Ok(());
         }
         if list.active.as_deref() == Some(url) {
-            return super::update_locked(paths, None, None, None, true, list, None);
+            return super::update_locked(paths, None, None, None, true, list, None, None);
         }
     }
     if !url.starts_with("https://") {
@@ -374,7 +456,9 @@ fn refresh_one(
         return Ok(());
     }
     list.apply_metadata(url, usage, title);
-    let cache = list.ensure(url).cache(paths);
+    let account = list.ensure(url);
+    account.updated_at = now();
+    let cache = account.cache(paths);
     let data = serde_json::to_string(&(body, clash)).map_err(|e| e.to_string())?;
     super::save_config(paths, vec![(cache, data), list.file(paths)?])
 }
@@ -411,6 +495,7 @@ fn scheduled_selection_keeps_active_profile_untouched() {
     let mut list = Accounts::load(&paths).unwrap();
     let account = list.ensure(other);
     assert_eq!(account.name, "Test");
+    assert!(account.updated_at.is_some());
     assert_eq!(snapshot(&paths, account).unwrap().0, "candidate");
     account.scheduled = Some(false);
     assert!(snapshot(&paths, account).is_none());
@@ -419,4 +504,73 @@ fn scheduled_selection_keeps_active_profile_untouched() {
         fs::read_to_string(paths.subscription_url()).unwrap(),
         active
     );
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn needs_setup(paths: &Paths) -> bool {
+    // Treat unreadable profiles and catalogues as existing user data.
+    [paths.config_yaml(), paths.cfg_dir.join("meowz/config.yaml")]
+        .iter().all(|p| matches!(fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+        && Accounts::load(paths).is_ok_and(|a| a.entries.is_empty())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn setup(paths: &Paths, url: &str, preset: &str) -> Result<(), &'static str> {
+    paths
+        .ensure_cfg_dir()
+        .map_err(|_| "Нет доступа к каталогу настроек")?;
+    let _lock =
+        super::update_lock(paths).map_err(|_| "Идёт обновление. Повторите попытку позже")?;
+    if !needs_setup(paths) {
+        return Err("Профиль уже настроен. Закройте окно и откройте меню трея");
+    }
+    let list = Accounts::load(paths).map_err(|_| "Не удалось прочитать подписки")?;
+    super::update_locked(
+        paths,
+        Some(url),
+        Some(preset),
+        Some(60),
+        false,
+        list,
+        None,
+        None,
+    )
+    .map_err(|error| {
+        // Network and validator diagnostics can contain the subscription URL.
+        if error.starts_with("Истекло") || error.starts_with("Не удалось подключиться")
+        {
+            "Сервер не отвечает. Проверьте сеть и повторите попытку"
+        } else if error.starts_with("Не удалось запустить") {
+            "Не удалось запустить mihomo для проверки. Проверьте установку"
+        } else {
+            "Не удалось применить подписку. Проверьте ссылку и пресет"
+        }
+    })
+}
+
+#[test]
+fn only_successful_downloads_advance_subscription_time() {
+    let dir = crate::paths::PrivateDir::new(&std::env::temp_dir()).unwrap();
+    let paths = Paths {
+        cfg_dir: dir.0.clone(),
+        mihomo_bin: dir.0.join("missing"),
+    };
+    let url = "https://example.invalid/sub";
+    let mut list = Accounts::default();
+    list.ensure(url).updated_at = Some(42);
+    list.apply_metadata(url, Usage::default(), Some("Renamed".into()));
+    assert_eq!(list.entries[0].updated_at, Some(42));
+    for cached in [true, false] {
+        let file = list
+            .refreshed(&paths, url, Usage::default(), None, cached)
+            .unwrap();
+        super::save_config(&paths, vec![file]).unwrap();
+        list = Accounts::load(&paths).unwrap();
+        let updated = list.entries[0].updated_at.unwrap();
+        if cached {
+            assert_eq!(updated, 42);
+        } else {
+            assert!(updated > 42);
+        }
+    }
 }

@@ -50,6 +50,14 @@ mod native {
     mod menu;
     #[cfg(any(windows, target_os = "macos"))]
     mod preferences;
+    #[cfg(any(windows, target_os = "macos"))]
+    mod setup;
+    #[cfg(any(windows, target_os = "macos"))]
+    mod servers;
+    #[cfg(any(windows, target_os = "macos"))]
+    mod report;
+    #[cfg(any(windows, target_os = "macos"))]
+    mod tools;
     mod notify;
     pub(super) mod toast;
     #[cfg(windows)]
@@ -101,6 +109,9 @@ mod native {
         current: String,
         chain: Vec<String>,
         nodes: Vec<String>,
+        servers: Vec<String>,
+        protocols: HashMap<String, String>,
+        failed_servers: Vec<String>,
         delays: HashMap<String, u64>,
         available_update: String,
     }
@@ -124,6 +135,9 @@ mod native {
                 current: String::new(),
                 chain: Vec::new(),
                 nodes: Vec::new(),
+                servers: Vec::new(),
+                protocols: HashMap::new(),
+                failed_servers: Vec::new(),
                 delays: HashMap::new(),
                 available_update: String::new(),
             }
@@ -190,6 +204,10 @@ mod native {
     }
 
     enum UserEvent {
+        #[cfg(any(windows, target_os = "macos"))]
+        Setup(setup::Event),
+        #[cfg(any(windows, target_os = "macos"))]
+        Servers(servers::ResultEvent),
         StateUpdated(TrayState),
         Polled(Arc<TrayState>, TrayState),
         MenuClicked(MenuId),
@@ -603,7 +621,9 @@ mod native {
             });
         }
         #[cfg(any(windows, target_os = "macos"))]
-        if paths.cfg_dir.join(preferences::CONNECT).exists()
+        let mut welcome = setup::Window::new(&paths, &proxy);
+        #[cfg(any(windows, target_os = "macos"))]
+        if !welcome.pending() && paths.cfg_dir.join(preferences::CONNECT).exists()
             && std::env::var_os("MIHOMO_TRAY_PREVIOUS_VERSION").is_none() {
             let paths = paths.clone();
             let start = proxy.clone();
@@ -804,6 +824,8 @@ mod native {
                         if !polled || !appearance::update_poll(&last_state, &state, light) {
                             tray_icon.set_menu(appearance::present(&paths, &state, false, &notice, light));
                         }
+                        #[cfg(any(windows, target_os = "macos"))]
+                        servers::sync(&state);
                         last_state = state;
                         *shared_state.lock().unwrap() = last_state.clone();
                     }
@@ -871,7 +893,23 @@ mod native {
                             }
                         }
                     }
+                    #[cfg(any(windows, target_os = "macos"))]
+                    UserEvent::Setup(event) => welcome.handle(event, &paths, &proxy, starting || saving),
+                    #[cfg(any(windows, target_os = "macos"))]
+                    UserEvent::Servers(result) => servers::finish(result),
                     UserEvent::MenuClicked(id) => {
+                        #[cfg(any(windows, target_os = "macos"))]
+                        if welcome.connecting() && !id.0.starts_with("appearance:") {
+                            center.show(Toast::settings_error("Идёт первоначальная настройка VPN"));
+                            return;
+                        }
+                        #[cfg(any(windows, target_os = "macos"))]
+                        if id.0 == "vpn_on" && welcome.reopen(&paths, &proxy) { return; }
+                        #[cfg(any(windows, target_os = "macos"))]
+                        if id.0 == "servers" {
+                            servers::open(&paths, &last_state, proxy.clone());
+                            return;
+                        }
                         #[cfg(any(windows, target_os = "macos"))]
                         if let Some(value) = id.0.strip_prefix("appearance:") {
                             if let Err(e) = appearance::save(&paths, value) {
@@ -884,6 +922,35 @@ mod native {
                             return;
                         }
                         let id_str = id.0.as_str();
+                        #[cfg(any(windows, target_os = "macos"))]
+                        if let Some(action) = id_str.strip_prefix("tool:").or_else(|| id_str.starts_with("core:").then_some(id_str)) {
+                            let action = action.to_owned();
+                            let paths = paths.clone();
+                            let reply = proxy.clone();
+                            if tools::mutating(&action) {
+                                if saving || starting {
+                                    center.show(Toast::settings_error("Дождитесь завершения текущего действия"));
+                                    return;
+                                }
+                                saving = true;
+                                thread::spawn(move || {
+                                    let result = tools::change(&paths, &action);
+                                    if let Ok(Some(message)) = result {
+                                        let _ = reply.send_event(UserEvent::Toast(Toast::completed(message)));
+                                    }
+                                    let fresh = fetch_state(&paths, &cached_update(&paths));
+                                    let _ = reply.send_event(UserEvent::StateUpdated(fresh));
+                                    let _ = reply.send_event(UserEvent::PreferencesReady(result.err()));
+                                });
+                            } else {
+                                thread::spawn(move || {
+                                    if let Err(message) = tools::report(&paths, &action) {
+                                        let _ = reply.send_event(UserEvent::Toast(Toast::settings_error(message)));
+                                    }
+                                });
+                            }
+                            return;
+                        }
                         #[cfg(any(windows, target_os = "macos"))]
                         if let Some(action) = id_str.strip_prefix("pref:") {
                             if saving { return; }
@@ -951,6 +1018,7 @@ mod native {
                             let report = |message: &'static str, failed| {
                                 let _ = act_proxy.send_event(UserEvent::Notice(message, failed));
                             };
+                            #[cfg(target_os = "linux")]
                             if let Some(id) = action_id.strip_prefix("core:") {
                                 let result = select_core(&act_paths, id);
                                 let mut fresh = fetch_state(&act_paths, &act_upd);

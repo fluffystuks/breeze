@@ -76,7 +76,7 @@ struct Popup {
     selected: Cell<Option<usize>>,
     pressed: Cell<Option<usize>>,
     proxy: EventLoopProxy<UserEvent>,
-    fonts: [HFONT; 5],
+    fonts: [HFONT; 8],
 }
 impl Drop for Popup {
     fn drop(&mut self) {
@@ -197,8 +197,11 @@ fn rgb(c: u32) -> u32 {
 fn height(row: &Row) -> i32 {
     match row.id.as_str() {
         "hdr" => 66,
+        "separator" if row.settings => 13,
         "separator" => 11,
-        "toggle_autocheck" => 50,
+        id if id.starts_with("section:") => 27,
+        "sub_updated" | "sub_expiry" => 20,
+        "toggle_autocheck" if row.title.chars().count() > 32 => 50,
         _ => 33,
     }
 }
@@ -234,7 +237,7 @@ impl Popup {
         let scale = dx as f64 / 96.;
         let px = |n: i32| (n as f64 * scale).round() as i32;
         let pad = px(7);
-        let w = px(286).min(work.right - work.left);
+        let w = px(if rows.first().is_some_and(|r| r.settings) { 304 } else { 286 }).min(work.right - work.left);
         let h =
             (rows.iter().map(|r| px(height(r))).sum::<i32>() + 2 * pad).min(work.bottom - work.top);
         let root = parent.is_null();
@@ -317,6 +320,9 @@ impl Popup {
             face(text_family(), 12., 500, 0),
             face(w!("Consolas"), 11., 400, 0),
             face(w!("Segoe UI"), 19., 400, 0),
+            face(text_family(), 10., 500, 0),
+            face(text_family(), 14., 500, 0),
+            face(w!("Segoe UI Symbol"), 18., 400, 0),
         ];
         let menu = Rc::new(Self {
             hwnd,
@@ -483,11 +489,12 @@ impl Popup {
         SetDCBrushColor(dc, rgb(0x26241E));
         Rectangle(dc, 0, 0, r.right - r.left + 1, r.bottom - r.top + 1);
         let hot = self.selected.get() == Some(item.itemID as usize);
-        if hot {
+        let width = if row.settings { 290 } else { 272 };
+        if hot && row.enabled {
             rect(
                 0,
                 0,
-                272,
+                width,
                 height(row),
                 7,
                 if self.pressed.get() == Some(item.itemID as usize) {
@@ -498,7 +505,16 @@ impl Popup {
             );
         }
         match row.id.as_str() {
+            id if id.starts_with("section:") => {
+                SetTextCharacterExtra(dc, (1.4 * self.scale).round() as i32);
+                label(&row.title, 5, 0xA99B80, 11, 5, 279, 22, false);
+                SetTextCharacterExtra(dc, 0);
+            }
+            "separator" if row.settings => rect(8, 6, 274, 1, 0, 0x514A39),
             "separator" => rect(8, 5, 256, 1, 0, 0x4E4738),
+            "sub_updated" | "sub_expiry" => {
+                label(&row.title, 2, 0xB6AA90, 11, 0, 261, 20, false);
+            }
             "hdr" => {
                 let (lamp, ink) = match row.value.as_str() {
                     "ON" => (0x7CAC65, 0x9ABA7A),
@@ -517,7 +533,8 @@ impl Popup {
                 label(&row.value, 3, ink, 220, 0, 261, 66, true);
             }
             _ => {
-                let mut end = 261;
+                let preset = row.id.starts_with("tool:preset:");
+                let mut end = width - 11;
                 if row.id == "vpn_on" || row.id == "vpn_off" {
                     rect(232, 9, 29, 15, 3, 0x6B604C);
                     rect(233, 10, 27, 13, 2, 0x1B1A15);
@@ -536,6 +553,29 @@ impl Popup {
                         },
                     );
                     end = 225;
+                } else if preset || (row.settings && (!row.children.is_empty() || row.id == "check_update")) {
+                    if preset {
+                        if row.checked {
+                            label("✓", 7, 0xA6BC88, end - 20, 0, end, 33, true);
+                        }
+                        end -= 23;
+                    }
+                    if !row.children.is_empty() {
+                        label("›", 4, 0xB6AA90, end - 17, 0, end, 33, true);
+                        end -= 21;
+                    }
+                    if !row.value.is_empty() {
+                        SelectObject(dc, self.fonts[2]);
+                        let data: Vec<u16> = row.value.encode_utf16().collect();
+                        let mut size = zeroed();
+                        GetTextExtentPoint32W(dc, data.as_ptr(), data.len() as _, &mut size);
+                        let start = end - ((size.cx as f64 / self.scale).ceil() as i32 + 2).min(125);
+                        label(&row.value, 2, 0xB6AA90, start, 0, end, 33, true);
+                        end = start - 7;
+                    }
+                } else if row.settings && row.checked {
+                    label("✓", 7, 0xA6BC88, end - 20, 0, end, height(row), true);
+                    end -= 23;
                 } else if !row.children.is_empty() {
                     label("›", 4, 0xB6AA90, 244, 0, 261, 33, true);
                     end = 240;
@@ -556,14 +596,14 @@ impl Popup {
                     );
                     end = 237;
                 }
-                if row.id == "toggle_autocheck" {
-                    SelectObject(dc, self.fonts[0]);
+                if row.settings && height(row) > 33 {
+                    SelectObject(dc, self.fonts[6]);
                     SetTextColor(dc, rgb(if row.enabled { 0xEEE0BF } else { 0x9E9178 }));
                     let text: Vec<u16> = row.title.encode_utf16().collect();
                     let mut bounds = RECT {
                         left: p(11),
                         top: p(7),
-                        right: p(237),
+                        right: p(245),
                         bottom: p(49),
                     };
                     DrawTextW(
@@ -576,8 +616,8 @@ impl Popup {
                 } else {
                     label(
                         &row.title,
-                        0,
-                        if !row.enabled {
+                        if row.settings || preset { 6 } else { 0 },
+                        if !row.enabled && !(preset && row.checked) {
                             0x9E9178
                         } else if row.id == "quit" {
                             0xC3B69C

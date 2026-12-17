@@ -31,7 +31,7 @@ pub(super) enum Entry {
     Separator,
 }
 
-fn item(id: impl Into<String>, title: impl Into<String>, enabled: bool) -> Entry {
+pub(super) fn item(id: impl Into<String>, title: impl Into<String>, enabled: bool) -> Entry {
     Entry::Item {
         id: id.into(),
         title: title.into(),
@@ -40,7 +40,7 @@ fn item(id: impl Into<String>, title: impl Into<String>, enabled: bool) -> Entry
     }
 }
 
-fn check(id: impl Into<String>, title: impl Into<String>, enabled: bool, checked: bool) -> Entry {
+pub(super) fn check(id: impl Into<String>, title: impl Into<String>, enabled: bool, checked: bool) -> Entry {
     Entry::Item {
         id: id.into(),
         title: title.into(),
@@ -77,6 +77,12 @@ fn append_cores(menu: &mut Vec<Entry>, state: &TrayState) {
         };
         choices.push(item("core:install", label, true));
     }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        choices.push(item("tool:core-info", "Состояние и совместимость…", true));
+        choices.push(item("tool:upgrade", format!("Обновить {name}…"),
+            info.managed.is_ok() && state.process_error.is_none()));
+    }
     let available;
     let note = if let Some(error) = &state.core_error {
         Some(error.as_str())
@@ -101,9 +107,10 @@ fn append_cores(menu: &mut Vec<Entry>, state: &TrayState) {
     if let Some(note) = note {
         choices.push(item("core_note", note, false));
     }
-    menu.push(Entry::Submenu(format!("Ядро VPN · сейчас {name}"), choices));
+    menu.push(Entry::Submenu(format!("Ядро VPN · {name}"), choices));
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn node_label(st: &TrayState, node: &str) -> String {
     match st.delays.get(node) {
         Some(d) if *d > 0 => format!("{node} · {d} мс"),
@@ -125,6 +132,14 @@ pub(super) fn build_menu(
     }
     let status = status_label(st);
     menu.push(item("hdr", status, false));
+    #[cfg(any(windows, target_os = "macos"))]
+    let (accounts, dates) = subscriptions(paths, st.process_error.is_none());
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Some([updated, expires]) = dates {
+        menu.push(item("sub_updated", updated, false));
+        menu.push(item("sub_expiry", expires, false));
+        menu.push(Entry::Separator);
+    }
     if !notice.is_empty() {
         menu.push(item("notice", notice, false));
     }
@@ -152,17 +167,22 @@ pub(super) fn build_menu(
         menu.push(Entry::Separator);
     }
     if ready && !st.group.is_empty() && !st.nodes.is_empty() {
-        let mut srv_menu = Vec::with_capacity(st.nodes.len() + 3);
-        srv_menu.push(item("group", &st.group, false));
-        srv_menu.push(item("ping", "Проверить задержку", true));
-        srv_menu.push(Entry::Separator);
-        for node in &st.nodes {
-            let label = node_label(st, node);
-            let id = format!("node:{node}");
-            let checked = *node == st.current;
-            srv_menu.push(check(id, label, true, checked));
+        #[cfg(any(windows, target_os = "macos"))]
+        menu.push(item("servers", "Выбор сервера…", true));
+        #[cfg(target_os = "linux")]
+        {
+            let mut srv_menu = Vec::with_capacity(st.nodes.len() + 3);
+            srv_menu.push(item("group", &st.group, false));
+            srv_menu.push(item("ping", "Проверить задержку", true));
+            srv_menu.push(Entry::Separator);
+            for node in &st.nodes {
+                let label = node_label(st, node);
+                let id = format!("node:{node}");
+                let checked = *node == st.current;
+                srv_menu.push(check(id, label, true, checked));
+            }
+            menu.push(Entry::Submenu("Сменить сервер".into(), srv_menu));
         }
-        menu.push(Entry::Submenu("Сменить сервер".into(), srv_menu));
     }
 
     if ready {
@@ -183,9 +203,12 @@ pub(super) fn build_menu(
         menu.push(Entry::Submenu(title, mode_menu));
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    menu.push(super::tools::routing(paths, st.process_error.is_none()));
+
     menu.push(Entry::Separator);
     #[cfg(any(windows, target_os = "macos"))]
-    menu.push(subscriptions(paths, st.process_error.is_none()));
+    menu.push(accounts);
     menu.push(item("ui", "Веб-панель VPN", ready));
     menu.push(item(
         "update_sub",
@@ -200,24 +223,7 @@ pub(super) fn build_menu(
             true,
         ));
     }
-    #[allow(unused_mut)]
-    let mut settings = build_settings(paths, st, toggle_failed, cfg!(target_os = "macos"));
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        let mut theme = Vec::new();
-        for (value, label, checked) in [
-            ("native", "Native", !super::appearance::tweed()),
-            ("tweed", "Tweed", super::appearance::tweed()),
-        ] {
-            theme.push(check(
-                format!("appearance:{value}"),
-                label,
-                !checked,
-                checked,
-            ));
-        }
-        settings.push(Entry::Submenu("Интерфейс трея".into(), theme));
-    }
+    let settings = build_settings(paths, st, toggle_failed, cfg!(target_os = "macos"));
     menu.push(Entry::Submenu("Настройки".into(), settings));
     menu.push(Entry::Separator);
     menu.push(item("quit", "Закрыть трей", true));
@@ -236,23 +242,44 @@ fn build_settings(
 ) -> Vec<Entry> {
     let mut settings = Vec::new();
     #[cfg(any(windows, target_os = "macos"))]
-    settings.extend(preferences(paths));
-    append_cores(&mut settings, st);
-    settings.push(item(
-        "version",
-        format!("Текущая версия: mihomo-lite v{VERSION}"),
-        false,
-    ));
-    if update_available(st) {
-        if include_upgrade {
-            settings.push(item(
-                "upgrade_client",
-                format!("Обновить до v{}", st.available_update),
-                true,
+    {
+        let available = st.process_error.is_none();
+        settings.push(super::tools::rule_menu(available));
+        settings.push(super::tools::reports(available && st.running && st.api_ok));
+        settings.push(Entry::Separator);
+        settings.push(item("section:general", "ОСНОВНЫЕ", false));
+        settings.extend(preferences(paths));
+        let mut theme = Vec::new();
+        for (value, label, checked) in [
+            ("native", "Native", !super::appearance::tweed()),
+            ("tweed", "Tweed", super::appearance::tweed()),
+        ] {
+            theme.push(check(
+                format!("appearance:{value}"),
+                label,
+                !checked,
+                checked,
             ));
         }
-    } else {
-        settings.push(item("check_update", "Проверить обновления", true));
+        let current = if super::appearance::tweed() { "Tweed" } else { "Native" };
+        settings.push(Entry::Submenu(format!("Оформление · {current}"), theme));
+        settings.push(Entry::Separator);
+        settings.push(item("section:connection", "ПОДКЛЮЧЕНИЕ", false));
+    }
+    append_cores(&mut settings, st);
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        settings.push(interval_menu(paths));
+        settings.push(Entry::Separator);
+        settings.push(item("section:updates", "ОБНОВЛЕНИЯ КЛИЕНТА", false));
+    }
+    settings.push(item("check_update", format!("Проверить обновления · v{VERSION}"), true));
+    if update_available(st) && include_upgrade {
+        settings.push(item(
+            "upgrade_client",
+            format!("Обновить до v{}", st.available_update),
+            true,
+        ));
     }
     let setting = is_update_check_enabled(paths);
     let label = if setting.is_err() {
@@ -260,7 +287,7 @@ fn build_settings(
     } else if toggle_failed {
         "Автопроверка — ошибка сохранения"
     } else {
-        "Автоматическая проверка обновлений"
+        "Проверять автоматически"
     };
     settings.push(check(
         "toggle_autocheck",
@@ -315,13 +342,17 @@ fn status_shows_only_matching_latency_and_prioritizes_errors() {
     assert!(status_label(&st).contains("API"));
 }
 #[cfg(any(windows, target_os = "macos"))]
-fn subscriptions(paths: &Paths, ready: bool) -> Entry {
+fn subscriptions(paths: &Paths, ready: bool) -> (Entry, Option<[String; 2]>) {
     let Ok(list) = crate::config::accounts::Accounts::load(paths) else {
-        return item("bad_list", "Ошибка чтения подписок", false);
+        return (item("bad_list", "Ошибка чтения подписок", false), None);
     };
+    let mut dates = None;
     let mut entries = vec![item("pref:add:", "Добавить из буфера обмена…", true)];
     for a in list.entries {
         let active = list.active.as_ref() == Some(&a.url);
+        if active {
+            dates = Some(a.dates());
+        }
         let id = a.id();
         let mut actions = vec![check(
             format!("pref:use:{id}"),
@@ -359,13 +390,37 @@ fn subscriptions(paths: &Paths, ready: bool) -> Entry {
         };
         entries.push(Entry::Submenu(label, actions));
     }
-    Entry::Submenu("Подписки".into(), entries)
+    (Entry::Submenu("Подписки".into(), entries), dates)
 }
 
 #[cfg(any(windows, target_os = "macos"))]
 fn preferences(paths: &Paths) -> Vec<Entry> {
     use super::preferences::*;
     let startup = startup();
+    vec![
+        check(
+            "pref:startup",
+            "Включать трей при запуске",
+            startup.is_some(),
+            startup.unwrap_or(false),
+        ),
+        check(
+            "pref:connect",
+            "Подключать VPN при запуске",
+            true,
+            paths.cfg_dir.join(CONNECT).exists(),
+        ),
+        check(
+            "pref:mute",
+            "Уведомления",
+            true,
+            !paths.cfg_dir.join(MUTED).exists(),
+        ),
+    ]
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn interval_menu(paths: &Paths) -> Entry {
     let value =
         crate::paths::read_trimmed(&paths.autoupdate_hours()).unwrap_or_else(|| "off".into());
     let mut intervals = vec![check("pref:hours:off", "Выключено", true, value == "off")];
@@ -378,33 +433,12 @@ fn preferences(paths: &Paths) -> Vec<Entry> {
         ));
     }
     intervals.push(item("pref:hours:custom", "Другой интервал…", true));
-    let label = if value == "off" {
-        "Автообновление подписок".into()
+    let current = if value == "off" {
+        "Выкл.".into()
     } else {
-        format!("Автообновление подписок · {value} ч")
+        format!("{value} ч")
     };
-    vec![
-        check(
-            "pref:startup",
-            "Запускать трей при входе",
-            startup.is_some(),
-            startup.unwrap_or(false),
-        ),
-        check(
-            "pref:connect",
-            "Подключать VPN при запуске трея",
-            true,
-            paths.cfg_dir.join(CONNECT).exists(),
-        ),
-        check(
-            "pref:mute",
-            "Уведомления",
-            true,
-            !paths.cfg_dir.join(MUTED).exists(),
-        ),
-        Entry::Submenu(label, intervals),
-        Entry::Separator,
-    ]
+    Entry::Submenu(format!("Обновление подписок · {current}"), intervals)
 }
 
 #[cfg(all(test, any(windows, target_os = "macos")))]
@@ -416,9 +450,10 @@ fn legacy_subscription_menu_hides_the_link() {
         mihomo_bin: home.0.join("missing"),
     };
     std::fs::write(paths.subscription_url(), "https://example.invalid/secret").unwrap();
-    let Entry::Submenu(_, list) = subscriptions(&paths, true) else {
+    let (Entry::Submenu(_, list), Some(dates)) = subscriptions(&paths, true) else {
         panic!()
     };
+    assert_eq!(dates, ["Подписка обновлена · нет данных", "Срок · не указан"]);
     let Entry::Submenu(name, items) = &list[1] else {
         panic!()
     };
@@ -447,16 +482,8 @@ fn interval_menu_keeps_custom_input() {
         cfg_dir: home.0.clone(),
         mihomo_bin: home.0.join("missing"),
     };
-    let entries = preferences(&paths);
-    let options = entries
-        .iter()
-        .find_map(|e| match e {
-            Entry::Submenu(name, items) if name == "Автообновление подписок" => {
-                Some(items)
-            }
-            _ => None,
-        })
-        .unwrap();
+    let Entry::Submenu(title, options) = interval_menu(&paths) else { panic!() };
+    assert_eq!(title, "Обновление подписок · Выкл.");
     let ids: Vec<_> = options
         .iter()
         .filter_map(|e| match e {
@@ -465,4 +492,24 @@ fn interval_menu_keeps_custom_input() {
         })
         .collect();
     assert_eq!(ids, ["off", "1", "2", "4", "6", "12", "24", "custom"]);
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn header_follows_active_subscription_and_disappears_without_one() {
+    let home = crate::paths::PrivateDir::new(&std::env::temp_dir()).unwrap();
+    let paths = Paths { cfg_dir: home.0.clone(), mihomo_bin: home.0.join("missing") };
+    let file = paths.cfg_dir.join("subscriptions.json");
+    std::fs::write(file, r#"[{"name":"Old","url":"https://old.invalid"},
+        {"name":"New","url":"https://new.invalid","updated_at":1709164800,"usage":{"expire":1893456000}}]"#).unwrap();
+    let menu = || build_menu(&paths, &TrayState::default(), false, "");
+    assert!(!menu().iter().any(|e| matches!(e, Entry::Item{id,..} if id.starts_with("sub_"))));
+    std::fs::write(paths.subscription_url(), "https://new.invalid").unwrap();
+    let rows = menu();
+    assert!(matches!(&rows[0], Entry::Item{id,..} if id=="hdr"));
+    assert!(matches!(&rows[1], Entry::Item{id,title,enabled:false,..} if id=="sub_updated" && title.contains("2024")));
+    assert!(matches!(&rows[2], Entry::Item{id,title,enabled:false,..} if id=="sub_expiry" && title.starts_with("Окончание подписки · ") && (title.contains("2029") || title.contains("2030"))));
+    assert!(matches!(&rows[3], Entry::Separator));
+    assert!(matches!(&rows[4], Entry::Item{id,..} if id=="vpn_on"));
+    assert!(matches!(rows.last(), Some(Entry::Item{id,..}) if id=="quit"));
 }

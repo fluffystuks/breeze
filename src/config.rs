@@ -137,7 +137,23 @@ fn update_cfg_inner(
 
     let _lock = update_lock(paths)?;
     let accounts = accounts::Accounts::load(paths)?;
-    update_locked(paths, new_url, new_preset, timeout_override, reload, accounts, None)
+    update_locked(paths, new_url, new_preset, timeout_override, reload, accounts, None, None)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn apply_rules(paths: &Paths, before: &str, after: &str) -> Result<(), String> {
+    paths.ensure_cfg_dir().map_err(|e| e.to_string())?;
+    let _lock = update_lock(paths)?;
+    let accounts = accounts::Accounts::load(paths)?;
+    update_locked(paths, None, None, None, true, accounts, None, Some((before, after)))
+}
+
+pub(crate) fn read_rules(paths: &Paths) -> Result<Option<String>, String> {
+    match fs::read_to_string(paths.custom_rules()) {
+        Ok(content) => Ok(Some(content)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("Не удалось прочитать custom-rules.txt".into()),
+    }
 }
 
 fn update_locked(
@@ -148,6 +164,7 @@ fn update_locked(
     reload: bool,
     accounts: accounts::Accounts,
     cached: Option<(String, bool, accounts::Usage, Option<String>)>,
+    rules_edit: Option<(&str, &str)>,
 ) -> Result<(), String> {
     let preset = new_preset
         .filter(|s| !s.is_empty())
@@ -190,6 +207,7 @@ fn update_locked(
 
     println!("Скачиваю свежую подписку (пресет: {preset})...");
     let started = Instant::now();
+    let from_cache = cached.is_some();
     let (raw_body, is_clash, usage, title) = if let Some(data) = cached {
         data
     } else if timeout_override.is_some() {
@@ -213,10 +231,17 @@ fn update_locked(
     } else if !is_clash {
         println!("Обнаружена V2Ray/base64 подписка — собираю конфиг (пресет: {preset})...");
     }
-    let custom = fs::read_to_string(paths.custom_rules()).ok();
+    let saved = read_rules(paths)?;
+    let custom = rules_edit.map(|(_, after)| after).or(saved.as_deref());
     let cfg_yaml = build_profile(
-        is_clash.then_some(raw_body.as_str()), &saved_mode, &api_secret, &preset, custom.as_deref(),
+        is_clash.then_some(raw_body.as_str()), &saved_mode, &api_secret, &preset, custom,
     )?;
+    if let Some((_, after)) = rules_edit {
+        let has_rules = after.lines().map(str::trim).any(|s| !s.is_empty() && !s.starts_with('#'));
+        if has_rules && !cfg_yaml.lines().any(|line| line.starts_with("rules:")) {
+            return Err("Профиль не содержит раздела rules".into());
+        }
+    }
     let cfg_yaml = if file_fixture {
         format!(r#"mixed-port: 7890
 allow-lan: false
@@ -333,10 +358,16 @@ rules:
         files.push((paths.sub_txt(), raw_body.clone()));
     }
     let cache = accounts.entries.iter().find(|a| a.url == url).map(|a| a.cache(paths));
-    files.push(accounts.refreshed(paths, &url, usage, title)?);
+    files.push(accounts.refreshed(paths, &url, usage, title, from_cache)?);
     files.push((paths.subscription_url(), format!("{url}\n")));
     if let Some(p) = new_preset.filter(|s| !s.is_empty()) {
         files.push((paths.preset_txt(), format!("{p}\n")));
+    }
+    if let Some((before, after)) = rules_edit {
+        if read_rules(paths)?.as_deref().unwrap_or_default() != before {
+            return Err("Правила изменились. Откройте редактор заново".into());
+        }
+        files.push((paths.custom_rules(), after.to_owned()));
     }
     if managed_meowz {
         files.push((paths.config_yaml(), cfg_yaml.clone()));
@@ -411,6 +442,41 @@ mod meow_fixtures;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn edited_rules_commit_with_both_profile_formats_and_reject_stale_edits() {
+        for clash in [true, false] {
+            let home = crate::paths::PrivateDir::new(&env::temp_dir()).unwrap();
+            let paths = Paths { cfg_dir: home.0.clone(), mihomo_bin: "/usr/bin/true".into() };
+            let rule = "DOMAIN-SUFFIX,example.org,DIRECT\n";
+            let update = |before, after| {
+                let cached = ("proxies: []\nrules:\n  - MATCH,REJECT\n".into(), clash, Default::default(), None);
+                update_locked(&paths, Some("https://example.invalid/test"), Some("custom"),
+                    None, false, accounts::Accounts::load(&paths).unwrap(), Some(cached), Some((before, after)))
+            };
+            update("", rule).unwrap();
+            let saved = fs::read_to_string(paths.config_yaml()).unwrap();
+            assert!(saved.contains(rule.trim()));
+            assert!(update("", "MATCH,DIRECT").unwrap_err().contains("Правила изменились"));
+            assert_eq!(fs::read_to_string(paths.custom_rules()).unwrap(), rule);
+            assert_eq!(fs::read_to_string(paths.config_yaml()).unwrap(), saved);
+            update(rule, "").unwrap();
+            assert!(!fs::read_to_string(paths.config_yaml()).unwrap().contains(rule.trim()));
+        }
+    }
+
+    #[test]
+    fn profile_and_rules_roll_back_together_on_reload_failure() {
+        let home = crate::paths::PrivateDir::new(&env::temp_dir()).unwrap();
+        let paths = Paths { cfg_dir: home.0.clone(), mihomo_bin: home.0.join("missing") };
+        let files = vec![(paths.custom_rules(), "new rules".into()), (paths.config_yaml(), "new profile".into())];
+        fs::write(paths.config_yaml(), "original").unwrap();
+        let result = save_checked(&paths, files, || Err("reload failed".into()));
+        assert!(matches!(result, Err(CommitError::Unchanged(_))));
+        assert!(!paths.custom_rules().exists());
+        assert_eq!(fs::read_to_string(paths.config_yaml()).unwrap(), "original");
+    }
 
     #[test]
     fn failed_core_install_restores_wintun() {

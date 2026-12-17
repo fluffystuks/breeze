@@ -62,7 +62,7 @@ const DIALOG: &str = "Не удалось открыть диалог или п�
 const BUSY: &str = "Подписки изменились или обновляются. Повторите действие";
 
 // Only static scripts reach the interpreter. Subscription URLs stay out of argv and menu IDs.
-fn dialog(kind: &str, prompt: &str, initial: &str) -> Result<Option<String>> {
+pub(super) fn dialog(kind: &str, prompt: &str, initial: &str) -> Result<Option<String>> {
     #[cfg(target_os = "macos")]
     let mut cmd = {
         let mut c = std::process::Command::new("/usr/bin/osascript");
@@ -109,15 +109,37 @@ switch ($env:ML_KIND) {
     Ok((!s.is_empty()).then(|| s.to_owned()))
 }
 
-fn clipboard() -> Result<String> {
+pub(super) fn clipboard() -> Result<String> {
     dialog("clipboard", "", "")?
-        .filter(|s| {
-            s.starts_with("https://")
-                && s.len() > 8
-                && !s.contains(char::is_whitespace)
-                && !s.contains(char::is_control)
-        })
+        .filter(|s| valid_subscription(s))
         .ok_or("Скопируйте одну HTTPS-ссылку на подписку")
+}
+
+fn valid_subscription(s: &str) -> bool {
+    s.starts_with("https://")
+        && s.as_bytes()
+            .get(8)
+            .is_some_and(|c| !matches!(c, b'/' | b'?' | b'#'))
+        && ureq::get(s)
+            .request_url()
+            .is_ok_and(|url| url.as_url().has_host())
+        && !s.contains(char::is_whitespace)
+        && !s.contains(char::is_control)
+}
+
+#[test]
+fn clipboard_requires_one_https_url() {
+    assert!(valid_subscription("https://example.invalid/sub?token=test"));
+    for bad in [
+        "http://example.invalid",
+        "https://",
+        "https:///abc",
+        "https://?token",
+        "https://x.invalid\nhttps://y.invalid",
+        "https://x.invalid bad",
+    ] {
+        assert!(!valid_subscription(bad));
+    }
 }
 
 pub fn handle(paths: &Paths, id: &str) -> Result<()> {
@@ -307,6 +329,7 @@ pub fn handle(paths: &Paths, id: &str) -> Result<()> {
                 let _ = fs::remove_file(a.cache(paths));
                 a.url = url.ok_or(FAILED)?;
                 a.usage = Default::default();
+                a.updated_at = None;
                 let url = a.url.clone();
                 if let Some((usage, title)) = metadata {
                     list.apply_metadata(&url, usage, title);

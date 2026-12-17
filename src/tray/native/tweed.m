@@ -50,7 +50,20 @@ static void label(NSAttributedString *s, CGFloat x, CGFloat y, CGFloat width) {
 - (void)drawRect:(NSRect)dirty {
     NSDictionary *row=self.entry;
     NSString *key=row[@"id"], *title=row[@"title"], *value=row[@"value"];
-    if ([key isEqual:@"separator"]) { fillBox(NSMakeRect(8,5,256,1),0,0x4E4738); return; }
+    BOOL preset=[key hasPrefix:@"tool:preset:"];
+    BOOL grouped=[row[@"settings"] boolValue];
+    if ([key hasPrefix:@"section:"]) {
+        label(line(title,tweedText(10),0xA99B80,1.4),11,9,268);
+        return;
+    }
+    if ([key isEqual:@"separator"]) {
+        fillBox(NSMakeRect(8,grouped?6:5,NSWidth(self.bounds)-16,1),0,grouped?0x514A39:0x4E4738);
+        return;
+    }
+    if ([key isEqual:@"sub_updated"] || [key isEqual:@"sub_expiry"]) {
+        label(line(title,tweedText(12),0xB6AA90,0),11,2,250);
+        return;
+    }
     if ([key isEqual:@"hdr"]) {
         BOOL on=[value isEqual:@"ON"], err=[value isEqual:@"ERR"], wait=[value isEqual:@"WAIT"];
         // The shared lamp is centred at x=30 in toast coordinates.
@@ -67,31 +80,40 @@ static void label(NSAttributedString *s, CGFloat x, CGFloat y, CGFloat width) {
     }
     if (self.hot || self.highlighted) fillBox(self.bounds,7,self.highlighted?0x514733:0x403B2E);
     BOOL checked=[row[@"checked"] boolValue];
-    CGFloat end=261;
+    CGFloat end=NSWidth(self.bounds)-11;
     if ([key isEqual:@"vpn_on"] || [key isEqual:@"vpn_off"]) {
         fillBox(NSMakeRect(232,9,29,15),3,0x6B604C);
         fillBox(NSMakeRect(233,10,27,13),2,0x1B1A15);
         fillBox(NSMakeRect(checked?248:235,12,10,9),1,[value isEqual:@"WAIT"]?0xCC9547:checked?0x9ABA7A:0x887E69);
         end=226;
-    } else if ([row[@"children"] count]) {
-        label(line(@"›",[NSFont systemFontOfSize:19],0xB6AA90,0),252,4,12);
-        end=242;
+    } else if (preset || [row[@"children"] count] || [key isEqual:@"check_update"]) {
+        if (preset) {
+            if (checked) label(line(@"✓",[NSFont systemFontOfSize:18],0xA6BC88,0),end-17,5,19);
+            end-=23;
+        }
+        if ([row[@"children"] count]) {
+            label(line(@"›",[NSFont systemFontOfSize:19],0xB6AA90,0),end-9,4,12);
+            end-=19;
+        }
         if (value.length) {
             NSAttributedString *detail=line(value,tweedText(12),0xB6AA90,0);
             end-=MIN(125,detail.size.width);
             label(detail,end,9,126); end-=6;
         }
+    } else if (grouped && checked) {
+        label(line(@"✓",[NSFont systemFontOfSize:18],0xA6BC88,0),end-17,5,19);
+        end-=23;
     } else if (checked || [key isEqual:@"ui"]) {
         label(line(checked?@"✓":@"↗",[NSFont systemFontOfSize:13],checked?0x9ABA7A:0xB6AA90,0),247,NSMidY(self.bounds)-8,16);
         end=241;
     }
-    if ([key isEqual:@"toggle_autocheck"]) {
-        [line(title,tweedText(13.5),self.enabled?0xEEE0BF:0x9E9178,0)
+    if (NSHeight(self.bounds)>33 && [key isEqual:@"toggle_autocheck"]) {
+        [line(title,tweedText(grouped?14:13.5),self.enabled?0xEEE0BF:0x9E9178,0)
             drawWithRect:NSMakeRect(11,7,226,42)
             options:NSStringDrawingUsesLineFragmentOrigin|NSStringDrawingTruncatesLastVisibleLine];
         return;
     }
-    label(line(title,tweedText(13.5),!self.enabled?0x9E9178:[key isEqual:@"quit"]?0xC3B69C:0xEEE0BF,0),11,8,end-11);
+    label(line(title,tweedText((grouped || preset)?14:13.5),!self.enabled && !(preset && checked)?0x9E9178:[key isEqual:@"quit"]?0xC3B69C:0xEEE0BF,0),11,8,end-11);
 }
 @end
 
@@ -175,11 +197,16 @@ static void label(NSAttributedString *s, CGFloat x, CGFloat y, CGFloat width) {
 }
 - (instancetype)initRows:(NSArray *)rows anchor:(NSRect)a work:(NSRect)work submenu:(BOOL)sub {
     MLList *list=[[MLList alloc] initWithFrame:NSZeroRect];
+    BOOL grouped=[rows.firstObject[@"settings"] boolValue];
+    CGFloat width=grouped?304:286;
     CGFloat y=0;
     for (NSDictionary *entry in rows) {
         NSString *key=entry[@"id"];
-        CGFloat h=[key isEqual:@"hdr"]?66:[key isEqual:@"separator"]?11:[key isEqual:@"toggle_autocheck"]?50:33;
-        MLRow *r=[[MLRow alloc] initWithFrame:NSMakeRect(0,y,272,h)];
+        CGFloat h=[key isEqual:@"hdr"]?66:[key isEqual:@"separator"]?(grouped?13:11):33;
+        if ([key hasPrefix:@"section:"]) h=27;
+        if ([key isEqual:@"toggle_autocheck"] && [entry[@"title"] length]>32) h=50;
+        if ([key isEqual:@"sub_updated"] || [key isEqual:@"sub_expiry"]) h=20;
+        MLRow *r=[[MLRow alloc] initWithFrame:NSMakeRect(0,y,width-14,h)];
         r.entry=entry; r.bordered=NO; r.enabled=[entry[@"enabled"] boolValue];
         r.title=entry[@"title"]; if (r.title.length>24) r.toolTip=r.title;
         r.accessibilityLabel=[NSString stringWithFormat:@"%@ %@",r.title,entry[@"value"]];
@@ -190,13 +217,13 @@ static void label(NSAttributedString *s, CGFloat x, CGFloat y, CGFloat width) {
             options:NSTrackingMouseEnteredAndExited|NSTrackingActiveAlways|NSTrackingInVisibleRect owner:r userInfo:nil]];
         [list addSubview:r]; y+=h;
     }
-    list.frame=NSMakeRect(0,0,272,y);
+    list.frame=NSMakeRect(0,0,width-14,y);
     CGFloat h=MIN(y+14,NSHeight(work));
-    CGFloat x=sub?NSMaxX(a)+7:NSMidX(a)-143;
-    if (sub && x+286>NSMaxX(work)) x=NSMinX(a)-293;
-    x=MAX(NSMinX(work),MIN(x,NSMaxX(work)-286));
+    CGFloat x=sub?NSMaxX(a)+7:NSMidX(a)-width/2;
+    if (sub && x+width>NSMaxX(work)) x=NSMinX(a)-width-7;
+    x=MAX(NSMinX(work),MIN(x,NSMaxX(work)-width));
     CGFloat top=MIN(NSMaxY(work),sub?NSMaxY(a)+7:NSMinY(a)-3);
-    NSRect frame=NSMakeRect(round(x),MAX(NSMinY(work),top-h),286,h);
+    NSRect frame=NSMakeRect(round(x),MAX(NSMinY(work),top-h),width,h);
     self=[super initWithContentRect:frame styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
     if (!self) return nil;
@@ -204,8 +231,8 @@ static void label(NSAttributedString *s, CGFloat x, CGFloat y, CGFloat width) {
     self.work=work; self.list=list; self.releasedWhenClosed=NO; self.opaque=NO; self.backgroundColor=NSColor.clearColor;
     self.hasShadow=YES; self.hidesOnDeactivate=NO; self.level=NSPopUpMenuWindowLevel;
     self.animationBehavior=NSWindowAnimationBehaviorNone;
-    self.contentView=[[MLBorder alloc] initWithFrame:NSMakeRect(0,0,286,h)];
-    NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSMakeRect(7,7,272,h-14)];
+    self.contentView=[[MLBorder alloc] initWithFrame:NSMakeRect(0,0,width,h)];
+    NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSMakeRect(7,7,width-14,h-14)];
     scroll.drawsBackground=NO; scroll.documentView=list;
     [self.contentView addSubview:scroll];
     return self;

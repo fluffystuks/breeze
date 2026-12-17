@@ -226,7 +226,33 @@ fn install_system_client(src: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn tray_core_install(dest: &Path) -> bool {
+    dest == Path::new(crate::paths::MAC_CORE) && env::args().nth(1).as_deref() == Some("tray")
+}
+
 fn install_binary(src: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if tray_core_install(dest) {
+        // Stage in the root-owned service directory and publish by rename.
+        // Never interpolate a path in AppleScript or a shell command.
+        let digest = ring::digest::digest(&ring::digest::SHA256,
+            &fs::read(src).map_err(|e| e.to_string())?);
+        let hash: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let script = r#"set -eu
+cd /Library/PrivilegedHelperTools/mihomo-lite
+stage=$(/usr/bin/mktemp -d .upgrade.XXXXXXXX)
+trap '/bin/rm -f "$stage/mihomo"; /bin/rmdir "$stage"' EXIT
+/usr/bin/install -o root -g wheel -m 755 "$1" "$stage/mihomo"
+actual=$(/usr/bin/shasum -a 256 "$stage/mihomo")
+test "${actual%% *}" = "$2"
+/bin/mv -f "$stage/mihomo" mihomo"#;
+        let status = Command::new("/usr/bin/osascript").args(["-e", r#"on run argv
+    set cmd to "/bin/bash -c " & quoted form of (item 1 of argv) & " install " & quoted form of (item 2 of argv) & " " & quoted form of (item 3 of argv)
+    do shell script cmd with administrator privileges
+end run"#, script]).arg(src).arg(hash).status().map_err(|e| e.to_string())?;
+        return if status.success() { Ok(()) } else { Err("Установка mihomo отменена или завершилась ошибкой".into()) };
+    }
     #[cfg(unix)]
     let elevate = if cfg!(target_os = "linux") && env::var("MIHOMO_TRAY_UPGRADE").as_deref() == Ok("1") {
         "pkexec"
@@ -264,10 +290,21 @@ fn switch_core(paths: &Paths, candidate: &std::path::Path, work: crate::paths::P
         fs::copy(dest, &backup).map_err(|e| format!("Не удалось сохранить ядро: {e}"))?;
     }
     let running = is_mihomo_running();
+    #[cfg(target_os = "macos")]
+    let staged = tray_core_install(dest);
+    #[cfg(not(target_os = "macos"))]
+    let staged = false;
+    // The running process retains its old executable across an atomic rename.
+    // Cancelling the authorization prompt must leave that process running.
+    if staged {
+        install_binary(candidate, dest)?;
+    }
     if running && (!had_core || !stop_for_upgrade(paths)) {
+        if staged && had_core { install_binary(&backup, dest)?; }
         return Err("Не удалось безопасно остановить ядро".into());
     }
-    let result = install_binary(candidate, dest).and_then(|_| {
+    let installed = if staged { Ok(()) } else { install_binary(candidate, dest) };
+    let result = installed.and_then(|_| {
         if running && (cmd_on(paths, true) != 0 || !crate::api::wait_for_api(paths)) {
             return Err("Новое ядро не запустилось или API недоступен".into());
         }

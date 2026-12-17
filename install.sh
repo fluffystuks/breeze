@@ -258,5 +258,10 @@ fi
 
 echo "Готово! Выполните:"
 echo "  source $SHELL_RC"
-echo "  vpn add <ссылка_на_подписку>"
-echo "  vpn on"
+if [ "$OS" = Darwin ]; then
+  echo "  vpn tray on"
+  echo "При первом запуске настройте подписку в окне приложения."
+else
+  echo "  vpn add <ссылка_на_подписку>"
+  echo "  vpn on"
+fi

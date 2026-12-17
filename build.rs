@@ -8,10 +8,14 @@ fn main() {
         println!("cargo:rerun-if-changed=src/tray/native/toast.m");
         println!("cargo:rerun-if-changed=src/tray/native/tweed.h");
         println!("cargo:rerun-if-changed=src/tray/native/tweed.m");
+        println!("cargo:rerun-if-changed=src/tray/native/servers.m");
+        println!("cargo:rerun-if-changed=src/tray/native/setup.m");
         cc::Build::new()
             .file("src/tray/native/panel.m")
             .file("src/tray/native/toast.m")
             .file("src/tray/native/tweed.m")
+            .file("src/tray/native/servers.m")
+            .file("src/tray/native/setup.m")
             .flag("-fobjc-arc")
             .compile("tray_panel");
         println!("cargo:rustc-link-lib=framework=AppKit");
