@@ -132,7 +132,9 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
 
     check_client_version(&tmp_exe, &remote)?;
 
-    let tray_was_running = is_tray_running();
+    // A tray-initiated upgrade hands restart back to the waiting tray.
+    let tray_reloads_itself = env::var("MIHOMO_TRAY_UPGRADE").as_deref() == Ok("1");
+    let tray_was_running = !tray_reloads_itself && is_tray_running();
     if tray_was_running {
         stop_tray();
         for _ in 0..10 {

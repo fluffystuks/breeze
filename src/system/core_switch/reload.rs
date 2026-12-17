@@ -210,9 +210,7 @@ pub(super) fn rules_only_reload(active: &str, candidate: &str) -> Result<bool> {
             .as_ref()
             .is_some_and(serde_yaml_ng::Value::is_sequence)
     {
-        return Err(
-            "MeowZ пока поддерживает полную перезагрузку только при изменении списка rules".into(),
-        );
+        return Err(super::RULES_ONLY_ERROR.into());
     }
     Ok(old_rules != new_rules)
 }

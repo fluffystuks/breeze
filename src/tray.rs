@@ -29,8 +29,10 @@ pub fn run_tray(paths: &Paths) -> i32 {
 
 #[cfg(any(target_os = "macos", windows, feature = "linux-tray"))]
 mod native {
+    mod client;
     mod icon;
     mod menu;
+    mod notify;
     #[cfg(target_os = "macos")]
     mod panel;
     #[cfg(windows)]
@@ -52,7 +54,6 @@ mod native {
     use crate::api::{
         api_get, api_request, last_delay, percent_encode, resolve_active_chain, resolve_group_name, tray_get,
     };
-    use crate::config::update_and_reload;
     use crate::{core::Core, system::core_switch::{self, CoreInfo}};
     use crate::paths::{Paths, VERSION};
     use crate::presets::save_mode;
@@ -141,8 +142,9 @@ mod native {
         StateUpdated(TrayState),
         Polled(Arc<TrayState>, TrayState),
         MenuClicked(MenuId),
-        #[cfg(any(windows, target_os = "macos"))]
-        RefreshMode,
+        RefreshClient,
+        Notice(String, bool, bool),
+        UpgradeFinished,
         #[cfg(windows)]
         PanelClick(i32, i32),
         #[cfg(windows)]
@@ -277,24 +279,24 @@ mod native {
         Some(st)
     }
 
-    fn check_update_if_due(paths: &Paths, manual: bool) -> String {
+    fn check_update_if_due(paths: &Paths, manual: bool) -> Option<String> {
         if !manual && !matches!(is_update_check_enabled(paths), Ok(true)) {
-            return String::new();
+            return Some(String::new());
         }
         let st = read_update_state(paths);
         let now = now_unix_secs();
         if !manual && now.saturating_sub(st.checked_at) < 12 * 3600 {
             if is_version_greater(&st.latest_version, VERSION) {
-                return st.latest_version;
+                return Some(st.latest_version);
             }
-            return String::new();
+            return Some(String::new());
         }
         if let Some(remote) = fetch_remote_version(4) {
             let has_update = is_version_greater(&remote, VERSION);
             let notified = if has_update {
                 remote.clone()
             } else {
-                st.notified_version
+                st.notified_version.clone()
             };
             write_update_state(
                 paths,
@@ -305,10 +307,65 @@ mod native {
                 },
             );
             if has_update {
-                return remote;
+                if !manual && st.notified_version != remote {
+                    notify::show(&format!("Доступно обновление до v{remote}"));
+                }
+                return Some(remote);
             }
+            return Some(String::new());
         }
-        String::new()
+        None
+    }
+
+    fn tray_command() -> std::io::Result<std::process::Command> {
+        let exe = std::env::current_exe()?;
+        #[cfg(unix)]
+        let mut cmd = std::process::Command::new(exe);
+        #[cfg(windows)]
+        let mut cmd = crate::windows::hidden(exe);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        Ok(cmd)
+    }
+
+    fn subscription_result(result: std::io::Result<std::process::Output>) -> &'static str {
+        match result {
+            Ok(output) if output.status.success() => "Подписка обновлена",
+            Ok(output) if String::from_utf8_lossy(&output.stderr)
+                .lines().any(|line| line == core_switch::RULES_ONLY_ERROR) =>
+            {
+                "MeowZ не применил подписку. На ходу можно менять только правила"
+            }
+            Ok(_) => "Не удалось обновить подписку. Подробности в vpn update",
+            Err(_) => "Не удалось запустить обновление подписки",
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subscription_notice_only_exposes_known_errors() {
+        let failed = |reason: &str| std::process::Command::new("/bin/sh")
+            .args(["-c", r#"echo "$1" >&2; exit 1"#, "test", reason]).output();
+        assert!(subscription_result(failed(core_switch::RULES_ONLY_ERROR)).contains("MeowZ"));
+        assert!(!subscription_result(failed("https://example.org/secret")).contains("secret"));
+        assert_eq!(subscription_result(std::process::Command::new("/usr/bin/true").output()),
+                   "Подписка обновлена");
+    }
+
+    fn check_message(found: Option<&str>) -> String {
+        match found {
+            None => "Не удалось проверить обновления".into(),
+            Some("") => format!("Установлена последняя версия v{VERSION}"),
+            Some(version) => format!("Доступно обновление до v{version}"),
+        }
+    }
+
+    #[test]
+    fn manual_check_distinguishes_failure_current_and_available() {
+        assert!(check_message(None).starts_with("Не удалось"));
+        assert!(check_message(Some("")).contains(VERSION));
+        assert_eq!(check_message(Some("2.0.0")), "Доступно обновление до v2.0.0");
     }
 
     fn select_core(paths: &Paths, id: &str) -> Result<(), String> {
@@ -355,6 +412,7 @@ mod native {
     }
 
     pub fn run(paths: Paths) -> i32 {
+        let running_client = client::RunningClient::detect();
         #[allow(unused_mut)]
         let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
         #[cfg(target_os = "macos")]
@@ -382,7 +440,15 @@ mod native {
         let mut lite = matches!(crate::system::tray_mode(&paths), Ok("lite"));
         #[cfg(not(any(windows, target_os = "macos")))]
         let lite = true;
-        let initial_menu = build_menu(&paths, &initial_state, false, lite);
+        let mut notice = String::new();
+        if std::env::var("MIHOMO_TRAY_PREVIOUS_VERSION").is_ok_and(|old| is_version_greater(VERSION, &old)) {
+            notice = format!("Клиент обновлён до v{VERSION}");
+            #[cfg(target_os = "macos")]
+            panel::notice(&notice, false, false);
+            #[cfg(not(target_os = "macos"))]
+            notify::show(&notice);
+        }
+        let initial_menu = build_menu(&paths, &initial_state, false, lite, &notice);
 
         let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(initial_menu))
@@ -420,13 +486,13 @@ mod native {
         thread::spawn(move || {
             let mut ticks: u64 = 0;
             loop {
-                #[cfg(any(windows, target_os = "macos"))]
-                if poll_proxy.send_event(UserEvent::RefreshMode).is_err() {
+                if poll_proxy.send_event(UserEvent::RefreshClient).is_err() {
                     break;
                 }
                 let previous = poll_state.lock().unwrap().clone();
                 let update = if ticks % 50 == 0 {
                     check_update_if_due(&poll_paths, false)
+                        .unwrap_or_else(|| previous.available_update.clone())
                 } else {
                     previous.available_update.clone()
                 };
@@ -456,6 +522,15 @@ mod native {
 
             if let Event::UserEvent(user_ev) = event {
                 match user_ev {
+                    UserEvent::Notice(message, _busy, _failed) => {
+                        notice = message;
+                        #[cfg(target_os = "macos")]
+                        panel::notice(&notice, _busy, _failed);
+                        #[cfg(not(target_os = "macos"))]
+                        notify::show(&notice);
+                        let menu = build_menu(&paths, &last_state, false, lite, &notice);
+                        tray_icon.set_menu(Some(Box::new(menu)));
+                    }
                     // An action may have finished while an earlier poll was in flight.
                     UserEvent::Polled(previous, _) if !Arc::ptr_eq(&previous, &last_state) => {}
                     UserEvent::StateUpdated(st) | UserEvent::Polled(_, st) => {
@@ -466,7 +541,7 @@ mod native {
                         if text != tooltip && tray_icon.set_tooltip(Some(&text)).is_ok() {
                             tooltip = text;
                         }
-                        let new_menu = build_menu(&paths, &st, false, lite);
+                        let new_menu = build_menu(&paths, &st, false, lite, &notice);
                         tray_icon.set_menu(Some(Box::new(new_menu)));
                         #[cfg(windows)]
                         if let Some(panel) = &mut panel {
@@ -489,33 +564,69 @@ mod native {
                             panel.navigate(settings, &paths, &last_state);
                         }
                     }
-                    #[cfg(any(windows, target_os = "macos"))]
-                    UserEvent::RefreshMode => {
-                        let Ok(mode) = crate::system::tray_mode(&paths) else { return };
-                        if lite == (mode == "lite") { return; }
-                        lite = mode == "lite";
-                        #[cfg(windows)]
-                        {
-                            panel = if lite { None } else {
-                                windows_panel::Panel::install(&tray_icon, proxy.clone())
-                            };
-                            tray_icon.set_show_menu_on_left_click(panel.is_none());
+                    UserEvent::UpgradeFinished => {
+                        match &running_client {
+                            Some(client) if client.replaced() => {
+                                let _ = proxy.send_event(UserEvent::RefreshClient);
+                            }
+                            Some(_) => {
+                                let mut state = (*last_state).clone();
+                                state.available_update.clear();
+                                let _ = proxy.send_event(UserEvent::StateUpdated(state));
+                                let _ = proxy.send_event(UserEvent::Notice(check_message(Some("")), false, false));
+                            }
+                            None => {
+                                let _ = proxy.send_event(UserEvent::Notice(
+                                    "Перезапустите трей для проверки версии".into(), false, true,
+                                ));
+                            }
                         }
-                        #[cfg(target_os = "macos")]
-                        {
-                            tray_icon.set_show_menu_on_left_click(lite);
-                            if !lite { panel::update(&last_state); }
+                    }
+                    UserEvent::RefreshClient => {
+                        if let Some(client) = &running_client {
+                            match client.restart_if_replaced(&paths.cfg_dir) {
+                                Ok(true) => {
+                                    *control_flow = ControlFlow::Exit;
+                                    return;
+                                }
+                                Ok(false) => {}
+                                Err(e) => {
+                                    eprintln!("Не удалось перезапустить трей: {e}");
+                                    let message = "Клиент обновлён. Перезапустите трей вручную";
+                                    if notice != message {
+                                        let _ = proxy.send_event(UserEvent::Notice(message.into(), false, true));
+                                    }
+                                }
+                            }
                         }
-                        tray_icon.set_menu(Some(Box::new(build_menu(&paths, &last_state, false, lite))));
+                        #[cfg(any(windows, target_os = "macos"))]
+                        {
+                            let Ok(mode) = crate::system::tray_mode(&paths) else { return };
+                            if lite == (mode == "lite") { return; }
+                            lite = mode == "lite";
+                            #[cfg(windows)]
+                            {
+                                panel = if lite { None } else {
+                                    windows_panel::Panel::install(&tray_icon, proxy.clone())
+                                };
+                                tray_icon.set_show_menu_on_left_click(panel.is_none());
+                            }
+                            #[cfg(target_os = "macos")]
+                            {
+                                tray_icon.set_show_menu_on_left_click(lite);
+                                if !lite { panel::update(&last_state); }
+                            }
+                            tray_icon.set_menu(Some(Box::new(build_menu(&paths, &last_state, false, lite, &notice))));
+                        }
                     }
                     UserEvent::MenuClicked(id) => {
                         #[cfg(any(windows, target_os = "macos"))]
                         if let Some(mode) = id.0.strip_prefix("tray:") {
                             if let Err(e) = crate::system::set_tray_mode(&paths, mode) {
                                 eprintln!("Не удалось сохранить интерфейс трея: {e}");
-                                tray_icon.set_menu(Some(Box::new(build_menu(&paths, &last_state, false, lite))));
+                                tray_icon.set_menu(Some(Box::new(build_menu(&paths, &last_state, false, lite, &notice))));
                             } else {
-                                let _ = proxy.send_event(UserEvent::RefreshMode);
+                                let _ = proxy.send_event(UserEvent::RefreshClient);
                             }
                             return;
                         }
@@ -535,7 +646,7 @@ mod native {
                             if let Err(e) = &result {
                                 eprintln!("Не удалось изменить автопроверку обновлений: {e}");
                             }
-                            let new_menu = build_menu(&paths, &last_state, result.is_err(), lite);
+                            let new_menu = build_menu(&paths, &last_state, result.is_err(), lite, &notice);
                             #[cfg(windows)]
                             if let Some(panel) = &mut panel {
                                 panel.refresh(&paths, &last_state, result.is_err());
@@ -551,6 +662,9 @@ mod native {
                         let act_upd = last_state.available_update.clone();
 
                         thread::spawn(move || {
+                            let report = |message: &str, busy, failed| {
+                                let _ = act_proxy.send_event(UserEvent::Notice(message.into(), busy, failed));
+                            };
                             if let Some(id) = action_id.strip_prefix("core:") {
                                 let result = select_core(&act_paths, id);
                                 let mut fresh = fetch_state(&act_paths, &act_upd);
@@ -565,7 +679,12 @@ mod native {
                             } else if action_id == "vpn_off" {
                                 cmd_off(&act_paths);
                             } else if action_id == "update_sub" {
-                                update_and_reload(&act_paths, None, None);
+                                report("Обновляем подписку…", true, false);
+                                let result = tray_command().and_then(|mut cmd| {
+                                    cmd.arg("update").stderr(std::process::Stdio::piped()).output()
+                                });
+                                let failed = !result.as_ref().is_ok_and(|out| out.status.success());
+                                report(subscription_result(result), false, failed);
                             } else if action_id == "ping" {
                                 let enc = percent_encode(&act_group);
                                 let _ = api_get(
@@ -588,26 +707,25 @@ mod native {
                                     eprintln!("Не удалось переключить сервер: {e}");
                                 }
                             } else if action_id == "check_update" {
+                                report("Проверяем обновления…", true, false);
                                 let found = check_update_if_due(&act_paths, true);
-                                let fresh = fetch_state(&act_paths, &found);
+                                report(&check_message(found.as_deref()), false, found.is_none());
+                                let fresh = fetch_state(&act_paths, found.as_deref().unwrap_or(&act_upd));
                                 let _ = act_proxy.send_event(UserEvent::StateUpdated(fresh));
                                 return;
                             } else if action_id == "upgrade_client" {
-                                if let Ok(exe) = std::env::current_exe() {
-                                    #[cfg(target_os = "macos")]
-                                    let mut updater = std::process::Command::new(exe);
-                                    #[cfg(target_os = "linux")]
-                                    let mut updater = {
-                                        let mut command = std::process::Command::new(exe);
-                                        command.env("MIHOMO_TRAY_UPGRADE", "1");
-                                        command
-                                    };
-                                    #[cfg(windows)]
-                                    let mut updater = crate::windows::hidden(exe);
-                                    if let Err(e) = updater.args(["upgrade", "client"]).spawn() {
-                                        eprintln!("Не удалось запустить обновление: {e}");
+                                report("Обновляем клиент…", true, false);
+                                if let Ok(mut updater) = tray_command() {
+                                    updater.env("MIHOMO_TRAY_UPGRADE", "1").args(["upgrade", "client"]);
+                                    match updater.status() {
+                                        Ok(status) if status.success() => {
+                                            let _ = act_proxy.send_event(UserEvent::UpgradeFinished);
+                                            return;
+                                        }
+                                        _ => {}
                                     }
                                 }
+                                report("Не удалось обновить клиент", false, true);
                                 return;
                             }
 

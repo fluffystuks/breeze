@@ -13,8 +13,16 @@ thread_local! {
 extern "C" {
     fn ml_update(json: *const c_char, action: extern "C" fn(*const c_char));
     fn ml_toggle();
+    fn ml_notice(text: *const c_char, busy: bool, failed: bool);
     fn ml_shown() -> bool;
     fn ml_settings(menu: *mut std::ffi::c_void);
+}
+
+pub(super) fn notice(message: &str, busy: bool, failed: bool) {
+    if let Ok(text) = CString::new(message) {
+        // Called on the AppKit event thread. ml_notice copies the string synchronously.
+        unsafe { ml_notice(text.as_ptr(), busy, failed) };
+    }
 }
 
 pub(super) fn set_settings(settings: Option<&tray_icon::menu::Submenu>) {

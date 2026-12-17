@@ -76,11 +76,14 @@ fn append_cores(menu: &Submenu, state: &TrayState) {
     let _ = menu.append(&choices);
 }
 
-pub(super) fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool, _lite: bool) -> Menu {
+pub(super) fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool, _lite: bool, notice: &str) -> Menu {
     let menu = Menu::new();
 
     let status = status_label(st);
     let _ = menu.append(&MenuItem::with_id("hdr", status, false, None));
+    if !notice.is_empty() {
+        let _ = menu.append(&MenuItem::with_id("notice", notice, false, None));
+    }
     if let Some(error) = &st.core_error {
         let _ = menu.append(&MenuItem::with_id("core_error", error, false, None));
     }
