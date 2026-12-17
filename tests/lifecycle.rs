@@ -25,6 +25,7 @@ fn offline_start_and_service_failures() {
             .output()
             .unwrap()
     };
+    fs::write(dir.join("update-check.off"), "").unwrap();
     fs::write(dir.join("subscription.url"), "https://127.0.0.1:0/").unwrap();
     assert!(!run(&["on"]).status.success());
     assert!(!dir.join("calls").exists());

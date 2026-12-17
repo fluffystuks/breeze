@@ -280,7 +280,7 @@ pub(crate) fn uninstall_helper(paths: &Paths) -> Result<()> {
 }
 
 #[cfg(unix)]
-pub(crate) fn start_meowz(paths: &Paths, restart: bool) -> Result<()> {
+pub(crate) fn start_meowz(paths: &Paths, restart: bool) -> Result<bool> {
     let _lock = update_lock(paths)?;
     if managed(paths)? != Core::MeowZ {
         return Err("Ядро изменилось. Повторите команду.".into());
@@ -296,7 +296,7 @@ pub(crate) fn start_meowz(paths: &Paths, restart: bool) -> Result<()> {
     let mut service = PlatformService(paths);
     let groups = match service.running()? {
         Some(Core::Mihomo) => return Err("mihomo ещё запущен".into()),
-        Some(Core::MeowZ) if !restart => return Ok(()),
+        Some(Core::MeowZ) if !restart => return Ok(false),
         Some(Core::MeowZ) => {
             let groups = service.groups()?;
             service.stop(Core::MeowZ)?;
@@ -310,7 +310,7 @@ pub(crate) fn start_meowz(paths: &Paths, restart: bool) -> Result<()> {
             Err(error) => Err(format!("{cause}. Не удалось остановить MeowZ: {error}")),
         };
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(unix)]

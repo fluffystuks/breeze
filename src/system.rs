@@ -15,8 +15,8 @@ use tray_process::stop_tray;
 pub use update_check::cmd_update_check;
 #[cfg(any(target_os = "macos", windows, feature = "linux-tray"))]
 pub use update_check::{
-    fetch_remote_version, is_update_check_enabled, is_version_greater, now_unix_secs,
-    read_update_state, set_update_check_enabled, write_update_state, UpdateState,
+    check_client_update, is_update_check_enabled, is_version_greater, read_update_state,
+    set_update_check_enabled,
 };
 pub use upgrade::cmd_upgrade;
 #[cfg(any(target_os = "macos", windows, feature = "linux-tray"))]
@@ -74,7 +74,7 @@ pub fn show_help() {
   autostart [on|off|status]            Автозапуск VPN при входе в систему
   autoupdate [on [часы]|часы|off|status]
                                       Обновлять подписку каждые 1–{max_hours} ч. (по умолчанию 2 ч.)
-  update-check [on|off|status]         Автопроверка обновлений клиента в трее
+  update-check [on|off|status]         Автопроверка обновлений клиента при запуске VPN
   tray mode [graphical|lite]           Интерфейс трея (macOS, Windows)
   tray [on|off|status|autostart]       Иконка в системном трее / Menu Bar
   upgrade [client|core]                Обновить клиент или ядро
@@ -265,6 +265,8 @@ fn windows_lifecycle(paths: &Paths, start: bool) -> i32 {
 
 pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
     #[cfg(unix)]
+    let mut started = false;
+    #[cfg(unix)]
     if let Some(code) = unix_lifecycle(paths, || {
         if !no_update && paths.subscription_url().exists() && core_switch::observed(paths)?.is_none() {
             if let Err(error) = update_cfg(paths, None, None, Some(5)) {
@@ -274,8 +276,12 @@ pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
                 eprintln!("Не удалось обновить подписку ({error}). Запускаю текущий профиль MeowZ.");
             }
         }
-        core_switch::start_meowz(paths, false)
+        started = core_switch::start_meowz(paths, false)?;
+        Ok(())
     }, "VPN включён (MeowZ)") {
+        if started {
+            update_check::check_on_start(paths);
+        }
         return code;
     }
 
@@ -335,6 +341,7 @@ pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
         }
         if mac_mihomo_service(true, paths) {
             println!("VPN включён (mihomo TUN)");
+            update_check::check_on_start(paths);
             0
         } else {
             eprintln!("Не удалось запустить службу mihomo");
@@ -344,14 +351,27 @@ pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
 
     #[cfg(target_os = "linux")]
     {
+        let already_running = is_mihomo_running();
         match core_switch::linux_backend::control_mihomo(paths, "start") {
-            Ok(()) => { println!("VPN включён (systemd mihomo)"); 0 }
+            Ok(()) => {
+                println!("VPN включён (systemd mihomo)");
+                if !already_running {
+                    update_check::check_on_start(paths);
+                }
+                0
+            }
             Err(e) => { eprintln!("{e}"); 1 }
         }
     }
 
     #[cfg(windows)]
-    windows_lifecycle(paths, true)
+    {
+        let code = windows_lifecycle(paths, true);
+        if code == 0 {
+            update_check::check_on_start(paths);
+        }
+        code
+    }
 }
 
 pub fn cmd_off(_paths: &Paths) -> i32 {
@@ -386,7 +406,14 @@ pub fn cmd_off(_paths: &Paths) -> i32 {
 
 pub fn cmd_restart(paths: &Paths) -> i32 {
     #[cfg(unix)]
-    if let Some(code) = unix_lifecycle(paths, || core_switch::start_meowz(paths, true), "VPN перезапущен (MeowZ)") {
+    if let Some(code) = unix_lifecycle(
+        paths,
+        || core_switch::start_meowz(paths, true).map(|_| ()),
+        "VPN перезапущен (MeowZ)",
+    ) {
+        if code == 0 {
+            update_check::check_on_start(paths);
+        }
         return code;
     }
 

@@ -58,9 +58,8 @@ mod native {
     use crate::paths::{Paths, VERSION};
     use crate::presets::save_mode;
     use crate::system::{
-        cmd_off, cmd_on, fetch_remote_version, is_update_check_enabled,
-        is_version_greater, now_unix_secs, open_web_ui, read_update_state,
-        set_update_check_enabled, write_update_state, UpdateState,
+        check_client_update, cmd_off, cmd_on, is_update_check_enabled, is_version_greater,
+        open_web_ui, read_update_state, set_update_check_enabled,
     };
 
     #[derive(Debug, Clone, PartialEq)]
@@ -279,42 +278,13 @@ mod native {
         Some(st)
     }
 
-    fn check_update_if_due(paths: &Paths, manual: bool) -> Option<String> {
-        if !manual && !matches!(is_update_check_enabled(paths), Ok(true)) {
-            return Some(String::new());
+    fn cached_update(paths: &Paths) -> String {
+        let version = read_update_state(paths).latest_version;
+        if is_version_greater(&version, VERSION) {
+            version
+        } else {
+            String::new()
         }
-        let st = read_update_state(paths);
-        let now = now_unix_secs();
-        if !manual && now.saturating_sub(st.checked_at) < 12 * 3600 {
-            if is_version_greater(&st.latest_version, VERSION) {
-                return Some(st.latest_version);
-            }
-            return Some(String::new());
-        }
-        if let Some(remote) = fetch_remote_version(4) {
-            let has_update = is_version_greater(&remote, VERSION);
-            let notified = if has_update {
-                remote.clone()
-            } else {
-                st.notified_version.clone()
-            };
-            write_update_state(
-                paths,
-                &UpdateState {
-                    checked_at: now,
-                    latest_version: remote.clone(),
-                    notified_version: notified,
-                },
-            );
-            if has_update {
-                if !manual && st.notified_version != remote {
-                    notify::show(&format!("Доступно обновление до v{remote}"));
-                }
-                return Some(remote);
-            }
-            return Some(String::new());
-        }
-        None
     }
 
     fn tray_command() -> std::io::Result<std::process::Command> {
@@ -434,7 +404,7 @@ mod native {
             };
             icon.clone()
         };
-        let initial_state = Arc::new(fetch_state(&paths, ""));
+        let initial_state = Arc::new(fetch_state(&paths, &cached_update(&paths)));
         let (mut indicator, mut tooltip) = initial_state.indicator();
         #[cfg(any(windows, target_os = "macos"))]
         let mut lite = matches!(crate::system::tray_mode(&paths), Ok("lite"));
@@ -490,22 +460,9 @@ mod native {
                     break;
                 }
                 let previous = poll_state.lock().unwrap().clone();
-                let update = if ticks % 50 == 0 {
-                    check_update_if_due(&poll_paths, false)
-                        .unwrap_or_else(|| previous.available_update.clone())
-                } else {
-                    previous.available_update.clone()
-                };
-                // The initial menu already has a fresh list. Reconcile delays and
-                // provider changes every fifth tick even if the selection is stable.
-                let next = if ticks == 0 {
-                    (previous.available_update != update).then(|| TrayState {
-                        available_update: update,
-                        ..(*previous).clone()
-                    })
-                } else {
-                    poll(&poll_paths, &update, (ticks % 5 != 0).then_some(previous.as_ref()))
-                };
+                let update = cached_update(&poll_paths);
+                // Reconcile delays and provider changes every fifth tick even if the selection is stable.
+                let next = poll(&poll_paths, &update, (ticks % 5 != 0).then_some(previous.as_ref()));
                 if let Some(next) = next.filter(|next| next != previous.as_ref()) {
                     if poll_proxy.send_event(UserEvent::Polled(previous, next)).is_err() {
                         break;
@@ -675,7 +632,14 @@ mod native {
                                 return;
                             }
                             if action_id == "vpn_on" {
-                                cmd_on(&act_paths, false);
+                                let code = cmd_on(&act_paths, false);
+                                let update = cached_update(&act_paths);
+                                if code == 0 && !update.is_empty() && update != act_upd {
+                                    notify::show(&check_message(Some(&update)));
+                                }
+                                let fresh = fetch_state(&act_paths, &update);
+                                let _ = act_proxy.send_event(UserEvent::StateUpdated(fresh));
+                                return;
                             } else if action_id == "vpn_off" {
                                 cmd_off(&act_paths);
                             } else if action_id == "update_sub" {
@@ -708,7 +672,7 @@ mod native {
                                 }
                             } else if action_id == "check_update" {
                                 report("Проверяем обновления…", true, false);
-                                let found = check_update_if_due(&act_paths, true);
+                                let found = check_client_update(&act_paths);
                                 report(&check_message(found.as_deref()), false, found.is_none());
                                 let fresh = fetch_state(&act_paths, found.as_deref().unwrap_or(&act_upd));
                                 let _ = act_proxy.send_event(UserEvent::StateUpdated(fresh));

@@ -114,6 +114,28 @@ pub fn fetch_remote_version(timeout_secs: u64) -> Option<String> {
     }
 }
 
+pub fn check_client_update(paths: &Paths) -> Option<String> {
+    let checked_at = now_unix_secs();
+    let remote = fetch_remote_version(4)?;
+    let has_update = is_version_greater(&remote, VERSION);
+    let mut state = read_update_state(paths);
+    state.checked_at = checked_at;
+    state.latest_version = remote.clone();
+    if has_update {
+        state.notified_version = remote.clone();
+    }
+    write_update_state(paths, &state);
+    Some(if has_update { remote } else { String::new() })
+}
+
+pub(super) fn check_on_start(paths: &Paths) {
+    if matches!(is_update_check_enabled(paths), Ok(true))
+        && check_client_update(paths).is_some_and(|version| !version.is_empty())
+    {
+        show_update_hint(paths);
+    }
+}
+
 pub(super) fn show_update_hint(paths: &Paths) {
     if !matches!(is_update_check_enabled(paths), Ok(true)) {
         return;

@@ -53,26 +53,28 @@ fn append_cores(menu: &Submenu, state: &TrayState) {
     }
     let available;
     let note = if let Some(error) = &state.core_error {
-        error.as_str()
+        Some(error.as_str())
     } else if info.managed.is_err() {
-        "Ошибка чтения managed-core.txt"
+        Some("Ошибка чтения managed-core.txt")
     } else if info.preferred.is_err() {
-        "Ошибка чтения core.txt — выберите ядро"
+        Some("Ошибка чтения core.txt — выберите ядро")
     } else if info.managed == Ok(Core::MeowZ) {
         match (state.running, state.tun_enabled) {
-            (_, Some(true)) => "MeowZ: TUN включён",
-            (_, Some(false)) => "MeowZ: TUN выключен",
-            (true, None) => "MeowZ запущен. Статус TUN неизвестен",
-            (false, None) if state.process_error.is_some() => "Статус MeowZ неизвестен",
-            (false, None) => "Выбран MeowZ. VPN выключен",
+            (_, Some(true)) => None,
+            (_, Some(false)) => Some("MeowZ: TUN выключен"),
+            (true, None) => Some("MeowZ запущен. Статус TUN неизвестен"),
+            (false, None) if state.process_error.is_some() => Some("Статус MeowZ неизвестен"),
+            (false, None) => Some("Выбран MeowZ. VPN выключен"),
         }
     } else if !info.installed {
-        "MeowZ не установлен"
+        Some("MeowZ не установлен")
     } else {
         available = format!("MeowZ с TUN: {}", crate::system::core_switch::MEOWZ_PRESETS);
-        &available
+        Some(available.as_str())
     };
-    let _ = choices.append(&MenuItem::with_id("core_note", note, false, None));
+    if let Some(note) = note {
+        let _ = choices.append(&MenuItem::with_id("core_note", note, false, None));
+    }
     let _ = menu.append(&choices);
 }
 
@@ -203,7 +205,7 @@ pub(super) fn build_settings(
     append_cores(&settings, st);
     let _ = settings.append(&MenuItem::with_id(
         "version",
-        format!("Обновления · mihomo-lite v{VERSION}"),
+        format!("Текущая версия: mihomo-lite v{VERSION}"),
         false,
         None,
     ));
