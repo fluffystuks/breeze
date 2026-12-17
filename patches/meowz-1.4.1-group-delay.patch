@@ -1,0 +1,91 @@
+diff --git a/crates/meowz-proxy/src/health.rs b/crates/meowz-proxy/src/health.rs
+index 5bbc57f7..7801ad0f 100644
+--- a/crates/meowz-proxy/src/health.rs
++++ b/crates/meowz-proxy/src/health.rs
+@@ -20,9 +20,13 @@ use tracing::{debug, info, trace, warn};
+
+ pub use meowz_common::ProxyHealth;
+
+-pub const GROUP_DELAY_CONCURRENCY: usize = 16;
++// Manual group tests share a single deadline. On desktops let large
++// subscriptions start together, while keeping a finite socket budget.
++const DESKTOP: bool = cfg!(any(target_os = "macos", windows));
++pub const GROUP_DELAY_CONCURRENCY: usize = if DESKTOP { 512 } else { 16 };
++const CHAIN_DIAGNOSTIC_CONCURRENCY: usize = 16;
+ pub const PROVIDER_HEALTHCHECK_CONCURRENCY: usize = 10;
+-pub const GLOBAL_DELAY_PROBE_CONCURRENCY: usize = 32;
++pub const GLOBAL_DELAY_PROBE_CONCURRENCY: usize = if DESKTOP { 544 } else { 32 };
+
+ #[derive(Debug)]
+ pub struct NamedProbeResult {
+@@ -812,7 +816,7 @@ pub enum ChainDiagnosisError {
+ /// front hop forced to that member whether or not `owner` sets a
+ /// `dialer-proxy`: `[member, owner]` to `url`, and the member alone, both
+ /// over fresh connections. Results keep the order of `members`, probed
+-/// [`GROUP_DELAY_CONCURRENCY`] at a time.
++/// 16 at a time.
+ ///
+ /// A diagnosis only: no delay, chain verdict or logbook entry is recorded,
+ /// and `owner` is never registered anywhere.
+@@ -835,7 +839,7 @@ pub async fn diagnose_chain(
+         .map(|member| diagnose_member(owner, member, url, expected, timeout, unified))
+         .collect();
+     let mut found: Vec<MemberDiagnosis> = futures::stream::iter(probes)
+-        .buffered(GROUP_DELAY_CONCURRENCY)
++        .buffered(CHAIN_DIAGNOSTIC_CONCURRENCY)
+         .try_collect()
+         .await?;
+     let reached = found
+diff --git a/crates/meowz-api/tests/api_test.rs b/crates/meowz-api/tests/api_test.rs
+index d857d6bd..62b58838 100644
+--- a/crates/meowz-api/tests/api_test.rs
++++ b/crates/meowz-api/tests/api_test.rs
+@@ -6579,15 +6579,36 @@ async fn e1_group_delay_dials_all_members_concurrently() {
+     );
+ }
+
++#[cfg(any(target_os = "macos", windows))]
++#[tokio::test]
++async fn group_delay_reaches_fast_tail_behind_slow_members() {
++    let mut members = Vec::new();
++    for i in 0..446 {
++        members.push(
++            TestAdapter::new(
++                &format!("slow-{i}"),
++                DialBehavior::SleepThenOk(std::time::Duration::from_secs(5)),
++            )
++            .into_proxy(),
++        );
++    }
++    members.push(TestAdapter::new("fast", DialBehavior::InstantOk).into_proxy());
++    let state = state_with_proxies(vec![("G", fallback_group("G", members))]);
++    let resp = delay_req(
++        create_router(state),
++        format!("/group/G/delay?url={}&timeout=500", url_q()),
++    )
++    .await;
++    assert_eq!(resp.status(), StatusCode::OK);
++}
++
+ #[tokio::test]
+ async fn e1b_group_delay_limits_large_group_inflight_probes() {
+-    // 17 members with the production group limit of 16. The first 16 may
+-    // start immediately, but the final member must wait for an earlier probe
+-    // to finish instead of creating an unbounded burst.
++    let limit = meowz_proxy::health::GROUP_DELAY_CONCURRENCY;
+     let mut starts_vec = Vec::new();
+     let mut members: Vec<Arc<dyn meowz_common::Proxy>> = Vec::new();
+     let mut named: Vec<(&str, Arc<dyn meowz_common::Proxy>)> = Vec::new();
+-    let names: Vec<String> = (0..17).map(|i| format!("P{i:02}")).collect();
++    let names: Vec<String> = (0..=limit).map(|i| format!("P{i:02}")).collect();
+
+     for name in &names {
+         let adapter = TestAdapter::new(
+@@ -6618,6 +6639,6 @@ async fn e1b_group_delay_limits_large_group_inflight_probes() {
+         .duration_since(*first_starts.first().unwrap());
+     assert!(
+         spread >= std::time::Duration::from_millis(80),
+-        "17th dial should wait behind the 16-probe group limit, spread was {spread:?}"
++        "last dial should wait behind the group limit, spread was {spread:?}"
+     );
+ }
