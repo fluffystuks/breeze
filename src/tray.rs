@@ -44,6 +44,7 @@ pub fn run_tray(paths: &Paths) -> i32 {
 #[cfg(any(target_os = "macos", windows, feature = "linux-tray"))]
 mod native {
     mod appearance;
+    mod catalogue;
     mod client;
     mod icon;
     mod menu;
@@ -55,7 +56,6 @@ mod native {
     #[cfg(target_os = "macos")]
     mod panel;
 
-    use menu::build_menu;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -68,8 +68,7 @@ mod native {
     use tray_icon::TrayIconBuilder;
 
     use crate::api::{
-        api_get, api_request, last_delay, percent_encode, resolve_active_chain, resolve_group_name,
-        tray_get,
+        api_get, api_request, percent_encode, tray_get,
     };
     use crate::paths::{Paths, VERSION};
     use crate::presets::save_mode;
@@ -97,6 +96,7 @@ mod native {
         endpoint: Option<String>,
         server_count: Option<usize>,
         current: String,
+        chain: Vec<String>,
         nodes: Vec<String>,
         delays: HashMap<String, u64>,
         available_update: String,
@@ -118,6 +118,7 @@ mod native {
                 endpoint: None,
                 server_count: None,
                 current: String::new(),
+                chain: Vec::new(),
                 nodes: Vec::new(),
                 delays: HashMap::new(),
                 available_update: String::new(),
@@ -189,6 +190,7 @@ mod native {
         Polled(Arc<TrayState>, TrayState),
         MenuClicked(MenuId),
         RefreshClient,
+        StartupUpdate(String),
         Notice(&'static str, bool),
         StartFinished { state: TrayState, success: bool },
         Toast(Toast),
@@ -219,36 +221,72 @@ mod native {
         now: String,
     }
 
-    // Only the active selector can tell us whether a manual choice changed.
-    // For nested groups (including Auto), refresh the whole chain as before.
-    fn can_reuse_nodes(st: &TrayState, mode: &str, update: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct GroupSelection {
+        now: String,
+        all: Vec<String>,
+    }
+
+    // Bound the number of per-group requests and refresh unusual chains in one call.
+    fn can_reuse_nodes(st: &TrayState, mode: &str) -> bool {
         st.api_ok
-            && !st.group.is_empty()
-            && !st.current.is_empty()
-            && st.server == st.current
+            && !st.chain.is_empty()
+            && st.chain.len() <= 4
+            && (st.chain.len() == 1 || st.endpoint.as_deref() == Some(st.server.as_str()))
             && st.mode.eq_ignore_ascii_case(mode)
-            && st.available_update == update
+    }
+
+    fn selection_unchanged(
+        st: &TrayState,
+        group: GroupSelection,
+        read: impl Fn(&str) -> Option<String>,
+    ) -> bool {
+        group.all == st.nodes
+            && group.now == st.current
+            && st
+                .chain
+                .windows(2)
+                .all(|pair| read(&pair[0]).as_deref() == Some(pair[1].as_str()))
     }
 
     #[test]
-    fn only_stable_manual_selections_can_skip_the_catalogue() {
-        let mut st = TrayState {
+    fn verifies_nested_groups_and_catalogue_membership() {
+        let st = TrayState {
             running: true,
             api_ok: true,
             mode: "rule".into(),
             group: "PROXY".into(),
             server: "A".into(),
-            current: "A".into(),
+            current: "Auto".into(),
+            endpoint: Some("A".into()),
+            chain: vec!["Auto".into(), "Backup".into(), "A".into()],
+            nodes: vec!["Auto".into()],
             ..TrayState::default()
         };
-        assert!(can_reuse_nodes(&st, "Rule", ""));
-        assert!(!can_reuse_nodes(&st, "direct", ""));
-        assert!(!can_reuse_nodes(&st, "rule", "1.1.0"));
-        st.current = "Auto".into();
-        assert!(!can_reuse_nodes(&st, "rule", ""));
-        st.current = "A".into();
-        st.api_ok = false;
-        assert!(!can_reuse_nodes(&st, "rule", ""));
+        assert!(can_reuse_nodes(&st, "Rule"));
+        assert!(!can_reuse_nodes(&st, "direct"));
+        let group = || GroupSelection {
+            now: "Auto".into(),
+            all: st.nodes.clone(),
+        };
+        for next in [Some("A"), Some("B"), Some("Nested"), None] {
+            assert_eq!(
+                selection_unchanged(&st, group(), |name| match name {
+                    "Auto" => Some("Backup".into()),
+                    "Backup" => next.map(String::from),
+                    _ => panic!("unexpected lookup"),
+                }),
+                next == Some("A")
+            );
+        }
+        let changed = GroupSelection {
+            all: vec!["Auto".into(), "New".into()],
+            ..group()
+        };
+        assert!(!selection_unchanged(&st, changed, |_| unreachable!()));
+        let mut deep = st.clone();
+        deep.chain.extend(["B".into(), "C".into()]);
+        assert!(!can_reuse_nodes(&deep, "Rule"));
     }
 
     #[test]
@@ -311,68 +349,54 @@ mod native {
                     && old.tun_enabled == st.tun_enabled
             })
         };
-        if let Some(old) = previous.filter(|old| can_reuse_nodes(old, &config.mode, update)) {
+        if let Some(old) = previous.filter(|old| can_reuse_nodes(old, &config.mode)) {
             let path = format!("/proxies/{}", percent_encode(&old.group));
-            if tray_get::<Selection>(paths, &path).is_some_and(|s| s.now == old.current) {
-                return None;
+            if let Some(group) = tray_get::<GroupSelection>(paths, &path) {
+                if selection_unchanged(old, group, |name| {
+                    let path = format!("/proxies/{}", percent_encode(name));
+                    tray_get::<Selection>(paths, &path).map(|s| s.now)
+                }) {
+                    return (old.available_update != update).then(|| TrayState {
+                        available_update: update.to_owned(),
+                        ..old.clone()
+                    });
+                }
             }
         }
         st.running = true;
         st.api_ok = true;
         st.mode = config.mode.to_lowercase();
 
-        if let Some(root) = tray_get::<serde_json::Value>(paths, "/proxies") {
-            if let Some(proxies) = root.get("proxies").and_then(|v| v.as_object()) {
-                let group = resolve_group_name(proxies, "");
-                st.group = group.clone();
-                if let Some(info) = proxies.get(&group) {
-                    st.current = info
-                        .get("now")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    st.nodes = info
-                        .get("all")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                }
-                for n in &st.nodes {
-                    if let Some(d) = last_delay(proxies, n) {
-                        st.delays.insert(n.clone(), d);
-                    }
-                }
-                let chain = resolve_active_chain(proxies, &group);
-                let leaf = |name: &str| {
-                    proxies.get(name).is_some_and(|node| {
-                        node.get("all").is_none()
-                            && node.get("now").is_none()
-                            && !matches!(
-                                node.get("type").and_then(|v| v.as_str()),
-                                None | Some(
-                                    "Direct" | "Reject" | "Pass" | "Compatible" | "RejectDrop"
-                                )
-                            )
-                    })
-                };
-                st.endpoint = chain.last().filter(|n| leaf(n)).cloned();
-                if let Some(name) = &st.endpoint {
-                    if let Some(delay) = last_delay(proxies, name) {
-                        st.delays.insert(name.clone(), delay);
-                    }
-                }
-                if !st.nodes.is_empty() && st.nodes.iter().all(|n| leaf(n)) {
-                    st.server_count = Some(st.nodes.len());
-                }
-                st.server = chain.last().cloned().unwrap_or(group);
-            }
+        if let Some(catalogue) = tray_get::<catalogue::Catalogue>(paths, "/proxies") {
+            catalogue.apply(&mut st);
         }
 
         Some(st)
+    }
+
+    fn startup_update(paths: &Paths, check: impl FnOnce(&Paths) -> Option<String>) -> (String, bool) {
+        if matches!(is_update_check_enabled(paths), Ok(true)) {
+            if let Some(version) = check(paths) {
+                let notify = !version.is_empty() && matches!(is_update_check_enabled(paths), Ok(true));
+                return (version, notify);
+            }
+        }
+        (cached_update(paths), false)
+    }
+
+    #[test]
+    fn startup_update_prefers_fresh_results_and_never_announces_cached_versions() {
+        let dir = crate::paths::PrivateDir::new(&std::env::temp_dir()).unwrap();
+        let paths = Paths {
+            cfg_dir: dir.0.clone(),
+            mihomo_bin: dir.0.join("mihomo"),
+        };
+        std::fs::write(paths.client_update_state(), "latest_version=99.0.0").unwrap();
+        assert_eq!(startup_update(&paths, |_| Some("99.0.1".into())), ("99.0.1".into(), true));
+        assert_eq!(startup_update(&paths, |_| Some(String::new())), (String::new(), false));
+        assert_eq!(startup_update(&paths, |_| None), ("99.0.0".into(), false));
+        set_update_check_enabled(&paths, false).unwrap();
+        assert_eq!(startup_update(&paths, |_| panic!("disabled")), ("99.0.0".into(), false));
     }
 
     fn cached_update(paths: &Paths) -> String {
@@ -521,10 +545,9 @@ mod native {
             notice = format!("Клиент обновлён до v{VERSION}");
             let _ = proxy.send_event(UserEvent::Toast(Toast::updated()));
         }
-        let initial_menu = build_menu(&paths, &initial_state, false, &notice);
 
         let mut builder = TrayIconBuilder::new().with_menu_on_left_click(true);
-        if let Some(menu) = appearance::present(initial_menu, light) {
+        if let Some(menu) = appearance::present(&paths, &initial_state, false, &notice, light) {
             builder = builder.with_menu(menu);
         }
         let tray_icon = builder
@@ -562,6 +585,16 @@ mod native {
                 }
             });
         }
+        let update_paths = paths.clone();
+        let update_proxy = proxy.clone();
+        let startup_check = thread::spawn(move || {
+            let (version, notify) = startup_update(&update_paths, check_client_update);
+            if notify {
+                let _ = update_proxy.send_event(UserEvent::Toast(Toast::available(&version)));
+            }
+            let _ = update_proxy.send_event(UserEvent::StartupUpdate(version));
+        });
+
         let poll_paths = paths.clone();
         let poll_proxy = proxy.clone();
         let poll_state = shared_state.clone();
@@ -577,7 +610,12 @@ mod native {
                     break;
                 }
                 let previous = poll_state.lock().unwrap().clone();
-                let update = cached_update(&poll_paths);
+                // Keep stale suggestions out of the menu until the startup request finishes.
+                let update = if startup_check.is_finished() {
+                    cached_update(&poll_paths)
+                } else {
+                    previous.available_update.clone()
+                };
                 // Reconcile delays and provider changes every fifth tick even if the selection is stable.
                 let before = (seen.process, seen.api);
                 let next = poll(
@@ -649,7 +687,15 @@ mod native {
                     starting = false;
                     awaiting_connection = success.then(std::time::Instant::now);
                 }
+                let polled = matches!(&user_ev, UserEvent::Polled(..));
                 match user_ev {
+                    UserEvent::StartupUpdate(version) => {
+                        if last_state.available_update != version {
+                            Arc::make_mut(&mut last_state).available_update = version;
+                            *shared_state.lock().unwrap() = last_state.clone();
+                            tray_icon.set_menu(appearance::present(&paths, &last_state, false, &notice, light));
+                        }
+                    }
                     UserEvent::Toast(t) => center.show(t),
                     UserEvent::ToastInput(input) => center.handle(input),
                     UserEvent::CheckDone(id,found) => {
@@ -661,8 +707,9 @@ mod native {
                         if !dialog_open {
                             dialog_open=true;
                             let reply=proxy.clone();
+                            let tweed = appearance::tweed();
                             thread::spawn(move || {
-                                let action=dialog.ask().then_some(match dialog {
+                                let action=dialog.ask(tweed).then_some(match dialog {
                                     Dialog::Startup=>"vpn_on", Dialog::Upgrade(_)=>"upgrade_client",
                                 });
                                 let _=reply.send_event(UserEvent::Answer(action));
@@ -680,8 +727,7 @@ mod native {
                         }
                         #[cfg(target_os = "linux")]
                         if !failed && !notice.is_empty() { notify::show(&notice); }
-                        let menu = build_menu(&paths, &last_state, false, &notice);
-                        tray_icon.set_menu(appearance::present(menu, light));
+                        tray_icon.set_menu(appearance::present(&paths, &last_state, false, &notice, light));
                     }
                     // An action may have finished while an earlier poll was in flight.
                     UserEvent::Polled(previous, _) if !Arc::ptr_eq(&previous, &last_state) => {}
@@ -705,9 +751,11 @@ mod native {
                         if text != tooltip && tray_icon.set_tooltip(Some(&text)).is_ok() {
                             tooltip = text;
                         }
-                        let new_menu = build_menu(&paths, &st, false, &notice);
-                        tray_icon.set_menu(appearance::present(new_menu, light));
-                        last_state = Arc::new(st);
+                        let state = Arc::new(st);
+                        if !polled || !appearance::update_poll(&last_state, &state, light) {
+                            tray_icon.set_menu(appearance::present(&paths, &state, false, &notice, light));
+                        }
+                        last_state = state;
                         *shared_state.lock().unwrap() = last_state.clone();
                     }
                     #[cfg(windows)]
@@ -770,8 +818,7 @@ mod native {
                             appearance::load(&paths);
                             if old != appearance::tweed() {
                                 center.restyle();
-                                let menu = build_menu(&paths, &last_state, false, &notice);
-                                tray_icon.set_menu(appearance::present(menu, light));
+                                tray_icon.set_menu(appearance::present(&paths, &last_state, false, &notice, light));
                             }
                         }
                     }
@@ -784,8 +831,7 @@ mod native {
                             } else {
                                 center.restyle();
                             }
-                            let menu = build_menu(&paths, &last_state, false, &notice);
-                            tray_icon.set_menu(appearance::present(menu, light));
+                            tray_icon.set_menu(appearance::present(&paths, &last_state, false, &notice, light));
                             return;
                         }
                         let id_str = id.0.as_str();
@@ -804,8 +850,7 @@ mod native {
                             if let Err(e) = &result {
                                 eprintln!("Не удалось изменить автопроверку обновлений: {e}");
                             }
-                            let new_menu = build_menu(&paths, &last_state, result.is_err(), &notice);
-                            tray_icon.set_menu(appearance::present(new_menu, light));
+                            tray_icon.set_menu(appearance::present(&paths, &last_state, result.is_err(), &notice, light));
                             return;
                         }
 

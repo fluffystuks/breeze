@@ -138,45 +138,48 @@ pub fn resolve_group_name(proxies: &serde_json::Map<String, Value>, requested: &
         }
     }
 
-    if proxies.contains_key("Зарубежные сайты") {
-        return "Зарубежные сайты".to_string();
-    }
-    if proxies.contains_key("PROXY") {
-        return "PROXY".to_string();
-    }
-    for (name, val) in proxies {
-        if name == "GLOBAL" {
-            continue;
+    default_group(
+        |name| proxies.contains_key(name),
+        proxies.iter().filter_map(|(name, val)| {
+            let selector = val.get("type").and_then(Value::as_str) == Some("Selector");
+            (selector && val.get("all").is_some_and(Value::is_array)).then_some(name.as_str())
+        }),
+    )
+}
+
+pub(crate) fn default_group<'a>(
+    contains: impl Fn(&str) -> bool,
+    mut selectors: impl Iterator<Item = &'a str>,
+) -> String {
+    for name in ["Зарубежные сайты", "PROXY"] {
+        if contains(name) {
+            return name.into();
         }
-        let is_sel = val.get("type").and_then(|v| v.as_str()) == Some("Selector");
-        let has_all = val.get("all").and_then(|v| v.as_array()).is_some();
-        if is_sel && has_all {
-            return name.clone();
-        }
     }
-    "GLOBAL".to_string()
+    selectors.find(|name| *name != "GLOBAL").unwrap_or("GLOBAL").into()
 }
 
 pub fn resolve_active_chain(
     proxies: &serde_json::Map<String, Value>,
     start_group: &str,
 ) -> Vec<String> {
+    active_chain(start_group, |name| proxies.get(name)?.get("now")?.as_str())
+}
+
+pub(crate) fn active_chain<'a>(
+    start_group: &str,
+    selection: impl Fn(&str) -> Option<&'a str>,
+) -> Vec<String> {
     let mut chain = Vec::new();
     let mut visited = HashSet::new();
-    let mut cur = start_group.to_string();
-    while !visited.contains(&cur) {
-        visited.insert(cur.clone());
-        let Some(node) = proxies.get(&cur) else {
-            break;
-        };
-        let Some(now) = node.get("now").and_then(|v| v.as_str()) else {
-            break;
-        };
+    let mut cur = start_group;
+    while visited.insert(cur) {
+        let Some(now) = selection(cur) else { break };
         if now.is_empty() {
             break;
         }
         chain.push(now.to_string());
-        cur = now.to_string();
+        cur = now;
     }
     chain
 }

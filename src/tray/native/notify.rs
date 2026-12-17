@@ -1,24 +1,29 @@
 // Called on the action worker so the tray stays responsive.
 #[cfg(target_os = "macos")]
-pub(super) fn dialog(critical: bool, message: &str) -> bool {
+pub(super) fn dialog(tweed: bool, critical: bool, message: &str) -> bool {
     extern "C" {
-        fn ml_dialog(critical: bool, message: *const std::ffi::c_char) -> bool;
+        fn ml_dialog(tweed: bool, critical: bool, message: *const std::ffi::c_char) -> bool;
     }
     let Ok(text) = std::ffi::CString::new(message) else {
         return false;
     };
     // SAFETY: the worker keeps text alive through the synchronous AppKit call.
-    unsafe { ml_dialog(critical, text.as_ptr()) }
+    unsafe { ml_dialog(tweed, critical, text.as_ptr()) }
 }
 
 #[cfg(windows)]
-pub(super) fn dialog(critical: bool, message: &str) -> bool {
+pub(super) fn dialog(tweed: bool, critical: bool, message: &str) -> bool {
     use windows_sys::core::w;
     use windows_sys::Win32::UI::Controls::{
         TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{IDCANCEL, IDYES};
 
+    if tweed {
+        if let Some(choice) = super::tweed_win::confirm(critical, message) {
+            return choice;
+        }
+    }
     let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
     let buttons = [
         TASKDIALOG_BUTTON {

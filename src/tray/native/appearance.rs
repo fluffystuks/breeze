@@ -1,7 +1,10 @@
-#[cfg(any(windows, target_os = "macos"))]
-use super::Paths;
+use super::{
+    menu::{self, Entry},
+    Paths, TrayState,
+};
 use std::cell::{Cell, RefCell};
-use tray_icon::menu::{Menu, MenuItemKind};
+use std::sync::Arc;
+use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub(super) enum Appearance {
@@ -11,9 +14,24 @@ pub(super) enum Appearance {
 }
 use Appearance::*;
 
+struct TweedModel {
+    paths: Paths,
+    state: Arc<TrayState>,
+    toggle_failed: bool,
+    notice: String,
+    light: &'static str,
+}
+
+#[derive(Default)]
+struct NativeItems {
+    header: Option<MenuItem>,
+    nodes: Vec<CheckMenuItem>,
+}
+
 thread_local! {
     static CURRENT:Cell<Appearance>=const { Cell::new(Native) };
-    static MODEL:RefCell<Option<(Menu,&'static str)>>=const { RefCell::new(None) };
+    static MODEL: RefCell<Option<TweedModel>> = const { RefCell::new(None) };
+    static NATIVE: RefCell<NativeItems> = RefCell::new(NativeItems::default());
 }
 
 pub(super) fn tweed() -> bool {
@@ -32,15 +50,67 @@ pub(super) fn save(paths: &Paths, value: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-// Keep the same menu tree for both presenters. Only flatten it when opening Tweed.
+fn append_native(handles: &mut NativeItems, entries: Vec<Entry>, append: &dyn Fn(&dyn IsMenuItem)) {
+    for entry in entries {
+        match entry {
+            Entry::Item {
+                id,
+                title,
+                enabled,
+                checked: None,
+            } => {
+                let header = id == "hdr";
+                let item = MenuItem::with_id(id, title, enabled, None);
+                append(&item);
+                if header {
+                    handles.header = Some(item);
+                }
+            }
+            Entry::Item {
+                id,
+                title,
+                enabled,
+                checked: Some(checked),
+            } => {
+                let node = id.starts_with("node:");
+                let item = CheckMenuItem::with_id(id, title, enabled, checked, None);
+                append(&item);
+                if node {
+                    handles.nodes.push(item);
+                }
+            }
+            Entry::Separator => append(&PredefinedMenuItem::separator()),
+            Entry::Submenu(title, children) => {
+                let submenu = Submenu::new(title, true);
+                append_native(handles, children, &|item| {
+                    let _ = submenu.append(item);
+                });
+                append(&submenu);
+            }
+        }
+    }
+}
+
 pub(super) fn present(
-    menu: Menu,
+    paths: &Paths,
+    state: &Arc<TrayState>,
+    toggle_failed: bool,
+    notice: &str,
     light: &'static str,
 ) -> Option<Box<dyn tray_icon::menu::ContextMenu>> {
     if tweed() {
-        let previous = MODEL.with(|m| m.replace(Some((menu, light))));
-        if let Some((_, old)) = previous {
-            refresh_transition(old, light);
+        NATIVE.with(|items| items.take());
+        let previous = MODEL.with(|m| {
+            m.replace(Some(TweedModel {
+                paths: paths.clone(),
+                state: state.clone(),
+                toggle_failed,
+                notice: notice.into(),
+                light,
+            }))
+        });
+        if let Some(old) = previous {
+            refresh_transition(old.light, light);
         }
         None
     } else {
@@ -50,7 +120,14 @@ pub(super) fn present(
             #[cfg(windows)]
             super::tweed_win::close();
         }
-        Some(Box::new(menu))
+        let native = Menu::new();
+        let menu = menu::build_menu(paths, state, toggle_failed, notice);
+        let mut handles = NativeItems::default();
+        append_native(&mut handles, menu, &|item| {
+            let _ = native.append(item);
+        });
+        NATIVE.with(|items| items.replace(handles));
+        Some(Box::new(native))
     }
 }
 #[derive(Clone, Default, serde::Serialize)]
@@ -62,33 +139,33 @@ pub(super) struct Row {
     pub children: Vec<Row>,
     pub value: String,
 }
-fn rows(items: Vec<MenuItemKind>) -> Vec<Row> {
+fn rows(items: Vec<Entry>) -> Vec<Row> {
     items
         .into_iter()
         .map(|item| {
             let mut r = Row::default();
             match item {
-                MenuItemKind::MenuItem(i) => {
-                    r.id = i.id().0.clone();
-                    r.title = i.text();
-                    r.enabled = i.is_enabled();
+                Entry::Item {
+                    id,
+                    title,
+                    enabled,
+                    checked,
+                } => {
+                    r.id = id;
+                    r.title = title;
+                    r.enabled = enabled;
+                    r.checked = checked.unwrap_or(false);
                 }
-                MenuItemKind::Check(i) => {
-                    r.id = i.id().0.clone();
-                    r.title = i.text();
-                    r.enabled = i.is_enabled();
-                    r.checked = i.is_checked();
-                }
-                MenuItemKind::Submenu(i) => {
-                    r.title = i.text();
-                    r.enabled = i.is_enabled();
-                    r.children = rows(i.items());
+                Entry::Submenu(title, children) => {
+                    r.title = title;
+                    r.enabled = true;
+                    r.children = rows(children);
                     if let Some((title, value)) = r.title.split_once(" · ") {
                         r.value = value.into();
                         r.title = title.into();
                     }
                 }
-                _ => r.id = "separator".into(),
+                Entry::Separator => r.id = "separator".into(),
             }
             if r.id == "hdr" {
                 r.title = r.title.trim_start_matches(['●', '○', ' ']).into();
@@ -112,11 +189,65 @@ fn refresh_transition(old: &str, new: &str) {
     super::tweed_win::refresh();
 }
 
+// Only background polls can use this path. User actions reconcile native checkmarks.
+pub(super) fn update_poll(old: &TrayState, new: &Arc<TrayState>, light: &'static str) -> bool {
+    if tweed() {
+        let updated = MODEL.with(|model| {
+            let mut model = model.borrow_mut();
+            let Some(model) = model.as_mut() else {
+                return false;
+            };
+            model.state = new.clone();
+            model.toggle_failed = false;
+            true
+        });
+        set_light(light);
+        return updated;
+    }
+    if !old.api_ok
+        || !new.api_ok
+        || old.checking
+        || new.checking
+        || old.running != new.running
+        || old.cores != new.cores
+        || old.core_error != new.core_error
+        || old.process_error != new.process_error
+        || old.tun_enabled != new.tun_enabled
+        || old.mode != new.mode
+        || old.available_update != new.available_update
+        || old.group != new.group
+        || old.nodes != new.nodes
+    {
+        return false;
+    }
+    NATIVE.with(|items| {
+        let items = items.borrow();
+        let Some(header) = &items.header else {
+            return false;
+        };
+        if items.nodes.len() != new.nodes.len() {
+            return false;
+        }
+        if old.server != new.server || old.delays.get(&old.server) != new.delays.get(&new.server) {
+            header.set_text(menu::status_label(new));
+        }
+        for (node, item) in new.nodes.iter().zip(&items.nodes) {
+            if old.delays.get(node) != new.delays.get(node) {
+                item.set_text(menu::node_label(new, node));
+            }
+            if (node == &old.current) != (node == &new.current) {
+                item.set_checked(node == &new.current);
+            }
+        }
+        true
+    })
+}
+
 pub(super) fn set_light(light: &'static str) {
     let previous = MODEL.with(|m| {
         m.borrow_mut()
             .as_mut()
-            .map(|(_, status)| std::mem::replace(status, light))
+            .map(|model| std::mem::replace(&mut model.light, light))
     });
     if let Some(old) = previous {
         refresh_transition(old, light);
@@ -125,8 +256,14 @@ pub(super) fn set_light(light: &'static str) {
 pub(super) fn snapshot() -> Option<Vec<Row>> {
     MODEL.with(|m| {
         let model = m.borrow();
-        let (menu, status) = model.as_ref()?;
-        let mut list = rows(menu.items());
+        let model = model.as_ref()?;
+        let status = &model.light;
+        let mut list = rows(menu::build_menu(
+            &model.paths,
+            &model.state,
+            model.toggle_failed,
+            &model.notice,
+        ));
         list.first_mut()?.value = status.to_string();
         if *status == "WAIT" {
             list[0].title = "Подключение…".into();
@@ -181,4 +318,58 @@ fn appearance_round_trip() {
         std::fs::read_to_string(dir.0.join("mode.txt")).unwrap(),
         "direct"
     );
+}
+
+#[test]
+fn tweed_preserves_actions_nodes_and_wait_state() {
+    let dir = crate::paths::PrivateDir::new(&std::env::temp_dir()).unwrap();
+    let paths = crate::paths::Paths {
+        cfg_dir: dir.0.clone(),
+        mihomo_bin: dir.0.join("unused"),
+    };
+    let mut st = TrayState {
+        running: true,
+        api_ok: true,
+        mode: "rule".into(),
+        group: "PROXY".into(),
+        nodes: vec!["A&B".into(), "B".into()],
+        current: "A&B".into(),
+        server: "A&B".into(),
+        ..Default::default()
+    };
+    st.delays.insert("A&B".into(), 15);
+    CURRENT.set(Tweed);
+    let st = Arc::new(st);
+    assert!(present(&paths, &st, false, "", "WAIT").is_none());
+    let list = snapshot().unwrap();
+    assert_eq!(list[0].title, "Подключение…");
+    assert_eq!(list[2].id, "vpn_off");
+    assert!(!list[2].enabled);
+    assert_eq!(list[3].id, "mode:direct");
+    let nodes = &list
+        .iter()
+        .find(|row| row.title == "Сменить сервер")
+        .unwrap()
+        .children;
+    assert_eq!(nodes[3].title, "A&B · 15 мс");
+    assert_eq!(nodes[3].id, "node:A&B");
+    assert!(nodes[3].checked && !nodes[4].checked);
+    assert!(list
+        .iter()
+        .any(|r| r.title == "Режим" && r.value == "По правилам"));
+    let mut next = (*st).clone();
+    next.delays.insert("A&B".into(), 42);
+    next.current = "B".into();
+    let next = Arc::new(next);
+    assert!(update_poll(&st, &next, "WAIT"));
+    let updated = snapshot().unwrap();
+    let nodes = &updated
+        .iter()
+        .find(|r| r.title == "Сменить сервер")
+        .unwrap()
+        .children;
+    assert_eq!(nodes[3].title, "A&B · 42 мс");
+    assert!(!nodes[3].checked && nodes[4].checked);
+    CURRENT.set(Native);
+    MODEL.with(|m| m.borrow_mut().take());
 }

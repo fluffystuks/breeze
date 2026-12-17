@@ -6,7 +6,7 @@ enum Action {
     Disconnect,
 }
 
-fn connection_item(action: Action) -> MenuItem {
+fn connection_item(action: Action) -> Entry {
     use Action::*;
     let (id, label) = match action {
         Connect => ("vpn_on", "Подключиться"),
@@ -14,33 +14,59 @@ fn connection_item(action: Action) -> MenuItem {
         Pause => ("mode:direct", "Приостановить VPN"),
         Disconnect => ("vpn_off", "Отключить VPN"),
     };
-    MenuItem::with_id(id, label, true, None)
+    item(id, label, true)
 }
 
 use crate::core::Core;
 use crate::paths::{Paths, VERSION};
 use crate::system::{is_update_check_enabled, is_version_greater};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+pub(super) enum Entry {
+    Item {
+        id: String,
+        title: String,
+        enabled: bool,
+        checked: Option<bool>,
+    },
+    Submenu(String, Vec<Entry>),
+    Separator,
+}
 
-fn append_cores(menu: &Submenu, state: &TrayState) {
+fn item(id: impl Into<String>, title: impl Into<String>, enabled: bool) -> Entry {
+    Entry::Item {
+        id: id.into(),
+        title: title.into(),
+        enabled,
+        checked: None,
+    }
+}
+
+fn check(id: impl Into<String>, title: impl Into<String>, enabled: bool, checked: bool) -> Entry {
+    Entry::Item {
+        id: id.into(),
+        title: title.into(),
+        enabled,
+        checked: Some(checked),
+    }
+}
+
+fn append_cores(menu: &mut Vec<Entry>, state: &TrayState) {
     let Some(info) = &state.cores else { return };
     let name = info
         .managed
         .as_ref()
         .map(|core| core.name())
         .unwrap_or("ошибка чтения");
-    let choices = Submenu::new(format!("Ядро VPN · сейчас {name}"), true);
+    let mut choices = Vec::new();
     for (core, label) in [
         (Core::Mihomo, "mihomo (рекомендуется)"),
         (Core::MeowZ, "MeowZ (экспериментально)"),
     ] {
         let checked = info.preferred == Ok(core);
-        let _ = choices.append(&CheckMenuItem::with_id(
+        choices.push(check(
             format!("core:{}", core.name()),
             label,
             info.managed.is_ok() && (!checked || info.managed != Ok(core)),
             checked,
-            None,
         ));
     }
     if !info.installed {
@@ -49,7 +75,7 @@ fn append_cores(menu: &Submenu, state: &TrayState) {
         } else {
             "Установить MeowZ 1.4.1"
         };
-        let _ = choices.append(&MenuItem::with_id("core:install", label, true, None));
+        choices.push(item("core:install", label, true));
     }
     let available;
     let note = if let Some(error) = &state.core_error {
@@ -73,30 +99,42 @@ fn append_cores(menu: &Submenu, state: &TrayState) {
         Some(available.as_str())
     };
     if let Some(note) = note {
-        let _ = choices.append(&MenuItem::with_id("core_note", note, false, None));
+        choices.push(item("core_note", note, false));
     }
-    let _ = menu.append(&choices);
+    menu.push(Entry::Submenu(format!("Ядро VPN · сейчас {name}"), choices));
 }
 
-pub(super) fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool, notice: &str) -> Menu {
-    let menu = Menu::new();
+pub(super) fn node_label(st: &TrayState, node: &str) -> String {
+    match st.delays.get(node) {
+        Some(d) if *d > 0 => format!("{node} · {d} мс"),
+        _ => node.to_owned(),
+    }
+}
+
+pub(super) fn build_menu(
+    paths: &Paths,
+    st: &TrayState,
+    toggle_failed: bool,
+    notice: &str,
+) -> Vec<Entry> {
+    let mut menu = Vec::new();
 
     if st.checking {
-        let _ = menu.append(&MenuItem::with_id("hdr", "Проверка подключения…", false, None));
+        menu.push(item("hdr", "Проверка подключения…", false));
         return menu;
     }
     let status = status_label(st);
-    let _ = menu.append(&MenuItem::with_id("hdr", status, false, None));
+    menu.push(item("hdr", status, false));
     if !notice.is_empty() {
-        let _ = menu.append(&MenuItem::with_id("notice", notice, false, None));
+        menu.push(item("notice", notice, false));
     }
     if let Some(error) = &st.core_error {
-        let _ = menu.append(&MenuItem::with_id("core_error", error, false, None));
+        menu.push(item("core_error", error, false));
     }
     let ready = st.process_error.is_none() && st.running && st.api_ok;
     if st.process_error.is_none() {
         if !st.running {
-            let _ = menu.append(&connection_item(Action::Connect));
+            menu.push(connection_item(Action::Connect));
         } else {
             if ready {
                 let action = if st.mode == "direct" {
@@ -104,34 +142,27 @@ pub(super) fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool, not
                 } else {
                     Action::Pause
                 };
-                let _ = menu.append(&connection_item(action));
+                menu.push(connection_item(action));
             }
-            let _ = menu.append(&connection_item(Action::Disconnect));
+            menu.push(connection_item(Action::Disconnect));
         }
     }
 
     if ready {
-        let _ = menu.append(&PredefinedMenuItem::separator());
+        menu.push(Entry::Separator);
     }
     if ready && !st.group.is_empty() && !st.nodes.is_empty() {
-        let srv_menu = Submenu::new("Сменить сервер", true);
-        let _ = srv_menu.append(&MenuItem::with_id("group", &st.group, false, None));
-        let _ = srv_menu.append(&MenuItem::with_id("ping", "Проверить задержку", true, None));
-        let _ = srv_menu.append(&PredefinedMenuItem::separator());
+        let mut srv_menu = Vec::with_capacity(st.nodes.len() + 3);
+        srv_menu.push(item("group", &st.group, false));
+        srv_menu.push(item("ping", "Проверить задержку", true));
+        srv_menu.push(Entry::Separator);
         for node in &st.nodes {
-            let timed;
-            let label = match st.delays.get(node) {
-                Some(d) if *d > 0 => {
-                    timed = format!("{node} · {d} мс");
-                    &timed
-                }
-                _ => node,
-            };
+            let label = node_label(st, node);
             let id = format!("node:{node}");
             let checked = *node == st.current;
-            let _ = srv_menu.append(&CheckMenuItem::with_id(id, label, true, checked, None));
+            srv_menu.push(check(id, label, true, checked));
         }
-        let _ = menu.append(&srv_menu);
+        menu.push(Entry::Submenu("Сменить сервер".into(), srv_menu));
     }
 
     if ready {
@@ -145,57 +176,49 @@ pub(super) fn build_menu(paths: &Paths, st: &TrayState, toggle_failed: bool, not
             .find(|(id, _)| *id == st.mode)
             .map(|(_, title)| format!("Режим · {title}"))
             .unwrap_or_else(|| "Режим маршрутизации".into());
-        let mode_menu = Submenu::new(title, true);
+        let mut mode_menu = Vec::new();
         for (id, title) in modes {
-            let _ = mode_menu.append(&CheckMenuItem::with_id(
-                format!("mode:{id}"),
-                title,
-                true,
-                st.mode == id,
-                None,
-            ));
+            mode_menu.push(check(format!("mode:{id}"), title, true, st.mode == id));
         }
-        let _ = menu.append(&mode_menu);
+        menu.push(Entry::Submenu(title, mode_menu));
     }
 
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&MenuItem::with_id("ui", "Веб-панель VPN", ready, None));
-    let _ = menu.append(&MenuItem::with_id(
+    menu.push(Entry::Separator);
+    menu.push(item("ui", "Веб-панель VPN", ready));
+    menu.push(item(
         "update_sub",
         "Обновить подписку",
         st.process_error.is_none(),
-        None,
     ));
 
     if update_available(st) && !cfg!(target_os = "macos") {
-        let _ = menu.append(&MenuItem::with_id(
+        menu.push(item(
             "upgrade_client",
             format!("Обновить до v{}", st.available_update),
             true,
-            None,
         ));
     }
-    let settings = build_settings(paths, st, toggle_failed, cfg!(target_os = "macos"));
+    #[allow(unused_mut)]
+    let mut settings = build_settings(paths, st, toggle_failed, cfg!(target_os = "macos"));
     #[cfg(any(windows, target_os = "macos"))]
     {
-        let theme = Submenu::new("Интерфейс трея", true);
+        let mut theme = Vec::new();
         for (value, label, checked) in [
             ("native", "Native", !super::appearance::tweed()),
             ("tweed", "Tweed", super::appearance::tweed()),
         ] {
-            let _ = theme.append(&CheckMenuItem::with_id(
+            theme.push(check(
                 format!("appearance:{value}"),
                 label,
                 !checked,
                 checked,
-                None,
             ));
         }
-        let _ = settings.append(&theme);
+        settings.push(Entry::Submenu("Интерфейс трея".into(), theme));
     }
-    let _ = menu.append(&settings);
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&MenuItem::with_id("quit", "Закрыть трей", true, None));
+    menu.push(Entry::Submenu("Настройки".into(), settings));
+    menu.push(Entry::Separator);
+    menu.push(item("quit", "Закрыть трей", true));
     menu
 }
 
@@ -208,31 +231,24 @@ fn build_settings(
     st: &TrayState,
     toggle_failed: bool,
     include_upgrade: bool,
-) -> Submenu {
-    let settings = Submenu::new("Настройки", true);
-    append_cores(&settings, st);
-    let _ = settings.append(&MenuItem::with_id(
+) -> Vec<Entry> {
+    let mut settings = Vec::new();
+    append_cores(&mut settings, st);
+    settings.push(item(
         "version",
         format!("Текущая версия: mihomo-lite v{VERSION}"),
         false,
-        None,
     ));
     if update_available(st) {
         if include_upgrade {
-            let _ = settings.append(&MenuItem::with_id(
+            settings.push(item(
                 "upgrade_client",
                 format!("Обновить до v{}", st.available_update),
                 true,
-                None,
             ));
         }
     } else {
-        let _ = settings.append(&MenuItem::with_id(
-            "check_update",
-            "Проверить обновления",
-            true,
-            None,
-        ));
+        settings.push(item("check_update", "Проверить обновления", true));
     }
     let setting = is_update_check_enabled(paths);
     let label = if setting.is_err() {
@@ -242,12 +258,11 @@ fn build_settings(
     } else {
         "Автоматическая проверка обновлений"
     };
-    let _ = settings.append(&CheckMenuItem::with_id(
+    settings.push(check(
         "toggle_autocheck",
         label,
         setting.is_ok(),
         setting.unwrap_or(false),
-        None,
     ));
 
     settings

@@ -400,20 +400,23 @@ pub(super) enum Dialog {
     Startup,
 }
 impl Dialog {
-    pub(super) fn ask(&self) -> bool {
+    pub(super) fn ask(&self, tweed: bool) -> bool {
+        #[cfg(target_os = "linux")]
+        let _ = tweed;
         match self {
             Self::Upgrade(v) => {
                 let text = format!("{VERSION} → {v}\nОбновить mihomo-lite сейчас?");
                 #[cfg(target_os = "linux")]
                 return super::notify::confirm_upgrade(&text);
                 #[cfg(not(target_os = "linux"))]
-                super::notify::dialog(false, &text)
+                super::notify::dialog(tweed, false, &text)
             }
             Self::Startup => {
                 #[cfg(target_os = "linux")]
                 return false;
                 #[cfg(not(target_os = "linux"))]
                 super::notify::dialog(
+                    tweed,
                     true,
                     "Служба mihomo не запустилась. Проверьте конфигурацию и права запуска службы.",
                 )
@@ -466,6 +469,7 @@ pub(crate) fn preview(example: &str) {
                     }
                     "startup" | "upgrade" => {
                         asking = true;
+                        let tweed = super::appearance::tweed();
                         let proxy = proxy.clone();
                         std::thread::spawn(move || {
                             let dialog = if sample == "startup" {
@@ -473,7 +477,7 @@ pub(crate) fn preview(example: &str) {
                             } else {
                                 Dialog::Upgrade("9.9.9".into())
                             };
-                            dialog.ask();
+                            dialog.ask(tweed);
                             let _ = proxy.send_event(UserEvent::Answer(None));
                         });
                         *flow = ControlFlow::Wait;

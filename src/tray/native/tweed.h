@@ -29,7 +29,7 @@ static NSFont *tweedText(CGFloat size) {
         [NSFont systemFontOfSize:size weight:NSFontWeightMedium];
 }
 
-static NSFont *tweedStatus(void) {
+static inline NSFont *tweedStatus(void) {
     return [NSFont fontWithName:@"Menlo-Regular" size:11] ?:
         [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
 }

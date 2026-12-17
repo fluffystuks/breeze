@@ -74,7 +74,7 @@ pub fn show_help() {
   autostart [on|off|status]            Автозапуск VPN при входе в систему
   autoupdate [on [часы]|часы|off|status]
                                       Обновлять подписку каждые 1–{max_hours} ч. (по умолчанию 2 ч.)
-  update-check [on|off|status]         Автопроверка обновлений клиента при запуске VPN
+  update-check [on|off|status]         Автопроверка обновлений клиента при запуске VPN или трея
   tray mode [native|tweed]             Интерфейс трея (macOS, Windows)
   tray [on|off|status|autostart]       Иконка в системном трее / Menu Bar
   upgrade [client|core]                Обновить клиент или ядро

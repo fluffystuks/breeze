@@ -732,3 +732,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     }
     DefWindowProcW(hwnd, msg, wp, lp)
 }
+
+#[path = "confirm_win.rs"]
+mod confirm_win;
+pub(super) use confirm_win::confirm;
