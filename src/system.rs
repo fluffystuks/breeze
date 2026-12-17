@@ -49,7 +49,7 @@ pub fn show_help() {
   off                         Остановить VPN
   restart                     Перезапустить VPN (сброс памяти)
   status [--ping]             Статус и память. --ping измеряет задержку активного узла
-  core [mihomo|meowz]         Показать или выбрать ядро (MeowZ экспериментально на Linux, macOS и Windows amd64/ARM64 с smart-ru-lite, на macOS и Windows также smart-ru)
+  core [mihomo|meowz]         Показать или выбрать ядро (MeowZ экспериментально на Linux, macOS и Windows amd64/ARM64 с smart-ru-lite, на macOS и Windows также smart-ru, custom и provider)
   add <URL>                   Добавить или заменить HTTPS-ссылку подписки
   update                      Обновить подписку и перезагрузить конфиг
   ui                          Открыть веб-панель (с автоподстановкой токена)

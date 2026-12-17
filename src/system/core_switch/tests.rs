@@ -254,10 +254,10 @@ fn lock_and_invalid_candidate_leave_state_untouched() {
     assert!(prepare(&p, "rules: []", Path::new("/usr/bin/false"), None, LIMIT).is_err());
     assert!(!p.cfg_dir.join("meowz").exists());
     assert_eq!(fs::read_to_string(p.config_yaml()).unwrap(), "original");
-    assert!(!tun_enabled(&p, "provider"));
+    assert_eq!(tun_enabled(&p, "provider"), FULL_SMART_RU);
     assert!(tun_enabled(&p, "smart-ru-lite"));
     assert_eq!(tun_enabled(&p, "smart-ru"), cfg!(any(target_os = "macos", windows)));
-    assert!(!tun_enabled(&p, "custom"));
+    assert_eq!(tun_enabled(&p, "custom"), FULL_SMART_RU);
 }
 
 #[cfg(unix)]

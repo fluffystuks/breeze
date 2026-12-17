@@ -151,9 +151,19 @@ pub(super) fn install_profile(
     };
     let original = service.groups()?;
     let mut expected = original.clone();
-    // Only the full preset has this selector. All shared choices must survive.
-    if preset == "smart-ru-lite" {
-        expected.remove("🎮 Игры");
+    if preset != crate::presets::get_preset(paths) {
+        use serde_yaml_ng::Value;
+        let groups_in = |file: &Path| -> Result<Value> {
+            let yaml = fs::read_to_string(file).map_err(|e| e.to_string())?;
+            serde_yaml_ng::from_str(&yaml).map_err(|_| "Некорректный профиль MeowZ".into())
+        };
+        let before = groups_in(&home.join("config.yaml"))?;
+        let after = groups_in(&staged.0.join("config.yaml"))?;
+        let has_group = |profile: &Value, name: &str| {
+            profile.get("proxy-groups").and_then(Value::as_sequence)
+                .is_some_and(|groups| groups.iter().any(|group| group["name"] == name))
+        };
+        expected.retain(|name, _| !has_group(&before, name) || has_group(&after, name));
     }
     service.stop(Core::MeowZ)?;
     let result = crate::config::commit_checked(staged, prepared, || {

@@ -141,7 +141,7 @@ const WINDOWS_MEOWZ: bool = cfg!(all(windows, any(target_arch = "x86_64", target
 const FULL_SMART_RU: bool = cfg!(target_os = "macos") || WINDOWS_MEOWZ;
 
 pub(crate) const MEOWZ_PRESETS: &str = if FULL_SMART_RU {
-    "smart-ru-lite, smart-ru"
+    "smart-ru-lite, smart-ru, custom, provider"
 } else {
     "smart-ru-lite"
 };
@@ -155,7 +155,7 @@ fn tun_enabled(paths: &Paths, preset: &str) -> bool {
     let _ = paths;
     match preset {
         "smart-ru-lite" => cfg!(unix) || WINDOWS_MEOWZ,
-        "smart-ru" => FULL_SMART_RU,
+        "smart-ru" | "custom" | "provider" => FULL_SMART_RU,
         _ => false,
     }
 }

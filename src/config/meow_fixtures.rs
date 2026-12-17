@@ -68,6 +68,10 @@ fn preset_matrix() {
     for clash in [true, false] {
         for preset in ["smart-ru", "smart-ru-lite", "custom", "provider"] {
             let cfg = fixture(preset, clash);
+            let adapted = adapt_fixture(cfg.clone()).unwrap();
+            for key in ["rules", "rule-providers", "dns"] {
+                assert_eq!(cfg[key], adapted[key], "{preset}: {key}");
+            }
             let rules = cfg["rules"].as_sequence().unwrap();
             assert!(rules
                 .last()
@@ -94,26 +98,24 @@ fn export_configs() {
             )
             .unwrap();
             fs::write(file, serde_yaml_ng::to_string(&cfg).unwrap()).unwrap();
-            if !clash || preset != "provider" {
-                let adapted = adapt_fixture(cfg.clone()).unwrap();
-                assert_eq!(cfg["rules"], adapted["rules"]);
-                let file = root.join(format!("adapted-{kind}-{preset}.yaml"));
-                fs::write(file, serde_yaml_ng::to_string(&adapted).unwrap()).unwrap();
+            let adapted = adapt_fixture(cfg.clone()).unwrap();
+            assert_eq!(cfg["rules"], adapted["rules"]);
+            let file = root.join(format!("adapted-{kind}-{preset}.yaml"));
+            fs::write(file, serde_yaml_ng::to_string(&adapted).unwrap()).unwrap();
+            fs::write(
+                root.join(format!("adapted-{kind}-{preset}.json")),
+                serde_json::to_vec(&adapted).unwrap(),
+            )
+            .unwrap();
+            if clash {
+                let mut next = cfg;
+                next["proxies"][0]["name"] = "third".into();
+                let next = adapt_fixture(next).unwrap();
                 fs::write(
-                    root.join(format!("adapted-{kind}-{preset}.json")),
-                    serde_json::to_vec(&adapted).unwrap(),
+                    root.join(format!("updated-{preset}.json")),
+                    serde_json::to_vec(&next).unwrap(),
                 )
                 .unwrap();
-                if clash {
-                    let mut next = cfg;
-                    next["proxies"][0]["name"] = "third".into();
-                    let next = adapt_fixture(next).unwrap();
-                    fs::write(
-                        root.join(format!("updated-{preset}.json")),
-                        serde_json::to_vec(&next).unwrap(),
-                    )
-                    .unwrap();
-                }
             }
         }
     }

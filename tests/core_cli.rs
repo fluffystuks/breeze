@@ -56,6 +56,7 @@ proxy-groups: [{name: group, type: select, include-all: true, filter: sample}]
 rules: [INVALID-RULE]";
     fs::write(&config, profile).unwrap();
     fs::write(&choice, "mihomo").unwrap();
+    fs::write(dir.join("preset.txt"), "unsupported-test-preset\n").unwrap();
     let select = |core: &str| {
         Command::new(env!("CARGO_BIN_EXE_vpn"))
             .env("MIHOMO_DIR", &dir)
@@ -86,6 +87,7 @@ fn managed_meowz_cannot_trigger_mihomo_operations() {
     let dir = std::env::temp_dir().join(format!("vpn-managed-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("managed-core.txt"), "meowz\n").unwrap();
+    fs::write(dir.join("preset.txt"), "unsupported-test-preset\n").unwrap();
     fs::write(dir.join("config.yaml"), "mode: rule\n").unwrap();
     fs::write(dir.join("subscription.url"), "https://127.0.0.1:0/\n").unwrap();
     for (args, diagnostic) in [
@@ -121,7 +123,12 @@ fn managed_meowz_cannot_trigger_mihomo_operations() {
         (&["preset", "smart-ru"][..], "Каталог профиля"),
         #[cfg(not(target_os = "macos"))]
         (&["preset", "smart-ru"][..], "vpn core mihomo, затем vpn preset smart-ru"),
+        #[cfg(target_os = "macos")]
+        (&["preset", "custom"][..], "Каталог профиля"),
+        #[cfg(not(target_os = "macos"))]
         (&["preset", "custom"][..], "недоступен для MeowZ"),
+        #[cfg(target_os = "macos")]
+        (&["preset", "provider"][..], "Каталог профиля"),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_vpn"))
             .env("MIHOMO_DIR", &dir)
