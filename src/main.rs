@@ -95,6 +95,13 @@ fn main() {
             };
             update_and_reload(&paths, Some(url), selected_preset)
         }
+        "update" if env::var("MIHOMO_SCHEDULED").as_deref() == Ok("1")
+            || env::var("XPC_SERVICE_NAME").as_deref() == Ok("com.mihomo-lite.autoupdate") => {
+            match config::accounts::run_scheduled(&paths) {
+                Ok(()) => 0,
+                Err(e) => { eprintln!("{e}"); 1 }
+            }
+        }
         "update" => {
             if !paths.subscription_url().exists() {
                 eprintln!("Ошибка: подписка не настроена. Сначала выполните: vpn add <URL>");

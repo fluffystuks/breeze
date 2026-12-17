@@ -520,7 +520,7 @@ pub fn cmd_autostart(paths: &Paths, arg: &str) -> i32 {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_launch_agent_path(name: &str) -> PathBuf {
+pub(crate) fn macos_launch_agent_path(name: &str) -> PathBuf {
     let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
     PathBuf::from(home)
         .join("Library")

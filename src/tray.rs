@@ -48,6 +48,8 @@ mod native {
     mod client;
     mod icon;
     mod menu;
+    #[cfg(any(windows, target_os = "macos"))]
+    mod preferences;
     mod notify;
     pub(super) mod toast;
     #[cfg(windows)]
@@ -84,6 +86,7 @@ mod native {
     #[derive(Debug, Clone, PartialEq)]
     struct TrayState {
         checking: bool,
+        subscriptions_modified: Option<std::time::SystemTime>,
         cores: Option<CoreInfo>,
         core_error: Option<String>,
         process_error: Option<String>,
@@ -106,6 +109,7 @@ mod native {
         fn default() -> Self {
             Self {
                 checking: false,
+                subscriptions_modified: None,
                 cores: None,
                 core_error: None,
                 process_error: None,
@@ -195,6 +199,10 @@ mod native {
         StartFinished { state: TrayState, success: bool },
         Toast(Toast),
         ToastInput(toast::Input),
+        #[cfg(windows)]
+        StartupReady,
+        #[cfg(any(windows, target_os = "macos"))]
+        PreferencesReady(Option<&'static str>),
         CheckDone(u64, Option<String>),
         Ask(Dialog),
         Answer(Option<&'static str>),
@@ -316,6 +324,7 @@ mod native {
         mut timing: Option<&mut StartupTiming>,
     ) -> Option<TrayState> {
         let mut st = TrayState {
+            subscriptions_modified: paths.cfg_dir.join("subscriptions.json").metadata().and_then(|m| m.modified()).ok(),
             cores: Some(CoreInfo::read(paths)),
             available_update: update.to_string(),
             ..TrayState::default()
@@ -344,7 +353,8 @@ mod native {
         let previous = {
             st.tun_enabled = config.tun.and_then(|tun| tun.enable);
             previous.filter(|old| {
-                old.cores == st.cores
+                old.subscriptions_modified == st.subscriptions_modified
+                    && old.cores == st.cores
                     && old.core_error.is_none()
                     && old.tun_enabled == st.tun_enabled
             })
@@ -527,6 +537,13 @@ mod native {
         assert!(!startup_retry(Duration::from_secs(15), false));
     }
 
+    fn notifications(paths: &Paths) -> bool {
+        #[cfg(any(windows, target_os = "macos"))]
+        return !paths.cfg_dir.join(preferences::MUTED).exists();
+        #[cfg(target_os = "linux")]
+        { let _ = paths; true }
+    }
+
     pub fn run(paths: Paths) -> i32 {
         let started_at = std::time::Instant::now();
         let running_client = client::RunningClient::detect();
@@ -585,9 +602,25 @@ mod native {
                 }
             });
         }
+        #[cfg(any(windows, target_os = "macos"))]
+        if paths.cfg_dir.join(preferences::CONNECT).exists()
+            && std::env::var_os("MIHOMO_TRAY_PREVIOUS_VERSION").is_none() {
+            let paths = paths.clone();
+            let start = proxy.clone();
+            thread::spawn(move || {
+                if matches!(core_switch::observed(&paths), Ok(None)) {
+                    let _ = start.send_event(UserEvent::MenuClicked(MenuId::new("vpn_on")));
+                }
+            });
+        }
         let update_paths = paths.clone();
         let update_proxy = proxy.clone();
         let startup_check = thread::spawn(move || {
+            #[cfg(windows)]
+            {
+                preferences::refresh_startup();
+                let _ = update_proxy.send_event(UserEvent::StartupReady);
+            }
             let (version, notify) = startup_update(&update_paths, check_client_update);
             if notify {
                 let _ = update_proxy.send_event(UserEvent::Toast(Toast::available(&version)));
@@ -665,6 +698,8 @@ mod native {
         });
 
         let mut center = Center::new(proxy.clone());
+        #[cfg(any(windows, target_os = "macos"))]
+        let mut saving = false;
         let mut dialog_open = false;
         let mut starting = false;
         let mut awaiting_connection = None;
@@ -696,7 +731,21 @@ mod native {
                             tray_icon.set_menu(appearance::present(&paths, &last_state, false, &notice, light));
                         }
                     }
-                    UserEvent::Toast(t) => center.show(t),
+                    UserEvent::Toast(t) => {
+                        if notifications(&paths) || t.is_error() { center.show(t); }
+                    }
+                    #[cfg(any(windows, target_os = "macos"))]
+                    UserEvent::PreferencesReady(error) => {
+                        saving = false;
+                        if let Some(message) = error {
+                            center.show(Toast::settings_error(message));
+                        }
+                        tray_icon.set_menu(appearance::present(&paths, &last_state, false, &notice, light));
+                    }
+                    #[cfg(windows)]
+                    UserEvent::StartupReady => {
+                        tray_icon.set_menu(appearance::present(&paths, &last_state, false, &notice, light));
+                    }
                     UserEvent::ToastInput(input) => center.handle(input),
                     UserEvent::CheckDone(id,found) => {
                         if center.finish(id,found.as_deref()) {
@@ -738,7 +787,7 @@ mod native {
                             if st.api_ok || expired {
                                 awaiting_connection = None;
                             }
-                            if !expired && next == Indicator::Active && st.tun_enabled != Some(false) {
+                            if notifications(&paths) && !expired && next == Indicator::Active && st.tun_enabled != Some(false) {
                                 let server = st.endpoint.as_deref().unwrap_or("");
                                 center.show(Toast::connected(server, st.delays.get(server).copied()));
                             }
@@ -835,6 +884,26 @@ mod native {
                             return;
                         }
                         let id_str = id.0.as_str();
+                        #[cfg(any(windows, target_os = "macos"))]
+                        if let Some(action) = id_str.strip_prefix("pref:") {
+                            if saving { return; }
+                            saving = true;
+                            let action = action.to_owned();
+                            let paths = paths.clone();
+                            let reply = proxy.clone();
+                            thread::spawn(move || {
+                                let error = preferences::handle(&paths, &action).err();
+                                let _ = reply.send_event(UserEvent::PreferencesReady(error));
+                                if action.contains(':') && !action.starts_with("hours:") {
+                                    let state = fetch_state(&paths, &cached_update(&paths));
+                                    if error.is_none() && action.starts_with("use:") {
+                                        let _ = reply.send_event(UserEvent::Toast(Toast::subscription(state.server_count)));
+                                    }
+                                    let _ = reply.send_event(UserEvent::StateUpdated(state));
+                                }
+                            });
+                            return;
+                        }
                         if id_str == "quit" {
                             *control_flow = ControlFlow::Exit;
                             return;

@@ -108,7 +108,7 @@ fn detect_device_headers() -> (String, &'static str, String, &'static str) {
     }
 }
 
-pub(super) fn fetch_subscription(url: &str, timeout_secs: u64, local_fixture: bool) -> Result<(String, bool), String> {
+pub(super) fn fetch_subscription(url: &str, timeout_secs: u64, local_fixture: bool) -> Result<(String, bool, super::accounts::Usage, Option<String>), String> {
     let start = Instant::now();
     let remaining = || Duration::from_secs(timeout_secs).checked_sub(start.elapsed())
         .filter(|t| !t.is_zero()).ok_or("Истекло время загрузки подписки");
@@ -126,9 +126,11 @@ pub(super) fn fetch_subscription(url: &str, timeout_secs: u64, local_fixture: bo
         let response = agent.get(url).timeout(remaining()?).call()
             .map_err(|e| format!("Локальная подписка: {e}"))?;
         if response.status() == 200 {
+            let title = super::title::read(&response);
+            let usage = super::accounts::Usage::parse(response.header("Subscription-Userinfo"));
             let body = response.into_string().map_err(|e| e.to_string())?;
             if is_clash_yaml(&body) {
-                return Ok((body, true));
+                return Ok((body, true, usage, title));
             }
         }
         return Err("Локальная подписка должна вернуть Clash YAML с HTTP 200".into());
@@ -146,7 +148,7 @@ fn fetch_remote(
     url: &str,
     remaining: impl Fn() -> Result<Duration, &'static str>,
     (hwid, dev_os, ver_os, model): (String, &str, String, &str),
-) -> Result<(String, bool), String> {
+) -> Result<(String, bool, super::accounts::Usage, Option<String>), String> {
     let request = |ua: &str| {
         agent.get(url)
             .set("User-Agent", ua)
@@ -161,12 +163,16 @@ fn fetch_remote(
     );
     let first = request(&ua).timeout(remaining()?).call();
 
+    let mut title = None;
+    let mut usage = super::accounts::Usage::default();
     let mut last_body = String::new();
     match first {
         Ok(resp) => {
+            title = super::title::read(&resp);
+            usage = super::accounts::Usage::parse(resp.header("Subscription-Userinfo"));
             let body = resp.into_string().map_err(|e| format!("Ошибка чтения ответа: {e}"))?;
             if is_clash_yaml(&body) {
-                return Ok((body, true));
+                return Ok((body, true, usage, title));
             }
             last_body = body;
         }
@@ -179,12 +185,16 @@ fn fetch_remote(
     for ua in FALLBACK_UAS {
         match request(ua).timeout(remaining()?).call() {
             Ok(resp) => {
+                let name = super::title::read(&resp);
+                let info = super::accounts::Usage::parse(resp.header("Subscription-Userinfo"));
                 if let Ok(body) = resp.into_string() {
+                    title = name;
+                    usage = info;
                     if is_clash_yaml(&body) {
-                        return Ok((body, true));
+                        return Ok((body, true, usage, title));
                     }
                     if is_uri_subscription(&body) {
-                        return Ok((body, false));
+                        return Ok((body, false, usage, title));
                     }
                     last_body = body;
                 }
@@ -195,7 +205,7 @@ fn fetch_remote(
     }
 
     if is_uri_subscription(&last_body) {
-        return Ok((last_body, false));
+        return Ok((last_body, false, usage, title));
     }
 
     Err("Ошибка: сервер не вернул ни Clash YAML, ни V2Ray/base64 подписку.".to_string())
@@ -220,12 +230,15 @@ fn fallback_preserves_windows_device_headers() {
             for expected in ["x-hwid: test-pc", "x-device-os: windows", "x-ver-os: 10.0", "x-device-model: pc"] {
                 assert!(headers.iter().any(|line| line == expected));
             }
-            write!(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            write!(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\nProfile-Title: base64:SG9tZQ==\r\nSubscription-Userinfo: upload=1; download=2; total=8\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
         }
     });
     let agent = ureq::AgentBuilder::new().try_proxy_from_env(false).build();
     let device = ("TEST-PC".into(), "Windows", "10.0".into(), "PC");
     let result = fetch_remote(&agent, &url, || Ok(Duration::from_secs(3)), device).unwrap();
     server.join().unwrap();
-    assert_eq!(result, ("proxies: []".into(), true));
+    assert_eq!(result.0, "proxies: []");
+    assert!(result.1);
+    assert_eq!(result.3.as_deref(), Some("Home"));
+    assert_eq!(result.2, super::accounts::Usage::parse(Some("total=5; download=0; upload=0")));
 }

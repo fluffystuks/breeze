@@ -100,7 +100,7 @@ fn enable_subscription_updates(paths: &Paths, exe: &std::path::Path, hours: u64)
   <key>ProgramArguments</key>
   <array><string>{}</string><string>update</string></array>
   <key>StartInterval</key><integer>{}</integer>
-  <key>EnvironmentVariables</key><dict><key>MIHOMO_DIR</key><string>{}</string></dict>
+  <key>EnvironmentVariables</key><dict><key>MIHOMO_SCHEDULED</key><string>1</string><key>MIHOMO_DIR</key><string>{}</string></dict>
   <key>StandardOutPath</key><string>{}</string>
   <key>StandardErrorPath</key><string>{}</string>
 </dict>
@@ -204,7 +204,7 @@ fn enable_subscription_updates(paths: &Paths, exe: &std::path::Path, hours: u64)
     let cfg = quote(&std::path::absolute(&paths.cfg_dir)?, "MIHOMO_DIR=")?;
     let exe = quote(exe, ":")?;
     write_utf8_file(&dir.join(UPDATE_SERVICE), &format!(
-        "[Service]\nType=oneshot\nEnvironment={cfg}\nExecStart={exe} update\n"
+        "[Service]\nType=oneshot\nEnvironment={cfg}\nEnvironment=MIHOMO_SCHEDULED=1\nExecStart={exe} update\n"
     ))?;
     write_utf8_file(&dir.join(UPDATE_TIMER), &format!(
         "[Timer]\nOnActiveSec={hours}h\nOnUnitActiveSec={hours}h\n\n[Install]\nWantedBy=timers.target\n"

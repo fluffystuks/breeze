@@ -184,6 +184,8 @@ pub(super) fn build_menu(
     }
 
     menu.push(Entry::Separator);
+    #[cfg(any(windows, target_os = "macos"))]
+    menu.push(subscriptions(paths, st.process_error.is_none()));
     menu.push(item("ui", "Веб-панель VPN", ready));
     menu.push(item(
         "update_sub",
@@ -233,6 +235,8 @@ fn build_settings(
     include_upgrade: bool,
 ) -> Vec<Entry> {
     let mut settings = Vec::new();
+    #[cfg(any(windows, target_os = "macos"))]
+    settings.extend(preferences(paths));
     append_cores(&mut settings, st);
     settings.push(item(
         "version",
@@ -309,4 +313,156 @@ fn status_shows_only_matching_latency_and_prioritizes_errors() {
     assert!(status_label(&st).starts_with("Пауза"));
     st.api_ok = false;
     assert!(status_label(&st).contains("API"));
+}
+#[cfg(any(windows, target_os = "macos"))]
+fn subscriptions(paths: &Paths, ready: bool) -> Entry {
+    let Ok(list) = crate::config::accounts::Accounts::load(paths) else {
+        return item("bad_list", "Ошибка чтения подписок", false);
+    };
+    let mut entries = vec![item("pref:add:", "Добавить из буфера обмена…", true)];
+    for a in list.entries {
+        let active = list.active.as_ref() == Some(&a.url);
+        let id = a.id();
+        let mut actions = vec![check(
+            format!("pref:use:{id}"),
+            if active {
+                "Активная"
+            } else {
+                "Использовать"
+            },
+            ready && !active,
+            active,
+        )];
+        for (i, label) in a.usage.labels().into_iter().enumerate() {
+            actions.push(item(format!("usage:{id}:{i}"), label, false))
+        }
+        actions.extend([
+            Entry::Separator,
+            check(
+                format!("pref:schedule:{id}"),
+                "Автообновление",
+                true,
+                a.scheduled(),
+            ),
+            item(format!("pref:rename:{id}"), "Переименовать…", true),
+            item(
+                format!("pref:replace:{id}"),
+                "Заменить ссылку из буфера…",
+                !active || ready,
+            ),
+            item(format!("pref:delete:{id}"), "Удалить…", true),
+        ]);
+        let label = if active {
+            format!("✓ {}", a.name)
+        } else {
+            a.name
+        };
+        entries.push(Entry::Submenu(label, actions));
+    }
+    Entry::Submenu("Подписки".into(), entries)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn preferences(paths: &Paths) -> Vec<Entry> {
+    use super::preferences::*;
+    let startup = startup();
+    let value =
+        crate::paths::read_trimmed(&paths.autoupdate_hours()).unwrap_or_else(|| "off".into());
+    let mut intervals = vec![check("pref:hours:off", "Выключено", true, value == "off")];
+    for n in [1, 2, 4, 6, 12, 24] {
+        intervals.push(check(
+            format!("pref:hours:{n}"),
+            format!("Каждые {n} ч"),
+            true,
+            value == n.to_string(),
+        ));
+    }
+    intervals.push(item("pref:hours:custom", "Другой интервал…", true));
+    let label = if value == "off" {
+        "Автообновление подписок".into()
+    } else {
+        format!("Автообновление подписок · {value} ч")
+    };
+    vec![
+        check(
+            "pref:startup",
+            "Запускать трей при входе",
+            startup.is_some(),
+            startup.unwrap_or(false),
+        ),
+        check(
+            "pref:connect",
+            "Подключать VPN при запуске трея",
+            true,
+            paths.cfg_dir.join(CONNECT).exists(),
+        ),
+        check(
+            "pref:mute",
+            "Уведомления",
+            true,
+            !paths.cfg_dir.join(MUTED).exists(),
+        ),
+        Entry::Submenu(label, intervals),
+        Entry::Separator,
+    ]
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn legacy_subscription_menu_hides_the_link() {
+    let home = crate::paths::PrivateDir::new(&std::env::temp_dir()).unwrap();
+    let paths = Paths {
+        cfg_dir: home.0.clone(),
+        mihomo_bin: home.0.join("missing"),
+    };
+    std::fs::write(paths.subscription_url(), "https://example.invalid/secret").unwrap();
+    let Entry::Submenu(_, list) = subscriptions(&paths, true) else {
+        panic!()
+    };
+    let Entry::Submenu(name, items) = &list[1] else {
+        panic!()
+    };
+    assert_eq!(name, "✓ Подписка 1");
+    assert!(matches!(
+        items[0],
+        Entry::Item {
+            enabled: false,
+            checked: Some(true),
+            ..
+        }
+    ));
+    assert!(items.iter().any(|entry|matches!(entry,Entry::Item{id,checked:Some(true),..} if id.starts_with("pref:schedule:"))));
+    for entry in items {
+        if let Entry::Item { id, title, .. } = entry {
+            assert!(!id.contains("secret") && !title.contains("secret"));
+        }
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn interval_menu_keeps_custom_input() {
+    let home = crate::paths::PrivateDir::new(&std::env::temp_dir()).unwrap();
+    let paths = Paths {
+        cfg_dir: home.0.clone(),
+        mihomo_bin: home.0.join("missing"),
+    };
+    let entries = preferences(&paths);
+    let options = entries
+        .iter()
+        .find_map(|e| match e {
+            Entry::Submenu(name, items) if name == "Автообновление подписок" => {
+                Some(items)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let ids: Vec<_> = options
+        .iter()
+        .filter_map(|e| match e {
+            Entry::Item { id, .. } => id.strip_prefix("pref:hours:"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, ["off", "1", "2", "4", "6", "12", "24", "custom"]);
 }

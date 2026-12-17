@@ -93,7 +93,7 @@ fn main() -> ExitCode {
     } else if mode == "tray" {
         child.args(["tray", "run"]);
     } else if mode == "update" {
-        child.arg("update");
+        child.env("MIHOMO_SCHEDULED", "1").arg("update");
     } else {
         return ExitCode::FAILURE;
     }

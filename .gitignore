@@ -1,4 +1,8 @@
 subscription.url
+subscriptions.json
+subscription-*.cache
+tray-connect.on
+tray-muted.on
 config.yaml
 config.yaml.bak
 config.yaml.new

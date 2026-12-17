@@ -1,4 +1,6 @@
-use std::process::{Command, Stdio};
+#[cfg(any(not(windows), test))]
+use std::process::Command;
+use std::process::Stdio;
 use std::path::Path;
 use std::{env, io};
 #[cfg(target_os = "macos")]
@@ -197,17 +199,18 @@ pub fn cmd_tray(paths: &Paths, args: &[String]) -> i32 {
 </dict>
 </plist>
 "#,
-                            exe.display()
+                            exe.to_string_lossy().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
                         );
-                        let _ = write_utf8_file(&plist, &xml);
-                        let _ = Command::new("launchctl").args(["unload"]).arg(&plist).status();
-                        let _ = Command::new("launchctl").args(["load"]).arg(&plist).status();
+                        // launchd reads LaunchAgents on login. Reloading here would kill
+                        // the tray that requested the change or start a duplicate.
+                        if write_utf8_file(&plist, &xml).is_err() { return 1; }
                         println!("Автозапуск иконки в трее включён");
                         0
                     }
                     "off" => {
-                        let _ = Command::new("launchctl").args(["unload"]).arg(&plist).status();
-                        let _ = fs::remove_file(&plist);
+                        if let Err(e) = fs::remove_file(&plist) {
+                            if e.kind() != io::ErrorKind::NotFound { return 1; }
+                        }
                         println!("Автозапуск иконки в трее выключен");
                         0
                     }

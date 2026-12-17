@@ -1,6 +1,8 @@
+pub(crate) mod accounts;
 pub(crate) mod meowz;
 mod profile;
 mod subscription;
+mod title;
 
 use profile::build_profile;
 use subscription::fetch_subscription;
@@ -18,6 +20,14 @@ use crate::presets::{get_mode, get_preset};
 use crate::system::{is_mihomo_running, mihomo_ram_mb};
 
 pub(crate) fn save_config(paths: &Paths, files: Vec<(PathBuf, String)>) -> Result<(), String> {
+    save_checked(paths, files, || Ok(())).map_err(CommitError::message)
+}
+
+fn save_checked(
+    paths: &Paths,
+    files: Vec<(PathBuf, String)>,
+    check: impl FnOnce() -> Result<(), String>,
+) -> Result<(), CommitError> {
     let dir = crate::paths::PrivateDir::new(&paths.cfg_dir).map_err(|e| e.to_string())?;
     let mut prepared = Vec::new();
     for (i, (dest, body)) in files.into_iter().enumerate() {
@@ -25,21 +35,27 @@ pub(crate) fn save_config(paths: &Paths, files: Vec<(PathBuf, String)>) -> Resul
         write_utf8_file(&new, &body).map_err(|e| format!("{}: {e}", dest.display()))?;
         prepared.push((dest, new));
     }
-    commit_files(dir, prepared)
+    commit_checked(dir, prepared, check)
 }
 
 pub(crate) fn commit_files(
     dir: crate::paths::PrivateDir,
     files: Vec<(PathBuf, PathBuf)>,
 ) -> Result<(), String> {
-    commit_checked(dir, files, || Ok(())).map_err(|error| match error {
-        CommitError::Unchanged(message) | CommitError::Incomplete(message) => message,
-    })
+    commit_checked(dir, files, || Ok(())).map_err(CommitError::message)
 }
 
 pub(crate) enum CommitError {
     Unchanged(String),
     Incomplete(String),
+}
+
+impl CommitError {
+    fn message(self) -> String {
+        match self {
+            Self::Unchanged(message) | Self::Incomplete(message) => message,
+        }
+    }
 }
 
 impl From<String> for CommitError {
@@ -105,21 +121,34 @@ pub fn update_cfg(
     new_preset: Option<&str>,
     timeout_override: Option<u64>,
 ) -> Result<(), String> {
-    update_cfg_inner(paths, new_url, new_preset, timeout_override).map(|_| ())
+    update_cfg_inner(paths, new_url, new_preset, timeout_override, false)
 }
 
-// True when the active provider was already refreshed through the MeowZ API.
 fn update_cfg_inner(
     paths: &Paths,
     new_url: Option<&str>,
     new_preset: Option<&str>,
     timeout_override: Option<u64>,
-) -> Result<bool, String> {
+    reload: bool,
+) -> Result<(), String> {
     paths
         .ensure_cfg_dir()
         .map_err(|e| format!("Не удалось создать {}: {e}", paths.cfg_dir.display()))?;
 
     let _lock = update_lock(paths)?;
+    let accounts = accounts::Accounts::load(paths)?;
+    update_locked(paths, new_url, new_preset, timeout_override, reload, accounts, None)
+}
+
+fn update_locked(
+    paths: &Paths,
+    new_url: Option<&str>,
+    new_preset: Option<&str>,
+    timeout_override: Option<u64>,
+    reload: bool,
+    accounts: accounts::Accounts,
+    cached: Option<(String, bool, accounts::Usage, Option<String>)>,
+) -> Result<(), String> {
     let preset = new_preset
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
@@ -161,7 +190,9 @@ fn update_cfg_inner(
 
     println!("Скачиваю свежую подписку (пресет: {preset})...");
     let started = Instant::now();
-    let (raw_body, is_clash) = if timeout_override.is_some() {
+    let (raw_body, is_clash, usage, title) = if let Some(data) = cached {
+        data
+    } else if timeout_override.is_some() {
         // DNS and device discovery can outlive an HTTP timeout. Only the caller writes files.
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let source = url.clone();
@@ -301,6 +332,8 @@ rules:
     if !is_clash {
         files.push((paths.sub_txt(), raw_body.clone()));
     }
+    let cache = accounts.entries.iter().find(|a| a.url == url).map(|a| a.cache(paths));
+    files.push(accounts.refreshed(paths, &url, usage, title)?);
     files.push((paths.subscription_url(), format!("{url}\n")));
     if let Some(p) = new_preset.filter(|s| !s.is_empty()) {
         files.push((paths.preset_txt(), format!("{p}\n")));
@@ -311,12 +344,35 @@ rules:
             paths, &cfg_yaml, (!is_clash).then_some(raw_body.as_str()), files, remaining(),
             new_preset.filter(|p| *p != get_preset(paths)),
         )?;
+        if let Some(path) = cache { let _ = fs::remove_file(path); }
         println!("Профиль MeowZ обновлён");
-        return Ok(true);
+        return Ok(());
     }
     files.push((paths.config_yaml(), cfg_yaml));
-    save_config(paths, files)?;
+    let live = reload && is_mihomo_running();
+    let mut attempted = false;
+    let result = save_checked(paths, files, || {
+        if live {
+            attempted = true;
+            // Keep the process running when changing subscriptions.
+            let ram = if new_url.is_some() { None } else { mihomo_ram_mb() };
+            if !reload_mihomo(paths, ram) {
+                return Err("Не удалось применить обновлённый профиль".into());
+            }
+        }
+        Ok(())
+    });
+    if let Err(error) = result {
+        // A timeout may mean the API applied the candidate without replying.
+        if attempted && matches!(error, CommitError::Unchanged(_))
+            && (!paths.config_yaml().exists() || !reload_mihomo(paths, None))
+        {
+            return Err(format!("{}; не удалось подтвердить восстановление профиля", error.message()));
+        }
+        return Err(error.message());
+    }
 
+    if let Some(path) = cache { let _ = fs::remove_file(path); }
     if new_url.is_some() {
         println!(
             "Ссылка подписки сохранена в {}",
@@ -324,7 +380,7 @@ rules:
         );
     }
     println!("Конфиг обновлён успешно!");
-    Ok(false)
+    Ok(())
 }
 
 pub fn update_and_reload(
@@ -346,11 +402,7 @@ pub(crate) fn try_update_and_reload(
     new_url: Option<&str>,
     new_preset: Option<&str>,
 ) -> Result<(), String> {
-    let handled = update_cfg_inner(paths, new_url, new_preset, None)?;
-    if !handled && is_mihomo_running() && !reload_mihomo(paths, mihomo_ram_mb()) {
-        return Err("Не удалось применить обновлённый профиль".into());
-    }
-    Ok(())
+    update_cfg_inner(paths, new_url, new_preset, None, true)
 }
 
 #[cfg(test)]

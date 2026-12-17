@@ -208,6 +208,7 @@ pub(super) fn update_poll(old: &TrayState, new: &Arc<TrayState>, light: &'static
         || !new.api_ok
         || old.checking
         || new.checking
+        || old.subscriptions_modified != new.subscriptions_modified
         || old.running != new.running
         || old.cores != new.cores
         || old.core_error != new.core_error

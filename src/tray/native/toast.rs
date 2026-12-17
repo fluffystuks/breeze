@@ -47,6 +47,11 @@ impl Toast {
             status,
         }
     }
+    pub(super) fn is_error(&self) -> bool { self.kind == Error }
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) fn settings_error(reason: &str) -> Self {
+        Self::new(Error, "Не удалось выполнить действие", reason, "ERR")
+    }
     fn colors(&self) -> (u32, u32) {
         match self.kind {
             Success | UpToDate => (drift::GREEN, 0x9ABA7A),
