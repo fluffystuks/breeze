@@ -58,6 +58,9 @@ fn apply_muxcool(nodes: Option<&mut Value>, selected: &HashSet<&str>) {
     for node in nodes {
         if node["type"] != "vless"
             || node["packet-encoding"] != "xudp"
+            // XUDP support alone does not imply TCP Mux.Cool support.
+            || (selected.is_empty() && node["flow"].as_str()
+                .is_some_and(|flow| flow.starts_with("xtls-rprx-vision")))
             || (!selected.is_empty()
                 && !node["name"]
                     .as_str()
@@ -222,4 +225,18 @@ proxy-groups:
         std::fs::write(&file, names).unwrap();
         assert_eq!(uses_muxcool(), expected);
     }
+}
+
+#[test]
+fn vision_requires_explicit_muxcool_selection() {
+    let yaml = r#"
+proxies:
+  - &v {name: V, type: vless, flow: xtls-rprx-vision, packet-encoding: xudp, smux: {enabled: true, protocol: smux, padding: true}}
+proxy-providers:
+  pool: {type: inline, payload: [*v]}
+proxy-groups:
+  - {name: Choice, type: select, proxies: [V]}
+"#;
+    assert_eq!(adapt_selected(yaml, None).unwrap(), adapt(yaml).unwrap());
+    assert_eq!(adapt_selected(yaml, Some("V")).unwrap().matches("protocol: muxcool").count(), 2);
 }

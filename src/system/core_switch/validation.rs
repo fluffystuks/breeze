@@ -267,6 +267,9 @@ fn rejection_detail(log: &str) -> String {
         }
     }
     let reason = [
+        ("vision mux.cool only supports udp", "Vision с Mux.Cool не поддерживает only-tcp"),
+        ("vision is incompatible with sing-mux", "несовместимые Vision и sing-mux"),
+        ("mux option 'padding' is sing-mux only", "Mux.Cool не поддерживает padding"),
         ("invalid uuid", "некорректный UUID"),
         ("unknown proxy or group", "неизвестный узел или группа"),
         ("unknown rule type", "неизвестный тип правила"),
@@ -289,6 +292,14 @@ fn rejection_detail(log: &str) -> String {
 
 #[test]
 fn rejection_keeps_only_known_fields() {
+    assert_eq!(
+        rejection_detail("Error: private: mux option 'padding' is sing-mux only (smux/yamux/h2mux)"),
+        "Mux.Cool не поддерживает padding"
+    );
+    assert_eq!(
+        rejection_detail("Error: private: vless: flow xtls-rprx-vision is incompatible with sing-mux (smux/yamux/h2mux)"),
+        "несовместимые Vision и sing-mux"
+    );
     assert_eq!(
         rejection_detail("Error: proxies[0] 'private' (type 'vless'): invalid uuid: token"),
         "proxies[0], некорректный UUID"
