@@ -612,7 +612,37 @@ pub(crate) fn observed(paths: &Paths) -> Result<Option<Core>> {
 }
 
 #[cfg(target_os = "macos")]
-fn process(core: Core) -> Result<bool> {
+fn snapshot_core(mask: i32, fallback: impl FnOnce() -> Result<i32>) -> Result<Option<Core>> {
+    match if mask < 0 { fallback()? } else { mask } {
+        0 => Ok(None),
+        1 => Ok(Some(Core::Mihomo)),
+        2 => Ok(Some(Core::MeowZ)),
+        3 => Err("Обнаружены два ядра".into()),
+        _ => Err("Не удалось проверить процессы".into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn core_mask() -> i32 {
+    extern "C" {
+        fn ml_core_mask() -> std::ffi::c_int;
+    }
+    // SAFETY: the C helper owns and frees the snapshot.
+    unsafe { ml_core_mask() }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn process(core: Core) -> Result<bool> {
+    let mask = core_mask();
+    if mask < 0 {
+        return pgrep(core);
+    }
+    let bit = if core == Core::Mihomo { 1 } else { 2 };
+    Ok(mask & bit != 0)
+}
+
+#[cfg(target_os = "macos")]
+fn pgrep(core: Core) -> Result<bool> {
     match Command::new("/usr/bin/pgrep")
         .args(["-x", core.name()])
         .stdout(Stdio::null())
@@ -692,12 +722,11 @@ fn bootstrap_meowz(
 #[cfg(target_os = "macos")]
 impl PlatformService<'_> {
     fn platform_running(&self) -> Result<Option<Core>> {
-        match (process(Core::Mihomo)?, process(Core::MeowZ)?) {
-            (false, false) => Ok(None),
-            (true, false) => Ok(Some(Core::Mihomo)),
-            (false, true) => Ok(Some(Core::MeowZ)),
-            (true, true) => Err("Обнаружены два ядра".into()),
-        }
+        snapshot_core(core_mask(), || {
+            let mihomo = pgrep(Core::Mihomo)?;
+            let meowz = pgrep(Core::MeowZ)?;
+            Ok(i32::from(mihomo) | (i32::from(meowz) << 1))
+        })
     }
 
     fn platform_stop(&mut self, core: Core) -> Result<()> {

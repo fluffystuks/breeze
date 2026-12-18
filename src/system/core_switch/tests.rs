@@ -824,3 +824,36 @@ fn mac_meowz_recovers_registered_job_in_one_start() {
     });
     assert!(result.is_err());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn process_snapshot_preserves_conflicts_and_errors() {
+    let read = |mask| snapshot_core(mask, || panic!("unexpected fallback"));
+    assert_eq!(read(0), Ok(None));
+    assert_eq!(read(1), Ok(Some(Mihomo)));
+    assert_eq!(read(2), Ok(Some(MeowZ)));
+    assert!(read(3).is_err());
+    assert_eq!(snapshot_core(-1, || Ok(2)), Ok(Some(MeowZ)));
+    assert!(snapshot_core(-1, || Err("pgrep".into())).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_core_check_reads_flags_only_from_argv() {
+    extern "C" {
+        fn ml_core_check(pid: libc::pid_t) -> libc::c_int;
+    }
+    // cat accepts these flags and waits on stdin without starting a VPN.
+    for (flag, expected) in [("-t", 1), ("-v", 1), ("-u", 0)] {
+        let mut child = Command::new("/bin/cat")
+            .arg(flag)
+            .env("TEST_FLAG", "-t")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // SAFETY: the helper accepts a PID by value.
+        let check = unsafe { ml_core_check(child.id() as libc::pid_t) };
+        assert!(child.wait().unwrap().success());
+        assert_eq!(check, expected, "{flag}");
+    }
+}

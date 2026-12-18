@@ -328,32 +328,6 @@ mod native {
         api: Option<Duration>,
     }
 
-    #[cfg(target_os = "macos")]
-    fn polled_core(
-        mask: i32,
-        fallback: impl FnOnce() -> Result<Option<Core>, String>,
-    ) -> Result<Option<Core>, String> {
-        match mask {
-            0 => Ok(None),
-            1 => Ok(Some(Core::Mihomo)),
-            2 => Ok(Some(Core::MeowZ)),
-            3 => Err("Обнаружены два ядра".into()),
-            _ => fallback(),
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn tray_process_snapshot_preserves_conflicts_and_errors() {
-        let read = |mask| polled_core(mask, || panic!("unexpected fallback"));
-        assert_eq!(read(0), Ok(None));
-        assert_eq!(read(1), Ok(Some(Core::Mihomo)));
-        assert_eq!(read(2), Ok(Some(Core::MeowZ)));
-        assert!(read(3).is_err());
-        assert_eq!(polled_core(-1, || Ok(Some(Core::MeowZ))), Ok(Some(Core::MeowZ)));
-        assert!(polled_core(-1, || Err("pgrep".into())).is_err());
-    }
-
     fn poll(
         paths: &Paths,
         update: &str,
@@ -367,15 +341,6 @@ mod native {
             ..TrayState::default()
         };
         if let Some(info) = &st.cores {
-            #[cfg(target_os = "macos")]
-            let process = {
-                extern "C" {
-                    fn ml_tray_cores() -> std::ffi::c_int;
-                }
-                // SAFETY: the snapshot buffer is owned and freed by the C helper.
-                polled_core(unsafe { ml_tray_cores() }, || core_switch::observed(paths))
-            };
-            #[cfg(not(target_os = "macos"))]
             let process = core_switch::observed(paths);
             match process.and_then(|process| info.running(process)) {
                 Ok(Some(core)) => {
