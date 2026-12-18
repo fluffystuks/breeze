@@ -30,7 +30,9 @@ use std::fs;
 use std::io::{self, Write};
 #[cfg(unix)]
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(not(target_os = "macos"))]
+use std::process::Stdio;
 use std::time::Duration;
 
 use crate::api::{get_secret, API_BASE};
@@ -95,7 +97,19 @@ pub fn is_mihomo_running() -> bool {
 }
 
 fn is_core_running(core: Core) -> bool {
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        // The lifecycle test supplies a fake process table alongside its sudo stub.
+        #[cfg(debug_assertions)]
+        if env::var_os("MIHOMO_TEST_PGREP").is_some() {
+            return Command::new("pgrep")
+                .args(["-x", core.name()])
+                .status()
+                .is_ok_and(|s| s.success());
+        }
+        core_switch::process(core).unwrap_or(true)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         Command::new("pgrep")
             .args(["-x", core.name()])

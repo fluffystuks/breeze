@@ -27,8 +27,22 @@ const FALLBACK_UAS: &[&str] = &[
 ];
 
 fn is_clash_yaml(text: &str) -> bool {
-    text.lines()
-        .any(|l| l.starts_with("proxies:") || l.starts_with("proxy-providers:"))
+    if !text.contains("proxies") && !text.contains("proxy-providers") {
+        return false;
+    }
+    // Quoted keys and flow mappings are valid. Nested keys are not a profile.
+    serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).is_ok_and(|root| {
+        root.get("proxies").is_some_and(|v| v.is_sequence())
+            || root.get("proxy-providers").is_some_and(|v| v.is_mapping())
+    })
+}
+
+// An empty fallback profile must not displace a usable URI subscription.
+fn has_nodes(text: &str) -> bool {
+    serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).is_ok_and(|root| {
+        root["proxies"].as_sequence().is_some_and(|v| !v.is_empty())
+            || root["proxy-providers"].as_mapping().is_some_and(|v| !v.is_empty())
+    })
 }
 
 fn is_uri_subscription(raw: &str) -> bool {
@@ -192,18 +206,19 @@ fn fetch_remote(
         first = request(&ua).timeout(remaining()?).call();
     }
 
-    let mut title = None;
-    let mut usage = super::accounts::Usage::default();
-    let mut last_body = String::new();
+    // Keep the first URI response together with its own account metadata.
+    let mut candidate = None;
     match first {
         Ok(resp) => {
-            title = super::title::read(&resp);
-            usage = super::accounts::Usage::parse(resp.header("Subscription-Userinfo"));
+            let title = super::title::read(&resp);
+            let usage = super::accounts::Usage::parse(resp.header("Subscription-Userinfo"));
             let body = resp.into_string().map_err(|e| format!("Ошибка чтения ответа: {e}"))?;
             if is_clash_yaml(&body) {
                 return Ok((body, true, usage, title));
             }
-            last_body = body;
+            if is_uri_subscription(&body) {
+                candidate = Some((body, false, usage, title));
+            }
         }
         Err(ureq::Error::Transport(t)) => {
             return Err(format!("Не удалось подключиться к серверу подписки: {}", transport_reason(&t)));
@@ -212,23 +227,27 @@ fn fetch_remote(
     }
 
     for ua in FALLBACK_UAS {
-        match request(ua).timeout(remaining()?).call() {
+        let timeout = match remaining() {
+            // Reserve time for validation when we already have a usable body.
+            Ok(timeout) if candidate.is_some() && timeout < Duration::from_secs(1) => break,
+            Ok(timeout) if candidate.is_some() => timeout / 2,
+            Ok(timeout) => timeout,
+            Err(error) => return candidate.ok_or(error.into()),
+        };
+        match request(ua).timeout(timeout).call() {
             Ok(resp) => {
                 let name = super::title::read(&resp);
                 let info = super::accounts::Usage::parse(resp.header("Subscription-Userinfo"));
                 if let Ok(body) = resp.into_string() {
-                    title = name;
-                    usage = info;
-                    if is_clash_yaml(&body) {
-                        return Ok((body, true, usage, title));
+                    if is_clash_yaml(&body) && (candidate.is_none() || has_nodes(&body)) {
+                        return Ok((body, true, info, name));
                     }
                     if is_uri_subscription(&body) {
-                        return Ok((body, false, usage, title));
+                        return Ok((body, false, info, name));
                     }
-                    last_body = body;
                 }
             }
-            Err(ureq::Error::Transport(t)) if !is_uri_subscription(&last_body) => {
+            Err(ureq::Error::Transport(t)) if candidate.is_none() => {
                 return Err(format!("Не удалось подключиться к серверу подписки: {}", transport_reason(&t)));
             }
             Err(ureq::Error::Transport(_)) => break,
@@ -236,11 +255,7 @@ fn fetch_remote(
         }
     }
 
-    if is_uri_subscription(&last_body) {
-        return Ok((last_body, false, usage, title));
-    }
-
-    Err("Ошибка: сервер не вернул ни Clash YAML, ни V2Ray/base64 подписку.".to_string())
+    candidate.ok_or_else(|| "Ошибка: сервер не вернул ни Clash YAML, ни V2Ray/base64 подписку.".to_string())
 }
 
 #[test]
@@ -303,4 +318,49 @@ fn dropped_tls_handshake_retries_once_without_disclosing_url() {
     assert!(!error.contains("private-token"));
     assert_eq!(received.try_iter().count(), 2);
     server.join().unwrap();
+}
+
+#[test]
+fn fallback_keeps_uri_and_metadata_on_unsupported_response_or_deadline() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    for attempts in [1, 1 + FALLBACK_UAS.len()] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for i in 0..attempts {
+                let (mut socket, _) = listener.accept().unwrap();
+                for line in BufReader::new(&socket).lines() {
+                    if line.unwrap().is_empty() { break; }
+                }
+                let (body, title) = if i == 0 {
+                    ("vless://test@example.invalid:443", "First")
+                } else if i == 1 {
+                    ("proxies: []", "Empty")
+                } else {
+                    (r#"{"outbounds":[]}"#, "Other")
+                };
+                write!(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\nProfile-Title: {title}\r\nSubscription-Userinfo: total=10; download={i}; upload=0\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let agent = ureq::AgentBuilder::new().try_proxy_from_env(false).build();
+        let calls = std::cell::Cell::new(0);
+        let result = fetch_remote(&agent, &url, || {
+            calls.set(calls.get() + 1);
+            (calls.get() <= attempts).then_some(Duration::from_secs(2)).ok_or_else(|| "deadline".into())
+        }, ("test".into(), "Windows", "10".into(), "PC")).unwrap();
+        server.join().unwrap();
+        assert_eq!(result.0, "vless://test@example.invalid:443");
+        assert!(!result.1);
+        assert_eq!(result.2, super::accounts::Usage::parse(Some("total=10; download=0; upload=0")));
+        assert_eq!(result.3.as_deref(), Some("First"));
+    }
+}
+
+#[test]
+fn clash_detection_checks_root_keys() {
+    assert!(is_clash_yaml("'proxies': []"));
+    assert!(is_clash_yaml(r#"{"proxy-providers":{"sub":{"type":"file"}}}"#));
+    assert!(!is_clash_yaml(r#"{"outbounds":[{"settings":{"proxies":[]}}]}"#));
+    assert!(!is_clash_yaml("proxies: invalid"));
 }

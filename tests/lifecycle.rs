@@ -18,6 +18,7 @@ fn offline_start_and_service_failures() {
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_vpn"))
             .env_clear()
+            .env("MIHOMO_TEST_PGREP", "1")
             .env("HOME", &dir)
             .env("PATH", &dir)
             .env("MIHOMO_DIR", &dir)
