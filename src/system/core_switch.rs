@@ -278,8 +278,12 @@ pub(crate) fn uninstall_helper(paths: &Paths) -> Result<()> {
 }
 
 #[cfg(unix)]
-pub(crate) fn start_meowz(paths: &Paths, restart: bool) -> Result<bool> {
-    let _lock = update_lock(paths)?;
+pub(crate) fn start_meowz(paths: &Paths, restart: bool, cached: bool) -> Result<bool> {
+    let _lock = if restart {
+        update_lock(paths)?
+    } else {
+        crate::config::prepare_meowz_start(paths, cached)?
+    };
     if managed(paths)? != Core::MeowZ {
         return Err("Ядро изменилось. Повторите команду.".into());
     }

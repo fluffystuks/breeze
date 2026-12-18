@@ -265,6 +265,14 @@ fn windows_lifecycle(paths: &Paths, start: bool, failed: &mut bool) -> i32 {
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn connect_meowz(paths: &Paths, cached: bool) -> Result<(), String> {
+    if core_switch::start_meowz(paths, false, cached)? {
+        update_check::check_on_start(paths);
+    }
+    Ok(())
+}
+
 pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
     start_with_feedback(paths, no_update, &mut false)
 }
@@ -272,23 +280,7 @@ pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
 // Distinguish a failed service start from subscription and configuration errors.
 pub(crate) fn start_with_feedback(paths: &Paths, no_update: bool, _service_failed: &mut bool) -> i32 {
     #[cfg(unix)]
-    let mut started = false;
-    #[cfg(unix)]
-    if let Some(code) = unix_lifecycle(paths, || {
-        if !no_update && paths.subscription_url().exists() && core_switch::observed(paths)?.is_none() {
-            if let Err(error) = update_cfg(paths, None, None, Some(5)) {
-                if !paths.cfg_dir.join("meowz/config.yaml").is_file() {
-                    return Err(error);
-                }
-                eprintln!("Не удалось обновить подписку ({error}). Запускаю текущий профиль MeowZ.");
-            }
-        }
-        started = core_switch::start_meowz(paths, false)?;
-        Ok(())
-    }, "VPN включён (MeowZ)") {
-        if started {
-            update_check::check_on_start(paths);
-        }
+    if let Some(code) = unix_lifecycle(paths, || connect_meowz(paths, no_update), "VPN включён (MeowZ)") {
         return code;
     }
 
@@ -416,7 +408,7 @@ pub fn cmd_restart(paths: &Paths) -> i32 {
     #[cfg(unix)]
     if let Some(code) = unix_lifecycle(
         paths,
-        || core_switch::start_meowz(paths, true).map(|_| ()),
+        || core_switch::start_meowz(paths, true, true).map(|_| ()),
         "VPN перезапущен (MeowZ)",
     ) {
         if code == 0 {

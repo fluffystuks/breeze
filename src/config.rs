@@ -109,9 +109,43 @@ pub(crate) fn commit_checked(
 }
 
 pub(crate) fn update_lock(paths: &Paths) -> Result<fs::File, String> {
+    acquire_update_lock(paths, Duration::ZERO)
+}
+
+fn acquire_update_lock(paths: &Paths, wait: Duration) -> Result<fs::File, String> {
     let lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
         .open(paths.cfg_dir.join("update.lock")).map_err(|e| e.to_string())?;
-    lock.try_lock().map_err(|e| format!("Не удалось заблокировать обновление: {e}"))?;
+    let began = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(fs::TryLockError::WouldBlock) if began.elapsed() < wait => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(format!("Не удалось заблокировать обновление: {e}")),
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn prepare_meowz_start(paths: &Paths, cached: bool) -> Result<fs::File, String> {
+    // Keep ownership through service startup so another writer cannot replace the profile.
+    let lock = acquire_update_lock(paths, Duration::from_secs(5))?;
+    use crate::system::core_switch;
+    if core_switch::managed(paths)? != crate::core::Core::MeowZ {
+        return Err("Ядро изменилось. Повторите команду.".into());
+    }
+    if !cached && paths.subscription_url().exists() && core_switch::observed(paths)?.is_none() {
+        let update = accounts::Accounts::load(paths).and_then(|accounts| {
+            update_locked(paths, None, None, Some(5), false, accounts, None, None)
+        });
+        if let Err(error) = update {
+            if !paths.cfg_dir.join("meowz/config.yaml").is_file() {
+                return Err(error);
+            }
+            eprintln!("Не удалось обновить подписку ({error}). Запускаю текущий профиль MeowZ.");
+        }
+    }
     Ok(lock)
 }
 
@@ -466,14 +500,41 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn startup_waits_for_update_and_keeps_exclusive_access() {
+        let home = crate::paths::PrivateDir::new(&env::temp_dir()).unwrap();
+        let paths = Paths { cfg_dir: home.0.clone(), mihomo_bin: home.0.join("missing") };
+        fs::write(paths.cfg_dir.join("managed-core.txt"), "meowz").unwrap();
+        let writer = update_lock(&paths).unwrap();
+        assert!(update_lock(&paths).is_err());
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(writer);
+        });
+        let startup = prepare_meowz_start(&paths, true).unwrap();
+        release.join().unwrap();
+        assert!(update_lock(&paths).is_err());
+        drop(startup);
+        assert!(update_lock(&paths).is_ok());
+    }
+
     #[test]
     fn profile_and_rules_roll_back_together_on_reload_failure() {
         let home = crate::paths::PrivateDir::new(&env::temp_dir()).unwrap();
         let paths = Paths { cfg_dir: home.0.clone(), mihomo_bin: home.0.join("missing") };
-        let files = vec![(paths.custom_rules(), "new rules".into()), (paths.config_yaml(), "new profile".into())];
+        let catalogue = paths.cfg_dir.join("subscriptions.json");
+        let previous = r#"[{"name":"Test","url":"https://example.invalid","updated_at":42}]"#;
+        fs::write(&catalogue, previous).unwrap();
+        let files = vec![
+            (paths.custom_rules(), "new rules".into()),
+            (paths.config_yaml(), "new profile".into()),
+            (catalogue.clone(), previous.replace("42", "99")),
+        ];
         fs::write(paths.config_yaml(), "original").unwrap();
         let result = save_checked(&paths, files, || Err("reload failed".into()));
         assert!(matches!(result, Err(CommitError::Unchanged(_))));
+        assert_eq!(fs::read_to_string(catalogue).unwrap(), previous);
         assert!(!paths.custom_rules().exists());
         assert_eq!(fs::read_to_string(paths.config_yaml()).unwrap(), "original");
     }

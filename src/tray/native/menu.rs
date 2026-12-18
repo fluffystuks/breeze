@@ -300,6 +300,9 @@ fn build_settings(
 }
 
 pub(super) fn status_label(st: &TrayState) -> String {
+    if st.connecting {
+        return "Подключение…".into();
+    }
     if let Some(error) = &st.process_error {
         return error.clone();
     }

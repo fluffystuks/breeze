@@ -95,6 +95,7 @@ mod native {
     #[derive(Debug, Clone, PartialEq)]
     struct TrayState {
         checking: bool,
+        connecting: bool,
         subscriptions_modified: Option<std::time::SystemTime>,
         cores: Option<CoreInfo>,
         core_error: Option<String>,
@@ -121,6 +122,7 @@ mod native {
         fn default() -> Self {
             Self {
                 checking: false,
+                connecting: false,
                 subscriptions_modified: None,
                 cores: None,
                 core_error: None,
@@ -154,7 +156,7 @@ mod native {
 
     impl TrayState {
         fn light(&self) -> &'static str {
-            if self.checking {
+            if self.checking || self.connecting {
                 return "WAIT";
             }
             if self.process_error.is_some()
@@ -169,6 +171,9 @@ mod native {
             }
         }
         fn indicator(&self) -> (Indicator, String) {
+            if self.connecting {
+                return (Indicator::Paused, "mihomo-lite: Подключение…".into());
+            }
             if self.checking {
                 return (Indicator::Paused, "mihomo-lite: Проверка подключения…".into());
             }
@@ -594,8 +599,35 @@ mod native {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn login_failure(error: &str) -> &'static str {
+        // Never persist arbitrary provider responses, URLs or API credentials.
+        for reason in [
+            "Не удалось заблокировать обновление", "Ошибка launchctl bootstrap",
+            "Ошибка launchctl bootout", "не подтвердил готовность API",
+            "Не подтверждён запуск ядра", "Не найден файл службы MeowZ",
+            "Ядро изменилось", "Обнаружены два ядра", "mihomo ещё запущен",
+            "Не удалось подключиться к серверу подписки", "Проверка не прошла",
+            "Истекло время", "config.yaml:", "Каталог профиля не соответствует системной службе",
+        ] {
+            if error.contains(reason) {
+                return reason;
+            }
+        }
+        "Неизвестная ошибка запуска"
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn login_diagnostics_do_not_copy_private_details() {
+        assert_eq!(login_failure("Ошибка launchctl bootstrap: private"), "Ошибка launchctl bootstrap");
+        assert_eq!(login_failure("https://example.invalid/private"), "Неизвестная ошибка запуска");
+    }
+
+    const STARTUP_WINDOW: Duration = Duration::from_secs(30);
+
     fn startup_retry(elapsed: Duration, api_ok: bool) -> bool {
-        !api_ok && elapsed < Duration::from_secs(15)
+        !api_ok && elapsed < STARTUP_WINDOW
     }
 
     #[test]
@@ -605,7 +637,12 @@ mod native {
         assert!(initial.indicator().1.contains("Проверка"));
         assert!(startup_retry(Duration::ZERO, false));
         assert!(!startup_retry(Duration::ZERO, true));
-        assert!(!startup_retry(Duration::from_secs(15), false));
+        assert!(startup_retry(Duration::from_secs(27), false));
+        assert!(!startup_retry(STARTUP_WINDOW, false));
+        let waiting = TrayState { running: true, connecting: true, ..TrayState::default() };
+        assert_eq!(waiting.light(), "WAIT");
+        assert_eq!(menu::status_label(&waiting), "Подключение…");
+        assert!(waiting.indicator().1.contains("Подключение"));
     }
 
     fn notifications(paths: &Paths) -> bool {
@@ -737,7 +774,7 @@ mod native {
                 };
                 // Reconcile delays and provider changes every fifth tick even if the selection is stable.
                 let before = (seen.process, seen.api);
-                let next = poll(
+                let mut next = poll(
                     &poll_paths,
                     &update,
                     (ticks % 5 != 0).then_some(previous.as_ref()),
@@ -759,6 +796,11 @@ mod native {
                     let _ = std::fs::write(&log, &timing);
                 }
                 warming_up &= startup_retry(elapsed, state.api_ok);
+                let poll_process = cfg!(target_os = "macos") && state.running;
+                if let Some(st) = &mut next {
+                    st.connecting = warming_up && st.running && st.process_error.is_none()
+                        && st.core_error.is_none();
+                }
                 if let Some(next) = next.filter(|next| next != previous.as_ref()) {
                     if poll_proxy
                         .send_event(UserEvent::Polled(previous, next))
@@ -770,8 +812,11 @@ mod native {
                 ticks = ticks.wrapping_add(1);
                 if warming_up {
                     // Avoid spawning PowerShell repeatedly while the API is still offline.
-                    while started_at.elapsed() < Duration::from_secs(15) {
+                    while started_at.elapsed() < STARTUP_WINDOW {
                         thread::sleep(Duration::from_millis(500));
+                        if poll_process {
+                            break;
+                        }
                         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 9090));
                         if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
                             break;
@@ -866,7 +911,10 @@ mod native {
                     }
                     // An action may have finished while an earlier poll was in flight.
                     UserEvent::Polled(previous, _) if !Arc::ptr_eq(&previous, &last_state) => {}
-                    UserEvent::StartFinished { state: st, .. } | UserEvent::StateUpdated(st) | UserEvent::Polled(_, st) => {
+                    UserEvent::StartFinished { state: mut st, .. } | UserEvent::StateUpdated(mut st) | UserEvent::Polled(_, mut st) => {
+                        if !st.api_ok && (starting || awaiting_connection.is_some_and(|t| t.elapsed() < STARTUP_WINDOW)) {
+                            st.connecting = true;
+                        }
                         let (next, text) = st.indicator();
                         if let Some(started) = awaiting_connection {
                             let expired = started.elapsed() > Duration::from_secs(30);
@@ -1106,7 +1154,11 @@ mod native {
                                     let began = std::time::Instant::now();
                                     let mut log = String::new();
                                     login_start(|cached| {
-                                        let result = start(cached);
+                                        let attempt = crate::system::connect_meowz(&act_paths, cached);
+                                        if let Err(error) = &attempt {
+                                            log.push_str(&format!("reason={}\n", login_failure(error)));
+                                        }
+                                        let result = i32::from(attempt.is_err());
                                         log.push_str(&format!("cached={cached} result={result} elapsed_ms={}\n", began.elapsed().as_millis()));
                                         let _ = crate::paths::write_utf8_file(&act_paths.cfg_dir.join("tray-connect.log"), &log);
                                         result
@@ -1147,10 +1199,12 @@ mod native {
                                 }
                             } else if action_id == "update_sub" {
                                 let result = crate::config::try_update_and_reload(&act_paths, None, None);
-                                let fresh=fetch_state(&act_paths,&act_upd);
-                                let toast=subscription_result(result,fresh.server_count);
-                                let _=act_proxy.send_event(UserEvent::Toast(toast));
-                                let _=act_proxy.send_event(UserEvent::StateUpdated(fresh));
+                                let fresh = result.is_ok().then(|| fetch_state(&act_paths, &act_upd));
+                                let toast = subscription_result(result, fresh.as_ref().and_then(|st| st.server_count));
+                                let _ = act_proxy.send_event(UserEvent::Toast(toast));
+                                if let Some(state) = fresh {
+                                    let _ = act_proxy.send_event(UserEvent::StateUpdated(state));
+                                }
                                 return;
                             } else if action_id == "ping" {
                                 let enc = percent_encode(&act_group);
