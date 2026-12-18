@@ -386,3 +386,60 @@ rules: [MATCH]
         assert!(out.contains("rules:\n  - DOMAIN-SUFFIX,sberbank.ru,DIRECT\n  - IP-CIDR,1.2.3.4/32,PROXY,no-resolve\n  - MATCH,PROXY"));
     }
 }
+
+#[test]
+#[ignore = "requires TEST_MEOWZ and TEST_MIHOMO binaries, configuration checks only"]
+fn check_reality_profiles() {
+    use crate::paths::PrivateDir;
+    use std::{fs, process::Command};
+    let raw = r#"proxies:
+  - {name: sample, type: vless, server: example.invalid, port: 443, uuid: 11111111-2222-4333-8444-555555555555, flow: xtls-rprx-vision, network: tcp, tls: true, servername: example.invalid, client-fingerprint: edge, reality-opts: {public-key: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE', short-id: '0123456789abcdef'}}
+proxy-groups:
+  - {name: select, type: select, proxies: [sample]}
+rules: ["MATCH,select"]
+"#;
+    let mut failures = Vec::new();
+    for preset in ["smart-ru", "smart-ru-lite", "custom", "provider"] {
+        for input in [Some(raw), None] {
+            let profile = build_profile(input, "rule", "test", preset, None).unwrap();
+            for key in ["TEST_MIHOMO", "TEST_MEOWZ"] {
+                let home = PrivateDir::new(&std::env::temp_dir()).unwrap();
+                let binary = fs::canonicalize(std::env::var_os(key).unwrap()).unwrap();
+                if input.is_none() {
+                    fs::write(home.0.join("sub.txt"), "vless://11111111-2222-4333-8444-555555555555@example.invalid:443?security=reality&type=tcp&flow=xtls-rprx-vision&fp=edge&sni=example.invalid&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE&sid=0123456789abcdef#sample").unwrap();
+                }
+                let yaml = if key == "TEST_MEOWZ" {
+                    crate::config::meowz::adapt(&profile).unwrap()
+                } else {
+                    profile.clone()
+                };
+                let mut cfg: serde_yaml_ng::Value = serde_yaml_ng::from_str(&yaml).unwrap();
+                cfg["tun"]["enable"] = false.into();
+                let file = home.0.join("config.yaml");
+                fs::write(&file, serde_yaml_ng::to_string(&cfg).unwrap()).unwrap();
+                let output = Command::new(binary)
+                    .current_dir(&home.0)
+                    .env("MIHOMO_DIR", &home.0)
+                    .args(["-t", "-d"])
+                    .arg(&home.0)
+                    .arg("-f")
+                    .arg(file)
+                    .output()
+                    .unwrap();
+                eprintln!(
+                    "{key} {preset} inline={}: {}",
+                    input.is_some(),
+                    output.status
+                );
+                if !output.status.success() {
+                    failures.push(format!(
+                        "{key} {preset}: {} {}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}

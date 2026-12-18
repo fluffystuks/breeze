@@ -246,6 +246,7 @@ pub fn cmd_doctor(paths: &Paths) -> i32 {
     let sec = get_secret(paths);
 
     println!("=== mihomo-lite doctor (v{VERSION}) ===");
+    println!("Платформа: {} / {}", std::env::consts::OS, std::env::consts::ARCH);
     println!("Конфиг-директория: {}", paths.cfg_dir.display());
     let (core, active) = {
         let info = core_switch::CoreInfo::read(paths);
@@ -257,7 +258,7 @@ pub fn cmd_doctor(paths: &Paths) -> i32 {
             let state = if info.installed { "найден" } else { "не установлен" };
             println!("MeowZ: {state} ({})", Core::MeowZ.binary(paths).display());
             if info.preferred != info.managed {
-                println!("[WARN] Выбор ядра не применён. Для MeowZ ещё идёт проверка TUN.");
+                println!("[WARN] Выбор ядра не применён. Проверьте результат vpn core.");
             }
         }
         let process = core_switch::observed(paths).and_then(|process| info.running(process));
@@ -346,20 +347,23 @@ pub fn cmd_doctor(paths: &Paths) -> i32 {
         }
     }
 
-    let probe = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(4))
-        .timeout_read(Duration::from_secs(4))
-        .build();
-    if probe.head("https://ya.ru").call().is_ok() {
-        println!("[OK] Доступ к РФ-сайтам (ya.ru) работает");
-    } else {
-        println!("[WARN] ya.ru не ответил за 4с");
-    }
-    if probe.head("https://www.gstatic.com/generate_204").call().is_ok() {
-        println!("[OK] Доступ к зарубежным сайтам работает");
-    } else {
-        println!("[WARN] gstatic.com не ответил за 4с");
-    }
+    println!("HTTPS через текущую сеть (без перехода по перенаправлениям):");
+    std::thread::scope(|scope| {
+        let probes: Vec<_> = [
+            "ya.ru", "www.gstatic.com/generate_204", "www.youtube.com",
+            "gemini.google.com", "telegram.org",
+        ].into_iter().map(|host| (host, scope.spawn(move || {
+            let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(4)).build();
+            match agent.head(&format!("https://{host}")).call() {
+                Ok(response) => format!("[OK] {host}: HTTP {}", response.status()),
+                Err(ureq::Error::Status(code, _)) => format!("[WARN] {host}: HTTP {code}"),
+                Err(ureq::Error::Transport(t)) => format!("[WARN] {host}: {}", crate::config::transport_reason(&t)),
+            }
+        }))).collect();
+        for (host, probe) in probes {
+            println!("{}", probe.join().unwrap_or_else(|_| format!("[WARN] {host}: ошибка проверки")));
+        }
+    });
     0
 }
 

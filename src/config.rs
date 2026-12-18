@@ -2,6 +2,7 @@ pub(crate) mod accounts;
 pub(crate) mod meowz;
 mod profile;
 mod subscription;
+pub(crate) use subscription::transport_reason;
 mod title;
 
 use profile::build_profile;

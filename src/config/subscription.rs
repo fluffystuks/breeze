@@ -143,6 +143,31 @@ pub(super) fn fetch_subscription(url: &str, timeout_secs: u64, local_fixture: bo
     fetch_remote(&agent, url, remaining, device)
 }
 
+fn dropped_handshake(t: &ureq::Transport) -> bool {
+    t.message() == Some("tls connection init failed")
+        && std::error::Error::source(t)
+            .and_then(|e| e.downcast_ref::<std::io::Error>())
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof)
+}
+
+// Transport's Display includes the complete subscription URL, including its token.
+pub(crate) fn transport_reason(t: &ureq::Transport) -> &'static str {
+    if dropped_handshake(t) {
+        "Соединение оборвалось при согласовании TLS"
+    } else if t.message() == Some("tls connection init failed") {
+        "Ошибка согласования TLS"
+    } else if t.kind() == ureq::ErrorKind::Dns {
+        "Ошибка DNS"
+    } else if std::error::Error::source(t)
+        .and_then(|e| e.downcast_ref::<std::io::Error>())
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+    {
+        "Истекло время подключения"
+    } else {
+        "Ошибка сетевого подключения"
+    }
+}
+
 fn fetch_remote(
     agent: &ureq::Agent,
     url: &str,
@@ -161,7 +186,11 @@ fn fetch_remote(
         "FlClashX/v0.5.0-pre.8 core/v1.19.34 Platform/{}",
         dev_os.to_ascii_lowercase()
     );
-    let first = request(&ua).timeout(remaining()?).call();
+    let mut first = request(&ua).timeout(remaining()?).call();
+    // Only retry a dropped handshake, before the HTTP request was sent.
+    if matches!(&first, Err(ureq::Error::Transport(t)) if dropped_handshake(t)) {
+        first = request(&ua).timeout(remaining()?).call();
+    }
 
     let mut title = None;
     let mut usage = super::accounts::Usage::default();
@@ -177,7 +206,7 @@ fn fetch_remote(
             last_body = body;
         }
         Err(ureq::Error::Transport(t)) => {
-            return Err(format!("Не удалось подключиться к серверу подписки: {t}"));
+            return Err(format!("Не удалось подключиться к серверу подписки: {}", transport_reason(&t)));
         }
         Err(_) => {}
     }
@@ -198,6 +227,9 @@ fn fetch_remote(
                     }
                     last_body = body;
                 }
+            }
+            Err(ureq::Error::Transport(t)) if !is_uri_subscription(&last_body) => {
+                return Err(format!("Не удалось подключиться к серверу подписки: {}", transport_reason(&t)));
             }
             Err(ureq::Error::Transport(_)) => break,
             Err(_) => {}
@@ -241,4 +273,34 @@ fn fallback_preserves_windows_device_headers() {
     assert!(result.1);
     assert_eq!(result.3.as_deref(), Some("Home"));
     assert_eq!(result.2, super::accounts::Usage::parse(Some("total=5; download=0; upload=0")));
+}
+
+#[test]
+fn dropped_tls_handshake_retries_once_without_disclosing_url() {
+    use std::io::Read;
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("https://{}/private-token", listener.local_addr().unwrap());
+    let (sent, received) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut hello = [0; 8192];
+            assert!(socket.read(&mut hello).unwrap() > 0);
+            sent.send(()).unwrap();
+        }
+    });
+    let agent = ureq::AgentBuilder::new().try_proxy_from_env(false).build();
+    let error = fetch_remote(
+        &agent,
+        &url,
+        || Ok(Duration::from_secs(2)),
+        ("test".into(), "macOS", "test".into(), "test"),
+    )
+    .err()
+    .unwrap();
+    assert!(error.contains("оборвалось"), "{error}");
+    assert!(!error.contains("private-token"));
+    assert_eq!(received.try_iter().count(), 2);
+    server.join().unwrap();
 }

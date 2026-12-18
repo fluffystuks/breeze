@@ -66,16 +66,19 @@ pub(super) fn dialog(kind: &str, prompt: &str, initial: &str) -> Result<Option<S
     #[cfg(target_os = "macos")]
     let mut cmd = {
         let mut c = std::process::Command::new("/usr/bin/osascript");
-        c.args(["-e",r#"set k to system attribute "ML_KIND"
+        c.args(["-e",r#"use framework "Foundation"
+use scripting additions
+set vars to current application's NSProcessInfo's processInfo()'s environment()
+set k to (vars's objectForKey:"ML_KIND") as text
 if k is "clipboard" then return (the clipboard as text)
-set msg to system attribute "ML_PROMPT"
+set msg to (vars's objectForKey:"ML_PROMPT") as text
 activate
 try
     if k is "confirm" then
         display dialog msg with title "mihomo-lite" buttons {"Отмена", "OK"} default button 1 cancel button 1
         return "OK"
     end if
-    return text returned of (display dialog msg with title "mihomo-lite" default answer (system attribute "ML_INITIAL") buttons {"Отмена", "OK"} default button 2 cancel button 1)
+    return text returned of (display dialog msg with title "mihomo-lite" default answer ((vars's objectForKey:"ML_INITIAL") as text) buttons {"Отмена", "OK"} default button 2 cancel button 1)
 on error number -128
     return ""
 end try"#]);

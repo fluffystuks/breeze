@@ -108,7 +108,13 @@ pub fn cmd_core(paths: &Paths, args: &[String]) -> i32 {
     }
     if choice == Core::MeowZ && managed != choice {
         println!("Сохранено предпочтение MeowZ. Команда vpn on сейчас запускает mihomo.");
-        println!("Настройте один из пресетов ({}) и повторите vpn core meowz.", crate::system::core_switch::MEOWZ_PRESETS);
+        if !paths.config_yaml().is_file() {
+            println!("Создайте профиль через vpn add или vpn update и повторите vpn core meowz.");
+        } else if !choice.binary(paths).is_file() {
+            println!("Установите MeowZ через vpn upgrade meowz и повторите vpn core meowz.");
+        } else {
+            println!("Чтобы проверить текущий профиль и применить выбор, выполните vpn core meowz.");
+        }
     }
     0
 }

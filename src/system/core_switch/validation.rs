@@ -229,7 +229,11 @@ pub(in crate::system) fn validate(binary: &Path, home: &Path, timeout: Duration)
                 }
                 return Ok(());
             }
-            Ok(Some(s)) => return Err(format!("Ядро отклонило конфигурацию ({s})")),
+            Ok(Some(s)) => {
+                let output = fs::read(&log_path).unwrap_or_default();
+                let detail = rejection_detail(&String::from_utf8_lossy(&output));
+                return Err(format!("Ядро отклонило конфигурацию ({s}): {detail}"));
+            }
             Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(50)),
             _ => {
                 let _ = child.kill();
@@ -238,4 +242,63 @@ pub(in crate::system) fn validate(binary: &Path, home: &Path, timeout: Duration)
             }
         }
     }
+}
+
+// Never echo raw parser output. It can contain whole lines from the subscription.
+fn rejection_detail(log: &str) -> String {
+    let line = log
+        .lines()
+        .rev()
+        .find_map(|s| s.strip_prefix("Error: "))
+        .unwrap_or(log);
+    let lower = line.to_ascii_lowercase();
+    let mut location = String::new();
+    for prefix in ["proxies[", "proxy-groups[", "rules item "] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if let Some((n, _)) = rest.split_once(if prefix.ends_with('[') { ']' } else { ':' }) {
+                if let Ok(index) = n.parse::<u32>() {
+                    location = if prefix == "rules item " {
+                        format!("правило №{index}, ")
+                    } else {
+                        format!("{prefix}{index}], ")
+                    };
+                }
+            }
+        }
+    }
+    let reason = [
+        ("invalid uuid", "некорректный UUID"),
+        ("unknown proxy or group", "неизвестный узел или группа"),
+        ("unknown rule type", "неизвестный тип правила"),
+        ("failed to parse proxy group", "ошибка разбора группы"),
+        ("not found for group", "не найден участник группы"),
+        ("public-key", "ошибка public-key"),
+        ("short-id", "ошибка short-id"),
+        ("fingerprint", "ошибка fingerprint"),
+        ("proxy-provider", "ошибка провайдера узлов"),
+        ("rule-provider", "ошибка провайдера правил"),
+        ("static proxy parse failure", "ошибка разбора узла"),
+        ("yaml", "ошибка YAML"),
+    ]
+    .into_iter()
+    .find(|(needle, _)| lower.contains(needle))
+    .map(|(_, msg)| msg)
+    .unwrap_or("причина не распознана");
+    format!("{location}{reason}")
+}
+
+#[test]
+fn rejection_keeps_only_known_fields() {
+    assert_eq!(
+        rejection_detail("Error: proxies[0] 'private' (type 'vless'): invalid uuid: token"),
+        "proxies[0], некорректный UUID"
+    );
+    assert_eq!(
+        rejection_detail("Error: rules item 12: secret: unknown proxy or group 'private'"),
+        "правило №12, неизвестный узел или группа"
+    );
+    assert_eq!(
+        rejection_detail("Error: proxies[secret] https://example.invalid/token"),
+        "причина не распознана"
+    );
 }
