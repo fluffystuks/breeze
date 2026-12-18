@@ -637,18 +637,52 @@ fn launchctl(action: &str, args: &[&str]) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn stop_job(job: &str) -> Result<()> {
+fn job_registered(job: &str) -> Result<bool> {
     // Bootstrap can leave a registered job without a PID.
-    if Command::new("/bin/launchctl")
+    Ok(Command::new("/bin/launchctl")
         .args(["print", job])
         .output()
         .map_err(|e| e.to_string())?
         .status
-        .success()
-    {
+        .success())
+}
+
+#[cfg(target_os = "macos")]
+fn stop_job(job: &str) -> Result<()> {
+    if job_registered(job)? {
         launchctl("bootout", &[job])?;
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn meowz_exited_at_login(paths: &Paths) -> bool {
+    // An explicit VPN stop unregisters the job. Respect that choice.
+    meowz_autostart()
+        && require_service_home(paths).is_ok()
+        && matches!(managed(paths), Ok(Core::MeowZ))
+        && matches!(observed(paths), Ok(None))
+        && matches!(job_registered(JOB), Ok(true))
+}
+
+#[cfg(target_os = "macos")]
+fn bootstrap_meowz(
+    plist: &str,
+    job: &str,
+    registered: bool,
+    running: impl Fn() -> Result<Option<Core>>,
+    mut control: impl FnMut(&str, &[&str]) -> Result<()>,
+) -> Result<()> {
+    // launchd retains a RunAtLoad job after an early exit. A second
+    // bootstrap would fail and the caller's cleanup would only unload it.
+    if registered {
+        match running()? {
+            Some(Core::MeowZ) => return Ok(()),
+            Some(Core::Mihomo) => return Err("mihomo ещё запущен".into()),
+            None => control("bootout", &[job])?,
+        }
+    }
+    control("bootstrap", &["system", plist])
 }
 
 #[cfg(target_os = "macos")]
@@ -697,8 +731,8 @@ impl PlatformService<'_> {
                 }
             }
             Core::MeowZ => {
-                let (plist, _) = runtime_service(self.0)?;
-                launchctl("bootstrap", &["system", plist])?;
+                let (plist, job) = runtime_service(self.0)?;
+                bootstrap_meowz(plist, job, job_registered(job)?, || self.running(), launchctl)?;
             }
         }
         #[cfg(feature = "macos-vm-handover")]
@@ -708,7 +742,18 @@ impl PlatformService<'_> {
         {
             return Err("VM trial: injected MeowZ readiness failure".into());
         }
-        if !wait_for_api(self.0) || self.running()? != Some(core) {
+        // Cold starts can outlast the normal API probe. Allow extra time
+        // only while MeowZ remains the sole running core.
+        let started = std::time::Instant::now();
+        let mut ready = wait_for_api(self.0);
+        while !ready && core == Core::MeowZ && started.elapsed() < Duration::from_secs(20) {
+            if self.running()? != Some(core) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            ready = api_get(self.0, "/version", 1).is_ok_and(|v| v["version"].is_string());
+        }
+        if !ready || self.running()? != Some(core) {
             return Err(format!("{} не подтвердил готовность API", core.name()));
         }
         Ok(())

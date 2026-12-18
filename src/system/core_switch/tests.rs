@@ -795,3 +795,32 @@ fn local_smart_preset_round_trip() {
         assert_eq!(get_preset(&p), preset);
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_meowz_recovers_registered_job_in_one_start() {
+    for registered in [false, true] {
+        let mut calls = Vec::new();
+        bootstrap_meowz(PLIST, JOB, registered, || Ok(None), |action, args| {
+            calls.push(format!("{action} {}", args.join(" ")));
+            Ok(())
+        }).unwrap();
+        let mut expected = Vec::new();
+        if registered {
+            expected.push(format!("bootout {JOB}"));
+        }
+        expected.push(format!("bootstrap system {PLIST}"));
+        assert_eq!(calls, expected);
+    }
+    for active in [MeowZ, Mihomo] {
+        let result = bootstrap_meowz(PLIST, JOB, true, || Ok(Some(active)), |_, _| {
+            panic!("must not unload a running service")
+        });
+        assert_eq!(result.is_ok(), active == MeowZ);
+    }
+    let result = bootstrap_meowz(PLIST, JOB, true, || Ok(None), |action, _| {
+        assert_eq!(action, "bootout");
+        Err("bootout failed".into())
+    });
+    assert!(result.is_err());
+}

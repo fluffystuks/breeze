@@ -68,11 +68,16 @@ fn local_request(agent: &ureq::Agent, paths: &Paths, method: &str, path: &str) -
 
 #[cfg(any(target_os = "macos", windows, feature = "linux-tray"))]
 pub fn tray_get<T: serde::de::DeserializeOwned>(paths: &Paths, path: &str) -> Option<T> {
+    serde_json::from_reader(tray_reader(paths, path)?).ok()
+}
+
+#[cfg(any(target_os = "macos", windows, feature = "linux-tray"))]
+pub(crate) fn tray_reader(paths: &Paths, path: &str) -> Option<impl io::Read> {
     // Reuse connections, but always read the current controller secret.
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     let agent = AGENT.get_or_init(|| build_agent(2));
     let response = local_request(agent, paths, "GET", path).call().ok()?;
-    serde_json::from_reader(io::BufReader::new(response.into_reader())).ok()
+    Some(io::BufReader::new(response.into_reader()))
 }
 
 pub fn api_request(

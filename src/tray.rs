@@ -45,6 +45,7 @@ pub fn run_tray(paths: &Paths) -> i32 {
 mod native {
     mod appearance;
     mod catalogue;
+    mod selection;
     mod client;
     mod icon;
     mod menu;
@@ -247,12 +248,6 @@ mod native {
         now: String,
     }
 
-    #[derive(serde::Deserialize)]
-    struct GroupSelection {
-        now: String,
-        all: Vec<String>,
-    }
-
     // Bound the number of per-group requests and refresh unusual chains in one call.
     fn can_reuse_nodes(st: &TrayState, mode: &str) -> bool {
         st.api_ok
@@ -264,11 +259,10 @@ mod native {
 
     fn selection_unchanged(
         st: &TrayState,
-        group: GroupSelection,
+        reader: impl std::io::Read,
         read: impl Fn(&str) -> Option<String>,
     ) -> bool {
-        group.all == st.nodes
-            && group.now == st.current
+        selection::matches(reader, &st.current, &st.nodes)
             && st
                 .chain
                 .windows(2)
@@ -291,13 +285,10 @@ mod native {
         };
         assert!(can_reuse_nodes(&st, "Rule"));
         assert!(!can_reuse_nodes(&st, "direct"));
-        let group = || GroupSelection {
-            now: "Auto".into(),
-            all: st.nodes.clone(),
-        };
+        let group = br#"{"now":"Auto","all":["Auto"]}"#.as_slice();
         for next in [Some("A"), Some("B"), Some("Nested"), None] {
             assert_eq!(
-                selection_unchanged(&st, group(), |name| match name {
+                selection_unchanged(&st, group, |name| match name {
                     "Auto" => Some("Backup".into()),
                     "Backup" => next.map(String::from),
                     _ => panic!("unexpected lookup"),
@@ -305,10 +296,7 @@ mod native {
                 next == Some("A")
             );
         }
-        let changed = GroupSelection {
-            all: vec!["Auto".into(), "New".into()],
-            ..group()
-        };
+        let changed = br#"{"now":"Auto","all":["Auto","New"]}"#.as_slice();
         assert!(!selection_unchanged(&st, changed, |_| unreachable!()));
         let mut deep = st.clone();
         deep.chain.extend(["B".into(), "C".into()]);
@@ -335,6 +323,32 @@ mod native {
         api: Option<Duration>,
     }
 
+    #[cfg(target_os = "macos")]
+    fn polled_core(
+        mask: i32,
+        fallback: impl FnOnce() -> Result<Option<Core>, String>,
+    ) -> Result<Option<Core>, String> {
+        match mask {
+            0 => Ok(None),
+            1 => Ok(Some(Core::Mihomo)),
+            2 => Ok(Some(Core::MeowZ)),
+            3 => Err("Обнаружены два ядра".into()),
+            _ => fallback(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tray_process_snapshot_preserves_conflicts_and_errors() {
+        let read = |mask| polled_core(mask, || panic!("unexpected fallback"));
+        assert_eq!(read(0), Ok(None));
+        assert_eq!(read(1), Ok(Some(Core::Mihomo)));
+        assert_eq!(read(2), Ok(Some(Core::MeowZ)));
+        assert!(read(3).is_err());
+        assert_eq!(polled_core(-1, || Ok(Some(Core::MeowZ))), Ok(Some(Core::MeowZ)));
+        assert!(polled_core(-1, || Err("pgrep".into())).is_err());
+    }
+
     fn poll(
         paths: &Paths,
         update: &str,
@@ -348,7 +362,17 @@ mod native {
             ..TrayState::default()
         };
         if let Some(info) = &st.cores {
-            match core_switch::observed(paths).and_then(|process| info.running(process)) {
+            #[cfg(target_os = "macos")]
+            let process = {
+                extern "C" {
+                    fn ml_tray_cores() -> std::ffi::c_int;
+                }
+                // SAFETY: the snapshot buffer is owned and freed by the C helper.
+                polled_core(unsafe { ml_tray_cores() }, || core_switch::observed(paths))
+            };
+            #[cfg(not(target_os = "macos"))]
+            let process = core_switch::observed(paths);
+            match process.and_then(|process| info.running(process)) {
                 Ok(Some(core)) => {
                     st.running = true;
                     if let Some(t) = timing.as_deref_mut() {
@@ -379,7 +403,7 @@ mod native {
         };
         if let Some(old) = previous.filter(|old| can_reuse_nodes(old, &config.mode)) {
             let path = format!("/proxies/{}", percent_encode(&old.group));
-            if let Some(group) = tray_get::<GroupSelection>(paths, &path) {
+            if let Some(group) = crate::api::tray_reader(paths, &path) {
                 if selection_unchanged(old, group, |name| {
                     let path = format!("/proxies/{}", percent_encode(name));
                     tray_get::<Selection>(paths, &path).map(|s| s.now)
@@ -541,6 +565,35 @@ mod native {
         event_loop
     }
 
+    #[cfg(target_os = "macos")]
+    fn login_start(mut start: impl FnMut(bool) -> i32, retry: impl FnOnce() -> bool) -> i32 {
+        let code = start(false);
+        if code != 0 && retry() {
+            // The first attempt already refreshed the subscription.
+            return start(true);
+        }
+        code
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn login_retries_once_with_saved_profile() {
+        for (first, allowed, second) in [(0, true, 1), (1, false, 0), (1, true, 0), (1, true, 1)] {
+            let mut attempts = Vec::new();
+            let code = login_start(|cached| {
+                attempts.push(cached);
+                if cached { second } else { first }
+            }, || allowed);
+            if first != 0 && allowed {
+                assert_eq!(attempts, [false, true]);
+                assert_eq!(code, second);
+            } else {
+                assert_eq!(attempts, [false]);
+                assert_eq!(code, first);
+            }
+        }
+    }
+
     fn startup_retry(elapsed: Duration, api_ok: bool) -> bool {
         !api_ok && elapsed < Duration::from_secs(15)
     }
@@ -628,9 +681,22 @@ mod native {
             let paths = paths.clone();
             let start = proxy.clone();
             thread::spawn(move || {
-                if matches!(core_switch::observed(&paths), Ok(None)) {
-                    let _ = start.send_event(UserEvent::MenuClicked(MenuId::new("vpn_on")));
+                match core_switch::observed(&paths) {
+                    Ok(None) => {}
+                    #[cfg(target_os = "macos")]
+                    Ok(Some(Core::MeowZ)) if core_switch::meowz_autostart() => {
+                        // The daemon can exit while the network is coming up.
+                        thread::sleep(Duration::from_secs(15));
+                        if !paths.cfg_dir.join(preferences::CONNECT).exists()
+                            || !core_switch::meowz_exited_at_login(&paths)
+                        {
+                            return;
+                        }
+                    }
+                    _ => return,
                 }
+                let action = if cfg!(target_os = "macos") { "login_on" } else { "vpn_on" };
+                let _ = start.send_event(UserEvent::MenuClicked(MenuId::new(action)));
             });
         }
         let update_paths = paths.clone();
@@ -898,6 +964,10 @@ mod native {
                     #[cfg(any(windows, target_os = "macos"))]
                     UserEvent::Servers(result) => servers::finish(result),
                     UserEvent::MenuClicked(id) => {
+                        #[cfg(target_os = "macos")]
+                        let login = id.0 == "login_on";
+                        #[cfg(target_os = "macos")]
+                        let id = if login { MenuId::new("vpn_on") } else { id };
                         #[cfg(any(windows, target_os = "macos"))]
                         if welcome.connecting() && !id.0.starts_with("appearance:") {
                             center.show(Toast::settings_error("Идёт первоначальная настройка VPN"));
@@ -1030,7 +1100,27 @@ mod native {
                             }
                             if action_id == "vpn_on" {
                                 let mut critical=false;
-                                let code = crate::system::start_with_feedback(&act_paths,false,&mut critical);
+                                let mut start = |cached| crate::system::start_with_feedback(&act_paths, cached, &mut critical);
+                                #[cfg(target_os = "macos")]
+                                let code = if login && matches!(core_switch::managed(&act_paths), Ok(Core::MeowZ)) {
+                                    let began = std::time::Instant::now();
+                                    let mut log = String::new();
+                                    login_start(|cached| {
+                                        let result = start(cached);
+                                        log.push_str(&format!("cached={cached} result={result} elapsed_ms={}\n", began.elapsed().as_millis()));
+                                        let _ = crate::paths::write_utf8_file(&act_paths.cfg_dir.join("tray-connect.log"), &log);
+                                        result
+                                    }, || {
+                                        thread::sleep(Duration::from_secs(3));
+                                        act_paths.cfg_dir.join(preferences::CONNECT).exists()
+                                            && matches!(core_switch::managed(&act_paths), Ok(Core::MeowZ))
+                                            && matches!(core_switch::observed(&act_paths), Ok(None))
+                                    })
+                                } else {
+                                    start(false)
+                                };
+                                #[cfg(not(target_os = "macos"))]
+                                let code = start(false);
                                 let update = cached_update(&act_paths);
                                 let fresh = fetch_state(&act_paths, &update);
                                 if critical {

@@ -4,6 +4,10 @@ fn main() {
     println!("cargo:rerun-if-changed=windows/launcher.rs");
     println!("cargo:rerun-if-changed=windows/service.rs");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=src/tray/native/process.c");
+        cc::Build::new()
+            .file("src/tray/native/process.c")
+            .compile("tray_process");
         println!("cargo:rerun-if-changed=src/tray/native/panel.m");
         println!("cargo:rerun-if-changed=src/tray/native/toast.m");
         println!("cargo:rerun-if-changed=src/tray/native/tweed.h");
