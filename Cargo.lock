@@ -968,6 +968,7 @@ dependencies = [
  "tao",
  "tray-icon",
  "ureq",
+ "webpki-roots 1.0.12",
  "windows-sys 0.59.0",
 ]
 
