@@ -10,6 +10,7 @@ extern "C" {
         opacity: f64,
         y: f64,
         tweed: bool,
+        available: bool,
         event: extern "C" fn(i32),
     );
     fn ml_hide_toast();
@@ -21,6 +22,7 @@ extern "C" fn callback(code: i32) {
     input(match code {
         1 => Input::Enter,
         2 => Input::Leave,
+        3 => Input::Upgrade,
         _ => Input::Close,
     });
 }
@@ -45,6 +47,7 @@ pub(super) fn show(t: &Toast, frame: Frame) {
             frame.opacity,
             frame.y,
             super::super::appearance::tweed(),
+            t.kind == super::Available,
             callback,
         )
     }

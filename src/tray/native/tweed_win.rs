@@ -318,7 +318,7 @@ impl Popup {
             face(text_family(), 13.5, 500, 0),
             face(text_family(), 20., 700, 0),
             face(text_family(), 12., 500, 0),
-            face(w!("Consolas"), 11., 400, 0),
+            face(w!("Segoe UI"), 12., 600, 0),
             face(w!("Segoe UI"), 19., 400, 0),
             face(text_family(), 10., 500, 0),
             face(text_family(), 14., 500, 0),
@@ -528,9 +528,23 @@ impl Popup {
                 SetTextCharacterExtra(dc, (-0.7 * self.scale).round() as i32);
                 label("mihomo-lite", 1, 0xDEC59B, 49, 11, 218, 24, false);
                 SetTextCharacterExtra(dc, 0);
-                label(&row.title, 2, 0xB6AA90, 49, 38, 220, 16, false);
-                SetTextCharacterExtra(dc, p(1));
-                label(&row.value, 3, ink, 220, 0, 261, 66, true);
+                // Measure the short status at the current DPI. Leave room for
+                // glyph overhang instead of clipping it to a fixed label box.
+                SelectObject(dc, self.fonts[3]);
+                SetTextColor(dc, rgb(ink));
+                let status: Vec<u16> = row.value.encode_utf16().collect();
+                let mut size = zeroed();
+                GetTextExtentPoint32W(dc, status.as_ptr(), status.len() as _, &mut size);
+                let left = p(259) - size.cx;
+                TextOutW(
+                    dc,
+                    left,
+                    p(33) - size.cy / 2,
+                    status.as_ptr(),
+                    status.len() as _,
+                );
+                let end = ((left as f64 / self.scale).floor() as i32 - 7).min(220);
+                label(&row.title, 2, 0xB6AA90, 49, 38, end, 16, false);
             }
             _ => {
                 let preset = row.id.starts_with("tool:preset:");

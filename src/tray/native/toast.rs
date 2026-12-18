@@ -17,6 +17,7 @@ pub(super) enum Kind {
     Success,
     UpToDate,
     Inactive,
+    Available,
     Warning,
     Error,
     Pending,
@@ -60,7 +61,7 @@ impl Toast {
         match self.kind {
             Success | UpToDate => (drift::GREEN, 0x9ABA7A),
             Inactive => (drift::OFF, 0xA19884),
-            Warning | Pending => (0xCC9547, 0xDBB276),
+            Available | Warning | Pending => (0xCC9547, 0xDBB276),
             Error => (0xB44E39, 0xD47C66),
         }
     }
@@ -69,6 +70,7 @@ impl Toast {
             Success => timing::SUCCESS,
             UpToDate => timing::UP_TO_DATE,
             Inactive => timing::DISCONNECTED,
+            Available => timing::UPDATE,
             Warning => timing::WARNING,
             Error => timing::ERROR,
             Pending => return None,
@@ -144,7 +146,7 @@ impl Toast {
     }
     pub(super) fn available(version: &str) -> Self {
         Self::new(
-            Warning,
+            Available,
             "Доступна новая версия",
             format!("{VERSION} → {version}"),
             "NEW",
@@ -162,7 +164,7 @@ impl Toast {
         match (self.kind, self.status) {
             (Error, _) => 3,
             (_, "ERR") => 2,
-            (Warning, _) => 1,
+            (Available | Warning, _) => 1,
             _ => 0,
         }
     }
@@ -173,6 +175,7 @@ pub(super) enum Input {
     Enter,
     Leave,
     Close,
+    Upgrade,
 }
 
 thread_local! {
@@ -292,12 +295,17 @@ impl Center {
         self.close = None;
         self.paused = None;
     }
-    pub(super) fn handle(&mut self, input: Input) {
-        if self.active.is_none() {
-            return;
-        }
+    pub(super) fn handle(&mut self, input: Input) -> bool {
+        let Some(active) = &self.active else { return false };
         let now = Instant::now();
         match input {
+            Input::Upgrade => {
+                if active.kind != Available || self.animation.as_ref().is_some_and(|a| a.closing) {
+                    return false;
+                }
+                self.hide();
+                return true;
+            }
             Input::Close => self.dismiss(now),
             Input::Enter => {
                 self.hovered = true;
@@ -312,6 +320,7 @@ impl Center {
                 }
             }
         }
+        false
     }
     fn advance(&mut self, now: Instant) {
         let Some(a) = self.animation.as_mut() else {
@@ -500,7 +509,7 @@ pub(crate) fn preview(example: &str) {
                 };
                 center.show(t);
             }
-            Event::UserEvent(UserEvent::ToastInput(i)) => center.handle(i),
+            Event::UserEvent(UserEvent::ToastInput(i)) => { center.handle(i); }
             Event::UserEvent(UserEvent::Answer(_)) => asking = false,
             Event::LoopDestroyed => {
                 center.hide();
@@ -528,6 +537,23 @@ pub(crate) fn preview(example: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn update_actions_and_timeout() {
+        let mut c = Center::default();
+        c.show(Toast::available("9.9.9"));
+        assert!(!c.handle(Input::Enter));
+        assert_eq!(c.active.as_ref().unwrap().duration(), Some(Duration::from_secs(15)));
+        assert!(c.close.is_none() && c.paused.is_some());
+        assert!(!c.handle(Input::Close));
+        assert!(c.active.is_none());
+        c.show(Toast::available("9.9.9"));
+        assert!(c.handle(Input::Upgrade));
+        assert!(!c.handle(Input::Upgrade));
+        c.show(Toast::check_error());
+        assert!(!c.handle(Input::Upgrade));
+        assert_eq!(c.active.unwrap().duration(), Some(timing::WARNING));
+    }
+
     #[test]
     fn optional_and_private_details() {
         assert_eq!(Toast::connected("NL-01", Some(32)).detail, "NL-01 · 32 мс");

@@ -847,7 +847,11 @@ mod native {
                     UserEvent::StartupReady => {
                         tray_icon.set_menu(appearance::present(&paths, &last_state, false, &notice, light));
                     }
-                    UserEvent::ToastInput(input) => center.handle(input),
+                    UserEvent::ToastInput(input) => {
+                        if center.handle(input) {
+                            let _ = proxy.send_event(UserEvent::MenuClicked(MenuId::new("upgrade_client")));
+                        }
+                    }
                     UserEvent::CheckDone(id,found) => {
                         if center.finish(id,found.as_deref()) {
                             if let Some(v)=found { let _=proxy.send_event(UserEvent::Ask(Dialog::Upgrade(v))); }

@@ -9,6 +9,7 @@ static void (*sendInput)(int);
 @interface MLToastView : NSView
 @property(copy) NSArray<NSAttributedString *> *lines;
 @property(strong) NSAttributedString *status;
+@property CGFloat actionHeight;
 @property unsigned lamp;
 @property BOOL inside, tweed;
 @property(copy) NSString *headline, *detail;
@@ -17,6 +18,7 @@ static void (*sendInput)(int);
 @implementation MLToastView
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (void)choose:(NSButton *)sender { sendInput((int)sender.tag); }
 - (void)mouseDown:(NSEvent *)event { sendInput(0); }
 - (void)mouseEntered:(NSEvent *)event { if (toast && self.window == toast) { self.inside = YES; sendInput(1); } }
 - (void)mouseExited:(NSEvent *)event { if (toast && self.window == toast) { self.inside = NO; sendInput(2); } }
@@ -39,7 +41,7 @@ static void (*sendInput)(int);
 - (CGFloat)layoutLines:(BOOL)draw {
     CGFloat w=self.tweed?231:292;
     CGFloat y = 0;
-    CGFloat offset = draw ? (self.bounds.size.height - [self layoutLines:NO])/2 : 0;
+    CGFloat offset = draw ? (self.bounds.size.height - self.actionHeight - [self layoutLines:NO])/2 : 0;
     for (NSAttributedString *s in self.lines) {
         if (y) y += 3;
         CGFloat h = ceil([s boundingRectWithSize:NSMakeSize(w, CGFLOAT_MAX)
@@ -57,7 +59,7 @@ static void (*sendInput)(int);
                                                         xRadius:radius yRadius:radius];
     [color(self.tweed?0x26241E:self.dark?0x252526:0xF7F6F3) setFill]; [box fill];
     [color(self.tweed?0x7A6950:self.dark?0x434345:0xD9D7D2) setStroke]; box.lineWidth = 1; [box stroke];
-    CGFloat cy = self.bounds.size.height/2;
+    CGFloat cy = (self.bounds.size.height-self.actionHeight)/2;
     if (self.tweed) drawLamp(cy,self.lamp);
     else {
         [color(self.lamp) setFill];
@@ -111,7 +113,7 @@ static CGFloat configureToast(MLToastView *view, const char *title, const char *
 }
 
 void ml_toast(const char *title, const char *detail, const char *status,
-              unsigned lamp, unsigned ink, double opacity, double y, bool tweed, void (*event)(int)) {
+              unsigned lamp, unsigned ink, double opacity, double y, bool tweed, bool available, void (*event)(int)) {
     sendInput = event;
     NSPoint cursor = NSEvent.mouseLocation;
     NSScreen *screen = toast.screen ?: NSScreen.mainScreen;
@@ -138,12 +140,25 @@ void ml_toast(const char *title, const char *detail, const char *status,
     MLToastView *view = (MLToastView *)toast.contentView;
     view.tweed=tweed;
     CGFloat h = configureToast(view, title, detail, status, lamp, ink);
+    for (NSView *child in view.subviews.copy) [child removeFromSuperview];
+    view.actionHeight = available ? 44 : 0;
+    h += view.actionHeight;
     NSRect work = screen.visibleFrame;
     NSRect rect = NSMakeRect(NSMaxX(work)-370,NSMaxY(work)-20-h,350,h);
     restingOrigin = rect.origin;
     rect.origin.y += y;
     toast.alphaValue = opacity;
     [toast setFrame:rect display:NO];
+    if (available) {
+        NSButton *later = [NSButton buttonWithTitle:@"Попозже" target:view action:@selector(choose:)];
+        NSButton *upgrade = [NSButton buttonWithTitle:@"Обновить сейчас" target:view action:@selector(choose:)];
+        later.tag = 0;
+        upgrade.tag = 3;
+        later.frame = NSMakeRect(12,h-46,120,34);
+        upgrade.frame = NSMakeRect(136,h-46,202,34);
+        [view addSubview:later];
+        [view addSubview:upgrade];
+    }
     view.needsDisplay = YES;
     if (!toast.visible) [toast orderFrontRegardless];
     BOOL inside = NSPointInRect(cursor,rect);

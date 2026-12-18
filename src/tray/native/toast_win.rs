@@ -21,6 +21,7 @@ use windows_sys::{
 
 thread_local! {
     static ORIGIN:Cell<(i32,i32,u32,i32)>=const {Cell::new((0,0,96,0))};
+    static UPGRADE: Cell<Option<RECT>> = const { Cell::new(None) };
     static LAMP:Cell<u32>=const {Cell::new(0)};
     static WINDOW:Cell<HWND>=const {Cell::new(null_mut())};
     static IMAGE:Cell<HBITMAP>=const {Cell::new(null_mut())};
@@ -34,7 +35,14 @@ fn rgb(n: u32) -> u32 {
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE=>return MA_NOACTIVATE as _,
-        WM_LBUTTONDOWN=>input(Input::Close),
+        WM_LBUTTONDOWN => {
+            let pt = POINT { x: lp as i16 as i32, y: (lp >> 16) as i16 as i32 };
+            if UPGRADE.get().is_some_and(|rect| PtInRect(&rect, pt) != 0) {
+                input(Input::Upgrade);
+            } else {
+                input(Input::Close);
+            }
+        }
         WM_MOUSEMOVE=>track(hwnd),
         0x02A3 /* WM_MOUSELEAVE */=>leave(),
         WM_ERASEBKGND=>return 1,
@@ -227,10 +235,13 @@ unsafe fn render(hwnd: HWND, t: &Toast, dpi: u32, lamp: u32) -> (HBITMAP, i32, i
     };
     let diameter = 30;
     let block = lines.iter().map(|r| r.height + px(3)).sum::<i32>() - px(3);
-    let (width, height) = (
+    let (width, body) = (
         px(350),
         px(if tweed() { 84 } else { 82 }).max(block + px(if tweed() { 30 } else { 28 })),
     );
+    let available = t.kind == super::Available;
+    let height = body + if available { px(44) } else { 0 };
+    UPGRADE.set(None);
     let image = CreateCompatibleBitmap(screen, width, height);
     let previous = SelectObject(dc, image);
     let pen = SelectObject(dc, GetStockObject(NULL_PEN));
@@ -248,10 +259,9 @@ unsafe fn render(hwnd: HWND, t: &Toast, dpi: u32, lamp: u32) -> (HBITMAP, i32, i
         px(diameter - 2),
         px(diameter - 2),
     );
-    let cy = height / 2;
+    let cy = body / 2;
     draw_lamp(dc, cy, scale, lamp, tweed());
-    SelectObject(dc, brush);
-    SelectObject(dc, pen);
+
     SetBkMode(dc, TRANSPARENT as _);
     let paint = |r: &Row, x, y| {
         let old = SelectObject(dc, r.font);
@@ -268,7 +278,7 @@ unsafe fn render(hwnd: HWND, t: &Toast, dpi: u32, lamp: u32) -> (HBITMAP, i32, i
         );
         SelectObject(dc, old);
     };
-    let mut y = (height - block) / 2;
+    let mut y = (body - block) / 2;
     for r in &lines {
         paint(r, px(if tweed() { 58 } else { 42 }), y);
         y += r.height + px(3);
@@ -276,6 +286,27 @@ unsafe fn render(hwnd: HWND, t: &Toast, dpi: u32, lamp: u32) -> (HBITMAP, i32, i
     if let Some(r) = status.first() {
         paint(r, px(333) - r.width, cy - r.height / 2);
     }
+    if available {
+        for (left, right, label, fill, ink) in [
+            (16, 130, "Попозже", border, primary),
+            (140, 334, "Обновить сейчас", 0x426837, 0xFFFFFF),
+        ] {
+            let rect = RECT {
+                left: px(left), right: px(right), top: body, bottom: body + px(30),
+            };
+            if left == 140 {
+                UPGRADE.set(Some(rect));
+            }
+            SetDCBrushColor(dc, rgb(fill));
+            RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, px(14), px(14));
+            for row in rows(dc, label, main, 0., ink, rect.right - rect.left) {
+                paint(&row, (rect.left + rect.right - row.width) / 2,
+                    (rect.top + rect.bottom - row.height) / 2);
+            }
+        }
+    }
+    SelectObject(dc, brush);
+    SelectObject(dc, pen);
     SelectObject(dc, previous);
     DeleteDC(dc);
     ReleaseDC(hwnd, screen);
@@ -346,7 +377,7 @@ pub(super) fn show(t: &Toast, frame: Frame) {
         if SetWindowRgn(hwnd, region, 0) == 0 {
             DeleteObject(region);
         }
-        ORIGIN.set((x, y, dpi, h));
+        ORIGIN.set((x, y, dpi, UPGRADE.get().map_or(h, |rect| rect.top)));
         LAMP.set(frame.lamp);
         SetLayeredWindowAttributes(hwnd, 0, (frame.opacity * 255.).round() as u8, LWA_ALPHA);
         SetWindowPos(

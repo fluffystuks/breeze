@@ -14,6 +14,7 @@ pub(super) mod timing {
     pub const SUCCESS: Duration = Duration::from_millis(2500);
     pub const DISCONNECTED: Duration = Duration::from_millis(2000);
     pub const UP_TO_DATE: Duration = Duration::from_millis(3000);
+    pub const UPDATE: Duration = Duration::from_secs(15);
     pub const WARNING: Duration = Duration::from_millis(4000);
     pub const ERROR: Duration = Duration::from_millis(5000);
     pub const RESUME_MIN: Duration = Duration::from_millis(1000);
