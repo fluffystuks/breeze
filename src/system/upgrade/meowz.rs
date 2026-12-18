@@ -32,7 +32,93 @@ pub(in crate::system) fn artifact(source: &str, sha: &str) -> Result<Vec<u8>, St
     Ok(bytes)
 }
 
-#[cfg(unix)]
+#[cfg(any(windows, target_os = "macos"))]
+const BINARY_HASH: Option<&str> = option_env!("MEOWZ_BINARY_SHA256");
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(in crate::system) fn desktop_archive() -> Result<(Vec<u8>, &'static str), String> {
+    let (Some(tag), Some(archive), Some(binary)) = (
+        option_env!("MEOWZ_RELEASE_TAG"),
+        option_env!("MEOWZ_ARCHIVE_SHA256"),
+        BINARY_HASH,
+    ) else {
+        return Err("Для этой сборки клиента не задан пакет MeowZ. Используйте vpn upgrade meowz <файл> <SHA256>".into());
+    };
+    let url = format!(
+        "https://github.com/{}/releases/download/{tag}/{}.meowz.zip",
+        crate::paths::GITHUB_REPO,
+        super::release_asset_name()
+    );
+    Ok((artifact(&url, archive)?, binary))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn differs(file: &Path, hash: &str) -> Result<bool, String> {
+    let mut input = match fs::File::open(file) {
+        Ok(input) => input,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0; 32768];
+    loop {
+        let n = input.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buf[..n]);
+    }
+    let actual: String = digest
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(!actual.eq_ignore_ascii_case(hash))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn pending_meowz(paths: &Paths) -> Result<bool, String> {
+    let Some(hash) = BINARY_HASH else {
+        return Ok(false);
+    };
+    differs(&Core::MeowZ.binary(paths), hash)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn desktop(paths: &Paths) -> Result<(), String> {
+    check_home(paths)?;
+    let (data, hash) = desktop_archive()?;
+    let work = PrivateDir::new(&std::env::temp_dir()).map_err(|e| e.to_string())?;
+    let file = work.0.join("meowz.zip");
+    fs::write(&file, data).map_err(|e| e.to_string())?;
+    let result = Command::new("/usr/bin/unzip")
+        .arg("-p")
+        .arg(file)
+        .arg("meowz")
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !result.status.success() {
+        return Err("Ошибка распаковки MeowZ".into());
+    }
+    super::verify_sha256(&result.stdout, hash)?;
+    install_bytes(paths, &result.stdout, hash)
+}
+
+#[test]
+#[cfg(any(windows, target_os = "macos"))]
+fn only_offer_a_different_installed_kernel() {
+    let dir = PrivateDir::new(&std::env::temp_dir()).unwrap();
+    let file = dir.0.join("kernel");
+    let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert!(!differs(&file, hash).unwrap());
+    fs::write(&file, b"abc").unwrap();
+    assert!(!differs(&file, hash).unwrap());
+    fs::write(&file, b"old").unwrap();
+    assert!(differs(&file, hash).unwrap());
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn official(paths: &Paths) -> Result<(), String> {
     let (target, sha) = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => (
@@ -42,14 +128,6 @@ pub(super) fn official(paths: &Paths) -> Result<(), String> {
         ("linux", "aarch64") => (
             "aarch64-unknown-linux-musl",
             "1716002747b161886ee29e4ed3fbc9ccca715a43ccc47f44632812ebf37afd5f",
-        ),
-        ("macos", "aarch64") => (
-            "aarch64-apple-darwin",
-            "51eda3fec63b762ce54e1b6e3122f6321f8e8c831c167347bd7e8d2e54370bd7",
-        ),
-        ("macos", "x86_64") => (
-            "x86_64-apple-darwin",
-            "283a9318d3430f4c788b23fee1492da926b3a3d6dd25bf352296720ede47968c",
         ),
         _ => return Err("Нет сборки MeowZ для этой платформы".into()),
     };

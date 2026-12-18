@@ -19,8 +19,10 @@ pub use update_check::{
     set_update_check_enabled,
 };
 pub use upgrade::cmd_upgrade;
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use upgrade::meowz::pending_meowz;
 #[cfg(any(target_os = "macos", windows, feature = "linux-tray"))]
-pub(crate) use upgrade::install_official_meowz;
+pub(crate) use upgrade::install_release_meowz;
 
 #[cfg(windows)]
 use crate::windows::hidden;
@@ -80,7 +82,7 @@ pub fn show_help() {
   tray mode [native|tweed]             Интерфейс трея (macOS, Windows)
   tray [on|off|status|autostart]       Иконка в системном трее / Menu Bar
   upgrade [client|core]                Обновить клиент или ядро
-  upgrade meowz                        Установить официальный MeowZ 1.4.1
+  upgrade meowz                        Установить MeowZ из релиза клиента (Linux: официальный)
   upgrade meowz <файл|HTTPS-URL> <SHA256>  Установить или заменить MeowZ
   uninstall                            Удалить задачи, конфиги и автозапуск
   completions <zsh|bash|powershell>    Вывести скрипт автодополнения

@@ -487,7 +487,7 @@ mod native {
 
     fn select_core(paths: &Paths, id: &str) -> Result<(), String> {
         if id == "install" {
-            return crate::system::install_official_meowz(paths);
+            return crate::system::install_release_meowz(paths);
         }
         let core = Core::parse(id).ok_or("Неизвестное ядро")?;
         core_switch::select(paths, core)
@@ -657,9 +657,9 @@ mod native {
         let mut light = initial_state.light();
         let (_, mut tooltip) = initial_state.indicator();
         let mut notice = String::new();
-        if std::env::var("MIHOMO_TRAY_PREVIOUS_VERSION")
-            .is_ok_and(|old| is_version_greater(VERSION, &old))
-        {
+        let just_updated = std::env::var("MIHOMO_TRAY_PREVIOUS_VERSION")
+            .is_ok_and(|old| is_version_greater(VERSION, &old));
+        if just_updated {
             notice = format!("Клиент обновлён до v{VERSION}");
             let _ = proxy.send_event(UserEvent::Toast(Toast::updated()));
         }
@@ -744,6 +744,10 @@ mod native {
             let (version, notify) = startup_update(&update_paths, check_client_update);
             if notify {
                 let _ = update_proxy.send_event(UserEvent::Toast(Toast::available(&version)));
+            }
+            #[cfg(any(windows, target_os = "macos"))]
+            if just_updated && version.is_empty() {
+                tools::offer_meowz(&update_paths);
             }
             let _ = update_proxy.send_event(UserEvent::StartupUpdate(version));
         });
@@ -1235,6 +1239,10 @@ mod native {
                             } else if let Some(id) = check_id {
                                 let found = check_client_update(&act_paths);
                                 let _=act_proxy.send_event(UserEvent::CheckDone(id,found.clone()));
+                                #[cfg(any(windows, target_os = "macos"))]
+                                if found.as_deref() == Some("") {
+                                    tools::offer_meowz(&act_paths);
+                                }
                                 let fresh = fetch_state(&act_paths, found.as_deref().unwrap_or(&act_upd));
                                 let _ = act_proxy.send_event(UserEvent::StateUpdated(fresh));
                                 return;

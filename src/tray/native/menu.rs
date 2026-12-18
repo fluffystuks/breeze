@@ -71,17 +71,18 @@ fn append_cores(menu: &mut Vec<Entry>, state: &TrayState) {
     }
     if !info.installed {
         let label = if cfg!(windows) {
-            "Установить MeowZ 1.4.1 и Wintun"
+            "Установить MeowZ и Wintun"
         } else {
-            "Установить MeowZ 1.4.1"
+            "Установить MeowZ"
         };
         choices.push(item("core:install", label, true));
     }
     #[cfg(any(windows, target_os = "macos"))]
     {
         choices.push(item("tool:core-info", "Состояние и совместимость…", true));
-        choices.push(item("tool:upgrade", format!("Обновить {name}…"),
-            info.managed.is_ok() && state.process_error.is_none()));
+        if info.managed == Ok(Core::Mihomo) {
+            choices.push(item("tool:upgrade", "Обновить mihomo…", state.process_error.is_none()));
+        }
     }
     let available;
     let note = if let Some(error) = &state.core_error {

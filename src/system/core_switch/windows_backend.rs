@@ -218,23 +218,10 @@ pub(crate) fn install_meowz(paths: &Paths) -> Result<()> {
 pub(super) fn install_meowz_locked(paths: &Paths) -> Result<()> {
     check_core_update(paths)?;
     check_architecture()?;
-    println!("Скачиваю MeowZ 1.4.1 и Wintun, проверяю SHA-256...");
-    let (arch, digest) = if cfg!(target_arch = "aarch64") {
-        (
-            "aarch64",
-            "83eea7a1fd5932d0974ac89c85ba0c6cc99fbe5b429e928f4bf0668e68d1a505",
-        )
-    } else {
-        (
-            "x86_64",
-            "26147733796408600f7a299a8007fd576d4b2fd4aa0fe2a5f06926a8ca81f907",
-        )
-    };
-    let folder = format!("meowz-v1.4.1-{arch}-pc-windows-msvc");
-    let url = format!("https://github.com/BryanHeBY/meowz/releases/download/v1.4.1/{folder}.zip");
+    println!("Скачиваю MeowZ и Wintun из релиза mihomo-lite…");
+    let (data, hash) = crate::system::upgrade::meowz::desktop_archive()?;
     let work = PrivateDir::new(&paths.cfg_dir).map_err(|e| e.to_string())?;
     let archive = work.0.join("meowz.zip");
-    let data = crate::system::upgrade::meowz::artifact(&url, digest)?;
     fs::write(&archive, data).map_err(|e| e.to_string())?;
     let unpack = work.0.join("unpacked");
     let status = powershell(&format!(
@@ -247,9 +234,10 @@ pub(super) fn install_meowz_locked(paths: &Paths) -> Result<()> {
     if !status.success() {
         return Err("Ошибка распаковки MeowZ".into());
     }
-    let source = unpack.join(folder);
+    let source = unpack;
     let binary = source.join("meowz.exe");
     check_native_pe(&binary)?;
+    crate::system::upgrade::verify_sha256(&fs::read(&binary).map_err(|e| e.to_string())?, hash)?;
     check_native_pe(&source.join("wintun.dll"))?;
     if PlatformService(paths).running()? == Some(Core::MeowZ) {
         return Err("Перед заменой MeowZ выполните vpn off".into());
@@ -259,12 +247,12 @@ pub(super) fn install_meowz_locked(paths: &Paths) -> Result<()> {
         check_switch()?;
         validate(&binary, &home, Duration::from_secs(15))?;
     }
-    let files = ["LICENSE.wintun.txt", "wintun.dll", "meowz.exe"]
+    let files = ["LICENSE.meowz.txt", "LICENSE.wintun.txt", "wintun.dll", "meowz.exe"]
         .into_iter()
         .map(|name| (paths.cfg_dir.join(name), source.join(name)))
         .collect();
     crate::config::commit_files(work, files)?;
-    println!("Установлены MeowZ v1.4.1 и Wintun ({arch})");
+    println!("Установлены MeowZ и Wintun из релиза mihomo-lite");
     Ok(())
 }
 

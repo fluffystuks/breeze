@@ -184,6 +184,32 @@ fn edit(paths: &Paths, id: &str) -> Result<Option<&'static str>> {
     Ok(Some("Правила сохранены"))
 }
 
+// A newly installed client can finish the upgrade even when its predecessor
+// only knew how to replace vpn itself. Manual checks always allow a retry.
+pub(super) fn offer_meowz(paths: &Paths) {
+    static BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_guard) = BUSY.try_lock() else { return };
+    let result = (|| -> std::result::Result<(), String> {
+        if !crate::system::pending_meowz(paths)? {
+            return Ok(());
+        }
+        let prompt = format!("Заменить установленный MeowZ сборкой из mihomo-lite v{}? Изменения в собственной сборке ядра будут потеряны. Выбор ядра и настройки сохранятся.", crate::paths::VERSION);
+        if core_switch::observed(paths)? == Some(crate::core::Core::MeowZ) {
+            window("Обновление MeowZ", "Для обновления MeowZ отключите VPN и снова нажмите «Проверить обновления».", false)?;
+            return Ok(());
+        }
+        let accepted = dialog("confirm", &prompt, "")?.is_some();
+        if accepted && crate::system::pending_meowz(paths)? {
+            crate::system::install_release_meowz(paths)?;
+            window("Обновление MeowZ", "Установлена сборка MeowZ из текущего релиза mihomo-lite.", false)?;
+        }
+        Ok(())
+    })();
+    if let Err(message) = result {
+        let _ = window("Обновление MeowZ", &message, false);
+    }
+}
+
 fn core(paths: &Paths, id: &str) -> Result<Option<&'static str>> {
     let info = CoreInfo::read(paths);
     let managed = info
@@ -191,17 +217,12 @@ fn core(paths: &Paths, id: &str) -> Result<Option<&'static str>> {
         .as_ref()
         .map_err(|_| "Проверьте managed-core.txt")?
         .name();
-    if id == "upgrade"
-        && info.managed == Ok(crate::core::Core::MeowZ)
-        && core_switch::observed(paths)
-            .map_err(|_| "Проверьте состояние ядра")?
-            .is_some()
-    {
-        return Err("Для обновления MeowZ сначала отключите VPN");
+    if id == "upgrade" && info.managed != Ok(crate::core::Core::Mihomo) {
+        return Err("Для MeowZ выберите «Проверить обновления»");
     }
     let question = match id {
         "upgrade" => format!("Обновить ядро {managed}? VPN может ненадолго отключиться."),
-        "core:install" => "Установить официальную сборку MeowZ? Выбор ядра сохранится.".into(),
+        "core:install" => "Установить MeowZ из релиза mihomo-lite? Выбор ядра сохранится.".into(),
         "core:meowz" => format!("Выбрать экспериментальное ядро MeowZ? Пресет: {}. Возможен краткий перерыв связи. Если запуск недоступен, может сохраниться только предпочтение.",presets::get_preset(paths)),
         "core:mihomo" => "Вернуться к mihomo? VPN может ненадолго отключиться.".into(),
         _ => return Err("Неизвестное действие"),

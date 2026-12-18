@@ -139,7 +139,7 @@ impl Toast {
     pub(super) fn current() -> Self {
         Self::new(
             UpToDate,
-            "Установлена последняя версия",
+            "Установлен актуальный клиент",
             format!("Версия {VERSION}"),
             "OK",
         )

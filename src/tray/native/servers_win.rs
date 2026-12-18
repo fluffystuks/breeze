@@ -11,9 +11,12 @@ use windows_sys::{
             Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE},
             Gdi::*,
         },
-        System::LibraryLoader::GetModuleHandleW,
+        System::{LibraryLoader::GetModuleHandleW, SystemServices::SS_OWNERDRAW},
         UI::{
-            Controls::{SetWindowTheme, DRAWITEMSTRUCT, EM_SETCUEBANNER, ODS_FOCUS, ODS_SELECTED},
+            Controls::{
+                SetWindowTheme, DRAWITEMSTRUCT, EM_SETCUEBANNER, ODS_DISABLED, ODS_FOCUS,
+                ODS_SELECTED,
+            },
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{EnableWindow, SetFocus},
             Shell::{DefSubclassProc, SetWindowSubclass},
@@ -30,6 +33,9 @@ const TEXT: u32 = 0xBFE0EE;
 thread_local! {
     static HANDLE:Cell<HWND>=const{Cell::new(null_mut())};
     static ROWS:RefCell<Vec<Row>>=const{RefCell::new(Vec::new())};
+    static FAVORITES:Cell<bool>=const{Cell::new(false)};
+    static ONLINE:Cell<bool>=const{Cell::new(false)};
+    static SMALL:Cell<HFONT>=const{Cell::new(null_mut())};
     static BRAND:Cell<HFONT>=const{Cell::new(null_mut())};
     static FONT:Cell<HFONT>=const{Cell::new(null_mut())};
     static PAPER:Cell<HBRUSH>=const{Cell::new(null_mut())};
@@ -76,6 +82,85 @@ unsafe extern "system" fn list_events(
     DefSubclassProc(hwnd, msg, wp, lp)
 }
 
+// The caller saves the DC, including its stock brush and pen selections.
+unsafe fn rounded(dc: HDC, r: RECT, diameter: i32, fill: u32, edge: u32) {
+    SelectObject(dc, GetStockObject(DC_BRUSH));
+    SelectObject(dc, GetStockObject(DC_PEN));
+    SetDCBrushColor(dc, fill);
+    SetDCPenColor(dc, edge);
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, diameter, diameter);
+}
+
+unsafe fn draw_control(id: usize, item: &DRAWITEMSTRUCT) {
+    let dc = item.hDC;
+    let saved = SaveDC(dc);
+    let dpi = GetDpiForWindow(item.hwndItem) as i32;
+    let px = |n: i32| n * dpi / 96;
+    let mut r = item.rcItem;
+    FillRect(dc, &r, PAPER.get());
+    if id == 16 {
+        SelectObject(dc, GetStockObject(NULL_PEN));
+        SelectObject(dc, GetStockObject(DC_BRUSH));
+        let lamp = if ONLINE.get() { 0x65AC7C } else { 0x576C76 };
+        for (start, end, color) in [
+            (0, 26, 0x758791),
+            (2, 24, 0x101716),
+            (5, 21, lamp),
+            (8, 13, if ONLINE.get() { 0x99C8A9 } else { 0x90A0A5 }),
+        ] {
+            SetDCBrushColor(dc, color);
+            Ellipse(dc, px(start), px(start), px(end), px(end));
+        }
+        RestoreDC(dc, saved);
+        return;
+    }
+    let pressed = item.itemState & ODS_SELECTED != 0;
+    let disabled = item.itemState & ODS_DISABLED != 0;
+    let tab = id >= 11;
+    let active = (id == 12) == FAVORITES.get();
+    if tab {
+        let line = RECT {
+            top: r.bottom - px(if active { 2 } else { 1 }),
+            ..r
+        };
+        SetDCBrushColor(dc, if active { 0x74A6C5 } else { 0x394A51 });
+        FillRect(dc, &line, GetStockObject(DC_BRUSH) as HBRUSH);
+    } else {
+        let fill = match (id, disabled, pressed) {
+            (5, true, _) => 0x5B7685,
+            (5, _, true) => 0x98CCE5,
+            (5, _, _) => 0x8BBED8,
+            (_, _, true) => 0x2F4149,
+            _ => 0x293235,
+        };
+        rounded(dc, r, px(14), fill, 0x394C54);
+    }
+    let ink = if id == 5 {
+        0x202A30
+    } else if disabled || (tab && !active) {
+        0x809AA6
+    } else {
+        TEXT
+    };
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, ink);
+    SelectObject(dc, FONT.get());
+    let mut title = vec![0; GetWindowTextLengthW(item.hwndItem) as usize + 1];
+    GetWindowTextW(item.hwndItem, title.as_mut_ptr(), title.len() as i32);
+    InflateRect(&mut r, -px(5), -px(4));
+    DrawTextW(
+        dc,
+        title.as_ptr(),
+        -1,
+        &mut r,
+        DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    if item.itemState & ODS_FOCUS != 0 {
+        DrawFocusRect(dc, &r);
+    }
+    RestoreDC(dc, saved);
+}
+
 unsafe fn draw_row(item: &DRAWITEMSTRUCT, row: &Row) {
     let dc = item.hDC;
     let saved = SaveDC(dc);
@@ -84,23 +169,38 @@ unsafe fn draw_row(item: &DRAWITEMSTRUCT, row: &Row) {
     let selected = item.itemState & ODS_SELECTED != 0;
     let tweed = !FIELD.get().is_null();
     let (bg, fg) = match (tweed, selected) {
-        (true, true) => (0x334751, TEXT),
-        (true, false) => (SURFACE, TEXT),
-        (false, true) => (
-            GetSysColor(COLOR_HIGHLIGHT),
-            GetSysColor(COLOR_HIGHLIGHTTEXT),
-        ),
+        (true, _) => (BACKGROUND, TEXT),
+        (false, true) => (GetSysColor(COLOR_WINDOW), GetSysColor(COLOR_HIGHLIGHTTEXT)),
         (false, false) => (GetSysColor(COLOR_WINDOW), GetSysColor(COLOR_WINDOWTEXT)),
     };
     SetDCBrushColor(dc, bg);
     FillRect(dc, &rect, GetStockObject(DC_BRUSH) as HBRUSH);
+    if selected {
+        let mut band = rect;
+        InflateRect(&mut band, -scale(2), -scale(1));
+        let fill = if tweed {
+            0x2F4149
+        } else {
+            GetSysColor(COLOR_HIGHLIGHT)
+        };
+        rounded(dc, band, scale(10), fill, fill);
+        let marker = RECT {
+            left: rect.left + scale(3),
+            right: rect.left + scale(6),
+            top: rect.top + scale(6),
+            bottom: rect.bottom - scale(6),
+        };
+        SetDCBrushColor(dc, if tweed { 0x75A3B9 } else { fg });
+        FillRect(dc, &marker, GetStockObject(DC_BRUSH) as HBRUSH);
+    }
     SetBkMode(dc, TRANSPARENT as i32);
     SelectObject(dc, FONT.get());
     SetTextColor(dc, fg);
     let cell = scale(32);
-    if tweed && row.favorite {
-        SetTextColor(dc, 0x70B2D8);
+    if tweed {
+        SetTextColor(dc, if row.favorite { 0x70B2D8 } else { 0x809BA9 });
     }
+    rect.left += scale(2);
     let mut star = rect;
     star.right = star.left + cell;
     let flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
@@ -137,6 +237,7 @@ unsafe fn draw_row(item: &DRAWITEMSTRUCT, row: &Row) {
     }
     rect.left += cell;
     rect.right -= cell;
+    SelectObject(dc, SMALL.get());
     let mut ping = rect;
     ping.left = ping.right - scale(76);
     let ink = match row.ms {
@@ -158,7 +259,16 @@ unsafe fn draw_row(item: &DRAWITEMSTRUCT, row: &Row) {
         let mut detail = rect;
         detail.top += scale(21);
         rect.bottom -= scale(19);
-        SetTextColor(dc, if tweed { 0x809BA9 } else { fg });
+        SetTextColor(
+            dc,
+            if tweed {
+                0x809BA9
+            } else if selected {
+                fg
+            } else {
+                GetSysColor(COLOR_GRAYTEXT)
+            },
+        );
         DrawTextW(
             dc,
             wide(&row.protocol).as_ptr(),
@@ -167,6 +277,7 @@ unsafe fn draw_row(item: &DRAWITEMSTRUCT, row: &Row) {
             flags | DT_END_ELLIPSIS,
         );
     }
+    SelectObject(dc, FONT.get());
     if row.current {
         SetTextColor(dc, if tweed { 0x7ABA9A } else { fg });
         DrawTextW(dc, w!("●"), 1, &mut rect, flags | DT_RIGHT);
@@ -195,6 +306,10 @@ unsafe fn draw_row(item: &DRAWITEMSTRUCT, row: &Row) {
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_DRAWITEM if matches!(wp, 5..=7 | 11 | 12 | 16) && !PAPER.get().is_null() => {
+            draw_control(wp, &*(lp as *const DRAWITEMSTRUCT));
+            return 1;
+        }
         WM_DRAWITEM if wp == 8 => {
             let item = &*(lp as *const DRAWITEMSTRUCT);
             ROWS.with_borrow(|rows| {
@@ -212,6 +327,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_NCDESTROY => {
             for obj in [
+                SMALL.replace(null_mut()),
                 BRAND.replace(null_mut()),
                 FONT.replace(null_mut()),
                 PAPER.replace(null_mut()),
@@ -228,6 +344,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             FillRect(wp as HDC, &r, PAPER.get());
             return 1;
         }
+        WM_CTLCOLORLISTBOX if lp as HWND == GetDlgItem(hwnd, 8) && !PAPER.get().is_null() => {
+            SetBkColor(wp as HDC, BACKGROUND);
+            return PAPER.get() as isize;
+        }
         WM_CTLCOLORLISTBOX | WM_CTLCOLOREDIT if !FIELD.get().is_null() => {
             SetBkColor(wp as HDC, SURFACE);
             SetTextColor(wp as HDC, TEXT);
@@ -238,6 +358,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let ink = match GetDlgCtrlID(lp as HWND) {
                 13 => 0x9BC5DE,
                 14 | 17 | 18 | 9 => 0x90AAB6,
+                15 if !ONLINE.get() => 0x90AAB6,
                 15 | 16 => 0x88BCA6,
                 _ => TEXT,
             };
@@ -340,23 +461,36 @@ pub(super) fn show(tweed: bool) {
         } else {
             w!("Segoe UI")
         };
-        FONT.set(CreateFontW(
-            -scale(15),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            family,
-        ));
+        let font = |size, weight| {
+            CreateFontW(
+                -scale(size),
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                family,
+            )
+        };
+        FONT.set(font(15, 400));
+        SMALL.set(font(13, 400));
+        BRAND.set(font(20, 700));
+        ONLINE.set(false);
+        FAVORITES.set(false);
         let add = |id: usize, class, title: &str, flags: u32, x, y, width, height| {
+            let flags = match (tweed, id) {
+                (true, 5..=7 | 11 | 12) => BS_OWNERDRAW as u32,
+                (true, 16) => SS_OWNERDRAW,
+                (true, 8) => flags & !WS_BORDER,
+                _ => flags,
+            };
             let child = CreateWindowExW(
                 0,
                 class,
@@ -379,32 +513,21 @@ pub(super) fn show(tweed: bool) {
                 };
                 SetWindowTheme(child, theme, null());
             }
-            SendMessageW(child, WM_SETFONT, FONT.get() as usize, 1);
+            let face = if matches!(id, 9 | 14 | 15 | 17 | 18) {
+                SMALL.get()
+            } else {
+                FONT.get()
+            };
+            SendMessageW(child, WM_SETFONT, face as usize, 1);
             child
         };
-        BRAND.set(CreateFontW(
-            -scale(20),
-            0,
-            0,
-            0,
-            700,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            family,
-        ));
         let brand = add(13, w!("STATIC"), "mihomo-lite", 0, 52, 6, 320, 26);
         SendMessageW(brand, WM_SETFONT, BRAND.get() as usize, 1);
         add(14, w!("STATIC"), "", 0x4080, 52, 32, 338, 23);
         add(15, w!("STATIC"), "", 0, 401, 19, 43, 23);
-        add(16, w!("STATIC"), "●", 0, 21, 17, 26, 26);
-        add(17, w!("STATIC"), "СЕРВЕР", 0, 48, 184, 190, 20);
-        add(18, w!("STATIC"), "ЗАДЕРЖКА", 2, 293, 184, 105, 20);
+        add(16, w!("STATIC"), "●", 0, 17, 15, 26, 26);
+        add(17, w!("STATIC"), "СЕРВЕР", 0, 50, 187, 190, 20);
+        add(18, w!("STATIC"), "ЗАДЕРЖКА", 2, 290, 187, 105, 20);
         for id in [11, 12] {
             add(
                 id,
@@ -412,7 +535,7 @@ pub(super) fn show(tweed: bool) {
                 "",
                 (BS_AUTORADIOBUTTON | BS_PUSHLIKE) as u32,
                 16 + (id as i32 - 11) * 156,
-                141,
+                145,
                 156,
                 32,
             );
@@ -431,7 +554,7 @@ pub(super) fn show(tweed: bool) {
             edit,
             EM_SETCUEBANNER,
             1,
-            w!("Поиск по названию или стране") as isize,
+            w!("Поиск сервера или страны") as isize,
         );
         let sort = add(
             2,
@@ -474,7 +597,7 @@ pub(super) fn show(tweed: bool) {
         );
         SendMessageW(list, LB_SETITEMHEIGHT, 0, scale(43) as isize);
         SetWindowSubclass(list, Some(list_events), 1, 0);
-        add(9, w!("STATIC"), "", 0, 16, 526, 428, 24);
+        add(9, w!("STATIC"), "", 0x4080, 16, 526, 428, 24);
         add(5, w!("BUTTON"), "Выбрать", 0, 16, 605, 428, 42);
         add(6, w!("BUTTON"), "Проверить все", 0, 16, 558, 210, 37);
         add(7, w!("BUTTON"), "Самый быстрый", 0, 234, 558, 210, 37);
@@ -497,6 +620,9 @@ pub(super) fn update(view: &super::View) {
         let caption = |id, title: &str| {
             SetWindowTextW(GetDlgItem(hwnd, id), wide(title).as_ptr());
         };
+        let tweed = !PAPER.get().is_null();
+        ONLINE.set(view.on);
+        FAVORITES.set(view.favorites_only);
         caption(9, &view.status);
         caption(14, &view.current);
         caption(15, if view.on { "ON" } else { "OFF" });
@@ -504,6 +630,10 @@ pub(super) fn update(view: &super::View) {
         caption(11, &format!("Все серверы   {}", view.total));
         caption(12, &format!("Избранное   {}", view.stars));
         for id in [11, 12] {
+            if tweed {
+                InvalidateRect(GetDlgItem(hwnd, id), null(), 0);
+                continue;
+            }
             SendMessageW(
                 GetDlgItem(hwnd, id),
                 BM_SETCHECK,
@@ -511,7 +641,12 @@ pub(super) fn update(view: &super::View) {
                 0,
             );
         }
-        caption(5, &view.choose.replace('&', "&&"));
+        if tweed {
+            InvalidateRect(GetDlgItem(hwnd, 16), null(), 0);
+            caption(5, &view.choose);
+        } else {
+            caption(5, &view.choose.replace('&', "&&"));
+        }
         caption(
             6,
             if view.testing {

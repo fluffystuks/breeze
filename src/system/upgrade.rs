@@ -326,15 +326,17 @@ fn switch_core(paths: &Paths, candidate: &std::path::Path, work: crate::paths::P
     Ok(())
 }
 
-pub(crate) fn install_official_meowz(paths: &Paths) -> Result<(), String> {
+pub(crate) fn install_release_meowz(paths: &Paths) -> Result<(), String> {
     #[cfg(windows)]
     { super::core_switch::windows_backend::install_meowz(paths) }
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    { meowz::desktop(paths) }
+    #[cfg(target_os = "linux")]
     { meowz::official(paths) }
 }
 
 fn install_meowz(paths: &Paths) -> i32 {
-    match install_official_meowz(paths) {
+    match install_release_meowz(paths) {
         Ok(()) => 0,
         Err(e) => { eprintln!("{e}"); 1 }
     }
@@ -596,7 +598,7 @@ pub fn cmd_upgrade(paths: &Paths, args: &[String]) -> i32 {
                 rc = 1;
             }
             if matches!(super::core_switch::managed(paths), Ok(crate::core::Core::MeowZ)) {
-                println!("Для установки официального MeowZ выполните vpn upgrade core");
+                println!("Для установки MeowZ выполните vpn upgrade core");
                 return rc;
             }
             if upgrade_core(paths) != 0 {

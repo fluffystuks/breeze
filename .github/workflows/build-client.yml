@@ -45,6 +45,35 @@ jobs:
         if: runner.os != 'Windows'
         run: cargo test --locked --target ${{ inputs.target }}
 
+      - name: Read pinned MeowZ revision
+        if: runner.os != 'Linux'
+        id: kernel
+        shell: bash
+        run: echo "revision=$(cat meowz/revision)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: runner.os != 'Linux'
+        with:
+          repository: BryanHeBY/MeowZ
+          ref: ${{ steps.kernel.outputs.revision }}
+          path: kernel-src
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        if: runner.os != 'Linux'
+        with:
+          python-version: '3.12'
+
+      - name: Build and verify patched MeowZ
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          cd kernel-src
+          git apply --index --whitespace=error ../meowz/desktop.patch
+          cargo +stable build --release --locked --target "${{ inputs.target }}" --bin meowz
+          cd ..
+          python meowz/package.py "${{ inputs.target }}" "${{ inputs.asset }}"
+
       - name: Build release binary
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
@@ -56,6 +85,10 @@ jobs:
         run: |
           mkdir -p dist
           cp "target/${{ inputs.target }}/release/${{ inputs.bin }}" "dist/${{ inputs.asset }}"
+
+      - name: Verify client and MeowZ package match
+        if: runner.os != 'Linux'
+        run: python meowz/package.py --verify "${{ inputs.asset }}"
 
       - name: Build Linux desktop client
         if: runner.os == 'Linux'
