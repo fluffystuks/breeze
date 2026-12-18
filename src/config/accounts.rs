@@ -415,10 +415,17 @@ fn snapshot(paths: &Paths, account: &Account) -> Option<(String, bool, Usage, Op
 }
 
 pub(crate) fn run_scheduled(paths: &Paths) -> Result<(), String> {
+    refresh_marked(paths, false)
+}
+
+pub(crate) fn refresh_marked(paths: &Paths, skip_active: bool) -> Result<(), String> {
     let list = Accounts::load(paths)?;
     let mut failed = false;
     for account in list.entries.iter().filter(|a| a.scheduled()) {
-        if refresh_one(paths, &account.url, super::fetch_subscription).is_err() {
+        if skip_active && list.active.as_ref() == Some(&account.url) {
+            continue;
+        }
+        if refresh_one(paths, &account.url, skip_active, super::fetch_subscription).is_err() {
             failed = true;
         }
     }
@@ -432,10 +439,11 @@ pub(crate) fn run_scheduled(paths: &Paths) -> Result<(), String> {
 fn refresh_one(
     paths: &Paths,
     url: &str,
+    skip_active: bool,
     fetch: impl FnOnce(&str, u64, bool) -> Result<(String, bool, Usage, Option<String>), String>,
 ) -> Result<(), String> {
     let enabled = |list: &Accounts| list.entries.iter().any(|a| a.url == url && a.scheduled());
-    {
+    if !skip_active {
         let _lock = super::update_lock(paths)?;
         let list = Accounts::load(paths)?;
         if !enabled(&list) {
@@ -450,7 +458,7 @@ fn refresh_one(
     }
     // Avoid holding the update lock while downloading an inactive subscription.
     let (body, clash, usage, title) = fetch(url, 20, false)?;
-    let _lock = super::update_lock(paths)?;
+    let _lock = super::acquire_update_lock(paths, std::time::Duration::from_secs(10))?;
     let mut list = Accounts::load(paths)?;
     if !enabled(&list) || list.active.as_deref() == Some(url) {
         return Ok(());
@@ -478,12 +486,13 @@ fn scheduled_selection_keeps_active_profile_untouched() {
     let mut list = Accounts::load(&paths).unwrap();
     assert!(list.ensure(active).scheduled());
     assert!(!list.ensure(other).scheduled());
+    refresh_marked(&paths, true).unwrap();
     list.ensure(active).scheduled = Some(false);
     list.save(&paths).unwrap();
     run_scheduled(&paths).unwrap();
     list.ensure(other).scheduled = Some(true);
     list.save(&paths).unwrap();
-    refresh_one(&paths, other, |_, _, _| {
+    refresh_one(&paths, other, false, |_, _, _| {
         Ok((
             "candidate".into(),
             true,

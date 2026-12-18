@@ -48,8 +48,25 @@ fn last_sample<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error>
     d.deserialize_any(History)
 }
 
+#[derive(Deserialize)]
+pub(super) struct Providers {
+    providers: BTreeMap<String, Provider>,
+}
+
+#[derive(Deserialize)]
+struct Provider {
+    proxies: Vec<Member>,
+}
+
+#[derive(Deserialize)]
+struct Member {
+    name: String,
+    #[serde(flatten)]
+    proxy: Proxy,
+}
+
 impl Catalogue {
-    pub(super) fn apply(mut self, st: &mut TrayState) {
+    pub(super) fn apply(mut self, st: &mut TrayState, load: impl FnOnce() -> Option<Providers>) {
         let proxies = &mut self.proxies;
         st.group = default_group(
             |name| proxies.contains_key(name),
@@ -61,6 +78,23 @@ impl Catalogue {
         if let Some(group) = proxies.get_mut(&st.group) {
             st.current = group.now.clone().unwrap_or_default();
             st.nodes = group.all.take().unwrap_or_default();
+        }
+        // MeowZ lists provider members by name only in /proxies. Match its
+        // lookup order: route entries first, then providers sorted by name.
+        let missing = |name: &String| !proxies.contains_key(name);
+        if st.nodes.iter().any(missing) || chain.last().is_some_and(missing) {
+            if let Some(data) = load() {
+                for provider in data.providers.into_values() {
+                    for member in provider.proxies {
+                        proxies.entry(member.name).or_insert(member.proxy);
+                    }
+                }
+            }
+            st.catalogue_incomplete = st
+                .nodes
+                .iter()
+                .chain(chain.last())
+                .any(|n| !proxies.contains_key(n));
         }
         let leaf = |name: &String| {
             name != &st.group
@@ -112,7 +146,7 @@ fn nested_selection_and_last_probe() {
     let mut st = TrayState::default();
     serde_json::from_str::<Catalogue>(data)
         .unwrap()
-        .apply(&mut st);
+        .apply(&mut st, || panic!("all members already present"));
     assert_eq!(st.group, "Work");
     assert_eq!(st.current, "Auto");
     assert_eq!(st.nodes, ["Auto", "B"]);
@@ -124,4 +158,24 @@ fn nested_selection_and_last_probe() {
     assert_eq!(st.failed_servers, ["B"]);
     assert_eq!(st.delays.len(), 1);
     assert_eq!(st.delays["A"], 12);
+}
+
+#[test]
+fn provider_members_are_probeable_and_inline_entries_win() {
+    let data = r#"{"proxies":{
+        "PROXY":{"all":["LT","DIRECT"],"now":"LT"},
+        "DIRECT":{"type":"Direct"}
+    }}"#;
+    let providers = r#"{"providers":{"sub":{"proxies":[
+        {"name":"LT","type":"Vless","history":[{"delay":42}]},
+        {"name":"DIRECT","type":"Vless"}
+    ]}}}"#;
+    let mut st = TrayState::default();
+    serde_json::from_str::<Catalogue>(data)
+        .unwrap()
+        .apply(&mut st, || Some(serde_json::from_str(providers).unwrap()));
+    assert_eq!(st.servers, ["LT"]);
+    assert_eq!(st.endpoint.as_deref(), Some("LT"));
+    assert_eq!(st.delays["LT"], 42);
+    assert!(!st.catalogue_incomplete);
 }

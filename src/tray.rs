@@ -103,6 +103,7 @@ mod native {
         tun_enabled: Option<bool>,
         running: bool,
         api_ok: bool,
+        catalogue_incomplete: bool,
         mode: String,
         group: String,
         server: String,
@@ -130,6 +131,7 @@ mod native {
                 tun_enabled: None,
                 running: false,
                 api_ok: false,
+                catalogue_incomplete: false,
                 mode: "off".to_string(),
                 group: String::new(),
                 server: String::new(),
@@ -155,6 +157,10 @@ mod native {
     }
 
     impl TrayState {
+        fn connection_ready(&self) -> bool {
+            self.api_ok && self.tun_enabled != Some(false)
+        }
+
         fn light(&self) -> &'static str {
             if self.checking || self.connecting {
                 return "WAIT";
@@ -256,6 +262,8 @@ mod native {
     // Bound the number of per-group requests and refresh unusual chains in one call.
     fn can_reuse_nodes(st: &TrayState, mode: &str) -> bool {
         st.api_ok
+            && !st.connecting
+            && !st.catalogue_incomplete
             && !st.chain.is_empty()
             && st.chain.len() <= 4
             && (st.chain.len() == 1 || st.endpoint.as_deref() == Some(st.server.as_str()))
@@ -390,7 +398,7 @@ mod native {
         st.mode = config.mode.to_lowercase();
 
         if let Some(catalogue) = tray_get::<catalogue::Catalogue>(paths, "/proxies") {
-            catalogue.apply(&mut st);
+            catalogue.apply(&mut st, || tray_get(paths, "/providers/proxies"));
         }
 
         Some(st)
@@ -601,6 +609,21 @@ mod native {
     }
 
     #[test]
+    fn api_can_respond_before_tun_is_ready() {
+        let mut st = TrayState { running: true, api_ok: true, tun_enabled: Some(false), ..Default::default() };
+        assert!(!st.connection_ready());
+        st.connecting = true;
+        assert_eq!(st.light(), "WAIT");
+        st.connecting = false;
+        assert_eq!(st.light(), "ERR");
+        st.tun_enabled = Some(true);
+        assert!(st.connection_ready());
+        assert_eq!(st.light(), "ON");
+        st.tun_enabled = None;
+        assert!(st.connection_ready());
+    }
+
+    #[test]
     fn startup_polling_is_bounded() {
         let initial = TrayState { checking: true, ..TrayState::default() };
         assert_eq!(initial.light(), "WAIT");
@@ -683,27 +706,31 @@ mod native {
         #[cfg(any(windows, target_os = "macos"))]
         let mut welcome = setup::Window::new(&paths, &proxy);
         #[cfg(any(windows, target_os = "macos"))]
-        if !welcome.pending() && paths.cfg_dir.join(preferences::CONNECT).exists()
-            && std::env::var_os("MIHOMO_TRAY_PREVIOUS_VERSION").is_none() {
+        if !welcome.pending() {
             let paths = paths.clone();
             let start = proxy.clone();
             thread::spawn(move || {
-                match core_switch::observed(&paths) {
-                    Ok(None) => {}
+                let connect = paths.cfg_dir.join(preferences::CONNECT).exists()
+                    && std::env::var_os("MIHOMO_TRAY_PREVIOUS_VERSION").is_none();
+                let needs_start = connect && match core_switch::observed(&paths) {
+                    Ok(None) => true,
                     #[cfg(target_os = "macos")]
                     Ok(Some(Core::MeowZ)) if core_switch::meowz_autostart() => {
                         // The daemon can exit while the network is coming up.
                         thread::sleep(Duration::from_secs(15));
-                        if !paths.cfg_dir.join(preferences::CONNECT).exists()
-                            || !core_switch::meowz_exited_at_login(&paths)
-                        {
-                            return;
-                        }
+                        paths.cfg_dir.join(preferences::CONNECT).exists()
+                            && core_switch::meowz_exited_at_login(&paths)
                     }
-                    _ => return,
+                    _ => false,
+                };
+                // Starting the VPN already refreshes the active subscription.
+                if needs_start {
+                    let action = if cfg!(target_os = "macos") { "login_on" } else { "vpn_on" };
+                    let _ = start.send_event(UserEvent::MenuClicked(MenuId::new(action)));
                 }
-                let action = if cfg!(target_os = "macos") { "login_on" } else { "vpn_on" };
-                let _ = start.send_event(UserEvent::MenuClicked(MenuId::new(action)));
+                if let Err(error) = crate::config::accounts::refresh_marked(&paths, needs_start) {
+                    eprintln!("Не удалось обновить подписки при запуске трея: {error}");
+                }
             });
         }
         let update_paths = paths.clone();
@@ -724,7 +751,7 @@ mod native {
         let poll_paths = paths.clone();
         let poll_proxy = proxy.clone();
         let poll_state = shared_state.clone();
-        thread::spawn(move || {
+        let poller = thread::spawn(move || {
             let mut ticks: u64 = 0;
             let mut warming_up = true;
             let mut seen = StartupTiming { start: started_at, process: None, api: None };
@@ -766,6 +793,7 @@ mod native {
                     let _ = std::fs::write(&log, &timing);
                 }
                 warming_up &= startup_retry(elapsed, state.api_ok);
+                let connecting = previous.connecting;
                 let poll_process = cfg!(target_os = "macos") && state.running;
                 if let Some(st) = &mut next {
                     st.connecting = warming_up && st.running && st.process_error.is_none()
@@ -793,7 +821,7 @@ mod native {
                         }
                     }
                 } else {
-                    thread::sleep(Duration::from_secs(12));
+                    thread::park_timeout(if connecting { Duration::from_secs(1) } else { Duration::from_secs(12) });
                 }
             }
         });
@@ -886,13 +914,13 @@ mod native {
                     // An action may have finished while an earlier poll was in flight.
                     UserEvent::Polled(previous, _) if !Arc::ptr_eq(&previous, &last_state) => {}
                     UserEvent::StartFinished { state: mut st, .. } | UserEvent::StateUpdated(mut st) | UserEvent::Polled(_, mut st) => {
-                        if !st.api_ok && (starting || awaiting_connection.is_some_and(|t| t.elapsed() < STARTUP_WINDOW)) {
+                        if !st.connection_ready() && (starting || awaiting_connection.is_some_and(|t| t.elapsed() < STARTUP_WINDOW)) {
                             st.connecting = true;
                         }
                         let (next, text) = st.indicator();
                         if let Some(started) = awaiting_connection {
-                            let expired = started.elapsed() > Duration::from_secs(30);
-                            if st.api_ok || expired {
+                            let expired = started.elapsed() >= STARTUP_WINDOW;
+                            if st.connection_ready() || expired {
                                 awaiting_connection = None;
                             }
                             if notifications(&paths) && !expired && next == Indicator::Active && st.tun_enabled != Some(false) {
@@ -916,6 +944,9 @@ mod native {
                         servers::sync(&state);
                         last_state = state;
                         *shared_state.lock().unwrap() = last_state.clone();
+                        if !polled && awaiting_connection.is_some() {
+                            poller.thread().unpark();
+                        }
                     }
                     #[cfg(windows)]
                     UserEvent::TweedClick(rect,x,y) => {

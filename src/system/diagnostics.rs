@@ -243,7 +243,11 @@ pub fn cmd_status(paths: &Paths, measure: bool) -> i32 {
     0
 }
 
-fn selected_node(root: &serde_json::Value, mode: &str) -> Option<String> {
+fn selected_node(
+    root: &serde_json::Value,
+    mode: &str,
+    lookup: impl FnOnce(&str) -> Option<serde_json::Value>,
+) -> Option<String> {
     let proxies = root["proxies"].as_object()?;
     let group = match mode {
         "global" => "GLOBAL".to_string(),
@@ -251,7 +255,14 @@ fn selected_node(root: &serde_json::Value, mode: &str) -> Option<String> {
         _ => return None,
     };
     let node = resolve_active_chain(proxies, &group).pop()?;
-    let entry = proxies.get(&node)?;
+    let member;
+    let entry = match proxies.get(&node) {
+        Some(entry) => entry,
+        None => {
+            member = lookup(&node)?;
+            &member
+        }
+    };
     if entry.get("all").is_some() || entry.get("now").is_some()
         || matches!(entry["type"].as_str()?.to_ascii_lowercase().as_str(),
             "direct" | "reject" | "rejectdrop" | "pass" | "compatible")
@@ -267,9 +278,19 @@ fn doctor_checks_only_selected_leaf_proxies() {
         "PROXY":{"now":"nested"}, "nested":{"now":"node"}, "node":{"type":"Vless"},
         "GLOBAL":{"now":"alias"}, "alias":{"type":"Direct"}
     }});
-    assert_eq!(selected_node(&root, "rule").as_deref(), Some("node"));
-    assert_eq!(selected_node(&root, "direct"), None);
-    assert_eq!(selected_node(&root, "global"), None);
+    assert_eq!(selected_node(&root, "rule", |_| None).as_deref(), Some("node"));
+    assert_eq!(selected_node(&root, "direct", |_| None), None);
+    assert_eq!(selected_node(&root, "global", |_| None), None);
+}
+
+#[test]
+fn doctor_resolves_provider_member() {
+    let root = serde_json::json!({"proxies":{"PROXY":{"now":"LT"}}});
+    let node = selected_node(&root, "rule", |name| {
+        assert_eq!(name, "LT");
+        Some(serde_json::json!({"type":"Vless"}))
+    });
+    assert_eq!(node.as_deref(), Some("LT"));
 }
 
 pub fn cmd_doctor(paths: &Paths) -> i32 {
@@ -359,7 +380,10 @@ pub fn cmd_doctor(paths: &Paths) -> i32 {
                     let mode = cfg["mode"].as_str().filter(|m| matches!(*m, "rule" | "global" | "direct")).unwrap_or("?");
                     if !matches!(mode, "direct" | "?") {
                         let root = api_get(paths, "/proxies", 2).ok();
-                        let node = root.as_ref().and_then(|r| selected_node(r, mode));
+                        let node = root.as_ref().and_then(|r| selected_node(r, mode, |name| {
+                            let path = format!("/proxies/{}", crate::api::percent_encode(name));
+                            api_get(paths, &path, 2).ok()
+                        }));
                         match node.map(|n| crate::api::measure_delay(paths, &n)) {
                             Some(Ok(ms)) => println!("[OK] Узел основной группы → gstatic: {ms} мс"),
                             Some(Err(_)) => println!("[WARN] Не удалось проверить gstatic через выбранный узел"),
