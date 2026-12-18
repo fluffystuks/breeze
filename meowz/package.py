@@ -26,8 +26,6 @@ def package(target, client):
         archive.write(binary, binary.name)
         archive.write(source / "LICENSE", "LICENSE.meowz.txt")
         if windows:
-            subprocess.run(["bash", "scripts/fetch-wintun.sh", "--target", target,
-                            "--outdir", "wintun"], cwd=source, check=True)
             archive.write(source / "wintun/wintun.dll", "wintun.dll")
             archive.write(source / "wintun/LICENSE.txt", "LICENSE.wintun.txt")
     if os.environ["GITHUB_REF"] == "refs/heads/develop":
