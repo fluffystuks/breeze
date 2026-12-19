@@ -773,6 +773,10 @@ mod native {
             if notify {
                 let _ = update_proxy.send_event(UserEvent::Toast(Toast::available(&version)));
             }
+            #[cfg(any(windows, target_os = "macos"))]
+            if just_updated && version.is_empty() {
+                tools::offer_meowz(&update_paths);
+            }
             let _ = update_proxy.send_event(UserEvent::StartupUpdate(version));
         });
 
