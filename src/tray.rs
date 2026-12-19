@@ -25,22 +25,67 @@ pub fn run_tray(paths: &Paths) -> i32 {
         unsafe {
             FreeConsole();
         }
-        use windows_sys::Win32::{
-            Foundation::{GetLastError, ERROR_ALREADY_EXISTS},
-            System::Threading::CreateMutexW,
-        };
-        let name: Vec<_> = "Local\\mihomo-lite-tray\0".encode_utf16().collect();
-        // SAFETY: NUL-terminated name, default security. Keep the handle until process exit.
-        unsafe {
-            if CreateMutexW(std::ptr::null(), 0, name.as_ptr()).is_null() {
-                return 1;
+        let replacing = std::env::var_os("MIHOMO_TRAY_PREVIOUS_VERSION").is_some();
+        match claim_tray("Local\\mihomo-lite-tray", replacing) {
+            Ok(Some(guard)) => {
+                let _guard = guard;
+                return native::run(paths.clone());
             }
-            if GetLastError() == ERROR_ALREADY_EXISTS {
-                return 0;
-            }
+            Ok(None) => return 0,
+            Err(_) => return 1,
         }
     }
+    #[cfg(not(windows))]
     native::run(paths.clone())
+}
+
+#[cfg(windows)]
+fn claim_tray(name: &str, replacing: bool) -> std::io::Result<Option<std::os::windows::io::OwnedHandle>> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, ERROR_ALREADY_EXISTS},
+        System::Threading::CreateMutexW,
+    };
+
+    let name: Vec<_> = name.encode_utf16().chain([0]).collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        // SAFETY: NUL-terminated name, default security. Each successful call
+        // returns a handle owned by this process, even for an existing mutex.
+        let (handle, existed) = unsafe {
+            let raw = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            if raw.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let existed = GetLastError() == ERROR_ALREADY_EXISTS;
+            (OwnedHandle::from_raw_handle(raw), existed)
+        };
+        if !existed {
+            return Ok(Some(handle));
+        }
+        // The previous tray spawns its successor before exiting. Our duplicate
+        // handle would itself keep the named object alive during the wait.
+        drop(handle);
+        if !replacing || std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn tray_replacement_waits_for_previous_instance() {
+    let name = format!("Local\\mihomo-lite-test-{}", std::process::id());
+    let first = claim_tray(&name, false).unwrap().unwrap();
+    assert!(claim_tray(&name, false).unwrap().is_none());
+    let retiring = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        drop(first);
+    });
+    let _next = claim_tray(&name, true).unwrap().unwrap();
+    retiring.join().unwrap();
+    assert!(claim_tray(&name, false).unwrap().is_none());
 }
 
 #[cfg(any(target_os = "macos", windows, feature = "linux-tray"))]
@@ -1277,6 +1322,10 @@ mod native {
                             } else if action_id == "upgrade_client" {
                                 report("Скачиваем клиент…", false);
                                 if let Ok(mut updater) = tray_command() {
+                                    #[cfg(windows)]
+                                    if let Ok(log) = std::fs::File::create(act_paths.cfg_dir.join("client-upgrade.log")) {
+                                        updater.stderr(log);
+                                    }
                                     updater.env("MIHOMO_TRAY_UPGRADE", "1").args(["upgrade", "client"]);
                                     #[cfg(any(windows, target_os = "macos"))]
                                     let result = updater.stdout(std::process::Stdio::piped()).spawn().and_then(|mut child| {

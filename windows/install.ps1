@@ -44,7 +44,8 @@ try {
     if ($sums -notmatch "(?m)^([a-f0-9]{64}) +$([regex]::Escape($asset))\r?$") {
         throw "Missing SHA-256 for $asset"
     }
-    Get-VerifiedFile "$base/$asset" "$tmp\vpn.exe" $Matches[1]
+    $clientHash = $Matches[1]
+    Get-VerifiedFile "$base/$asset" "$tmp\vpn.exe" $clientHash
     New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
     if (!(Test-Path -LiteralPath $coreExe) -and !(Get-Command mihomo.exe -ErrorAction SilentlyContinue)) {
         $url = "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-windows-$coreArch-v1.19.35.zip"
@@ -55,20 +56,50 @@ try {
         Copy-Item -LiteralPath $core.FullName -Destination $coreExe
     }
     Write-Host "Устанавливаю vpn.exe и настраиваю запуск..."
-    $tray = Get-CimInstance Win32_Process -Filter "Name='vpn.exe'" | Where-Object {
-        $_.ExecutablePath -eq $vpnExe -and $_.CommandLine -like '*tray run*'
+    if (-not ('MihomoLite.ClientFiles' -as [type])) {
+        Add-Type -Namespace MihomoLite -Name ClientFiles -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, SetLastError=true)]
+public static extern bool MoveFileEx(string source, string destination, uint flags);
+'@
     }
-    foreach ($process in $tray) { Stop-Process -Id $process.ProcessId -Force }
-    Copy-Item -LiteralPath "$tmp\vpn.exe" -Destination $vpnExe -Force
-    $previousSync = $env:MIHOMO_SYNC_LAUNCHER
+    $stage = Join-Path $BinDir ([guid]::NewGuid().ToString() + '.exe')
+    $lock = [IO.File]::Open((Join-Path $MihomoDir 'client-upgrade.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    $restart = $false
     try {
-        $env:MIHOMO_SYNC_LAUNCHER = '1'
-        & $vpnExe
-        if ($LASTEXITCODE -ne 0) { Write-Warning 'Launcher setup failed. Retry with vpn status.' }
+        Copy-Item -LiteralPath "$tmp\vpn.exe" -Destination $stage
+        if ((Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ne $clientHash) {
+            throw 'Staged vpn.exe checksum mismatch'
+        }
+        $tray = Get-CimInstance Win32_Process -Filter "Name='vpn.exe'" | Where-Object {
+            $_.ExecutablePath -eq $vpnExe -and $_.CommandLine -like '*tray run*'
+        }
+        foreach ($process in $tray) {
+            Stop-Process -Id $process.ProcessId -Force
+            $restart = $true
+            Wait-Process -Id $process.ProcessId -Timeout 5 -ErrorAction SilentlyContinue
+        }
+        # MOVEFILE_REPLACE_EXISTING on the same volume, without a copy fallback.
+        if (![MihomoLite.ClientFiles]::MoveFileEx($stage, $vpnExe, 1)) {
+            throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+        }
+        $previousSync = $env:MIHOMO_SYNC_LAUNCHER
+        try {
+            $env:MIHOMO_SYNC_LAUNCHER = '1'
+            & $vpnExe
+            if ($LASTEXITCODE -ne 0) { Write-Warning 'Launcher setup failed. Retry with vpn status.' }
+        } finally {
+            $env:MIHOMO_SYNC_LAUNCHER = $previousSync
+        }
     } finally {
-        $env:MIHOMO_SYNC_LAUNCHER = $previousSync
+        $lock.Dispose()
+        Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue
+        if ($restart) {
+            try {
+                & $vpnExe tray on
+                if ($LASTEXITCODE -ne 0) { Write-Warning 'Failed to restart tray. Run vpn tray on.' }
+            } catch { Write-Warning $_.Exception.Message }
+        }
     }
-    if ($tray) { & $vpnExe tray on }
     if ($env:MIHOMO_INSTALL_MEOWZ -eq '1') {
         & $vpnExe upgrade meowz
         if ($LASTEXITCODE -ne 0) { throw 'MeowZ installation failed' }

@@ -85,6 +85,15 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPReq
     run(*install)
     assert hashlib.sha256(vpn.read_bytes()).hexdigest() == digest
     assert (cfg / "config.yaml").read_text() == config
+    if windows:
+        # The Windows CRT opens without FILE_SHARE_DELETE. Force the final
+        # rename to fail, then verify the installed executable still works.
+        with vpn.open("rb"):
+            blocked = subprocess.run(install, timeout=100)
+        assert blocked.returncode != 0, "Installer ignored a locked client"
+        assert hashlib.sha256(vpn.read_bytes()).hexdigest() == digest
+        assert list(vpn.parent.glob("*.exe")) == [vpn]
+        run(vpn, "version")
     server.shutdown()
 (asset.parent / "SHA256SUMS.txt").unlink()
 run(vpn, "on")

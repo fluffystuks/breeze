@@ -51,16 +51,10 @@ fn client_hash<'a>(manifest: &'a str, asset: &str) -> Result<&'a str, String> {
 
 #[cfg(any(windows, test))]
 fn replace_client(current: &std::path::Path, new: &std::path::Path) -> Result<(), String> {
-    let old = current.with_extension("old");
-    fs::rename(current, &old).map_err(|e| format!("Не удалось сохранить клиент: {e}"))?;
-    if let Err(e) = fs::rename(new, current) {
-        fs::rename(&old, current).map_err(|err| {
-            format!("Ошибка установки: {e}. Ошибка отката: {err}. Копия: {}", old.display())
-        })?;
-        return Err(format!("Ошибка установки: {e}. Прежний клиент восстановлен"));
-    }
-    let _ = fs::remove_file(old);
-    Ok(())
+    // Never move the installed exe out of PATH. If Windows refuses the
+    // same-volume rename, the old client must stay reachable.
+    fs::rename(new, current)
+        .map_err(|e| format!("Не удалось заменить {}: {e}", current.display()))
 }
 
 pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
@@ -137,7 +131,8 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
 
     // A tray-initiated upgrade hands restart back to the waiting tray.
     let tray_reloads_itself = env::var("MIHOMO_TRAY_UPGRADE").as_deref() == Ok("1");
-    let tray_was_running = !tray_reloads_itself && is_tray_running();
+    // Windows trays detect the new file ID after the upgrade lock is released.
+    let tray_was_running = !cfg!(windows) && !tray_reloads_itself && is_tray_running();
     if tray_was_running {
         stop_tray();
         for _ in 0..10 {
@@ -654,12 +649,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failed_client_install_restores_original() {
+    fn client_install_preserves_original_on_failure_and_keeps_existing_backup() {
         let work = crate::paths::PrivateDir::new(&env::temp_dir()).unwrap();
         let exe = work.0.join("vpn.exe");
         fs::write(&exe, b"old").unwrap();
+        let backup = exe.with_extension("old");
+        fs::write(&backup, b"previous").unwrap();
         assert!(replace_client(&exe, &work.0.join("missing")).is_err());
         assert_eq!(fs::read(&exe).unwrap(), b"old");
+        assert_eq!(fs::read(&backup).unwrap(), b"previous");
+        let staged = work.0.join("new");
+        fs::write(&staged, b"new").unwrap();
+        replace_client(&exe, &staged).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"new");
+        assert_eq!(fs::read(&backup).unwrap(), b"previous");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replace_running_windows_client() {
+        let work = crate::paths::PrivateDir::new(&env::temp_dir()).unwrap();
+        let exe = work.0.join("vpn.exe");
+        let staged = work.0.join("new");
+        fs::copy(env::current_exe().unwrap(), &exe).unwrap();
+        fs::write(&staged, b"replacement").unwrap();
+        let mut child = Command::new(&exe)
+            .args(["wait_for_client_replacement", "--ignored"])
+            .stdin(Stdio::piped())
+            .spawn().unwrap();
+        let result = replace_client(&exe, &staged);
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        result.unwrap();
+        assert_eq!(fs::read(exe).unwrap(), b"replacement");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "helper for replace_running_windows_client"]
+    fn wait_for_client_replacement() {
+        let _ = std::io::stdin().read(&mut [0]);
     }
 
     #[test]
