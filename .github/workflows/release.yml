@@ -81,7 +81,7 @@ jobs:
         run: |
           cp VERSION dist/
           cd dist
-          clients=(mihomo-lite-windows-{amd64,arm64}.exe)
+          clients=(mihomo-lite-windows-{amd64,arm64}.exe{,.meowz.zip})
           for client in "${clients[@]}"; do test -s "$client"; done
           sha256sum "${clients[@]}" > SHA256SUMS.txt
 
@@ -149,9 +149,9 @@ jobs:
           cp VERSION dist/
           cd dist
           clients=(
-            mihomo-lite-darwin-arm64
+            mihomo-lite-darwin-arm64{,.meowz.zip}
             mihomo-lite-linux-{amd64,arm64}{,-tray}
-            mihomo-lite-windows-{amd64,arm64}.exe
+            mihomo-lite-windows-{amd64,arm64}.exe{,.meowz.zip}
           )
           for client in "${clients[@]}"; do test -s "$client"; done
           sha256sum "${clients[@]}" > SHA256SUMS.txt

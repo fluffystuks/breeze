@@ -45,6 +45,70 @@ jobs:
         if: runner.os != 'Windows'
         run: cargo test --locked --target ${{ inputs.target }}
 
+      - name: Read pinned MeowZ revision
+        if: runner.os != 'Linux'
+        id: kernel
+        shell: bash
+        run: |
+          echo "revision=$(cat meowz/revision)" >> "$GITHUB_OUTPUT"
+          echo "rust=$(rustc +stable -V | cut -d ' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: runner.os != 'Linux'
+        with:
+          repository: BryanHeBY/MeowZ
+          ref: ${{ steps.kernel.outputs.revision }}
+          path: kernel-src
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        if: runner.os != 'Linux'
+        with:
+          python-version: '3.12'
+
+      - name: Test live MeowZ replacement without launchd
+        if: runner.os == 'macOS'
+        run: python3 tests/meowz_replace.py
+
+      - name: Reuse the same MeowZ build across client releases
+        if: runner.os != 'Linux'
+        id: kernel-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            kernel-src/target/${{ inputs.target }}/release/meowz
+            kernel-src/target/${{ inputs.target }}/release/meowz.exe
+            kernel-src/wintun
+          key: meowz-${{ inputs.os }}-${{ inputs.target }}-${{ steps.kernel.outputs.rust }}-${{ hashFiles('meowz/revision', 'meowz/desktop.patch', '.github/workflows/build-client.yml') }}
+
+      - name: Build patched MeowZ
+        if: runner.os != 'Linux' && steps.kernel-cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          MEOWZ_TARGET: ${{ inputs.target }}
+        run: |
+          cd kernel-src
+          git apply --index --whitespace=error ../meowz/desktop.patch
+          if [[ "$MEOWZ_TARGET" == aarch64-pc-windows-msvc ]]; then
+            # BoringSSL's assembly sources fail to link with the ARM64 VS generator.
+            toolchain="$(mktemp)"
+            trap 'rm -f "$toolchain"' EXIT
+            cat > "$toolchain" <<'CMAKE'
+          set(OPENSSL_NO_ASM YES CACHE BOOL "Disable BoringSSL assembly")
+          set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreadedDLL CACHE STRING "Use the release CRT")
+          CMAKE
+            export CMAKE_TOOLCHAIN_FILE="$(cygpath -m "$toolchain")"
+          fi
+          cargo +stable build --release --locked --target "$MEOWZ_TARGET" --bin meowz
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            "$BASH" scripts/fetch-wintun.sh --target "$MEOWZ_TARGET" --outdir wintun
+          fi
+
+      - name: Verify and package MeowZ
+        if: runner.os != 'Linux'
+        shell: bash
+        run: python meowz/package.py "${{ inputs.target }}" "${{ inputs.asset }}"
+
       - name: Build release binary
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
@@ -56,6 +120,10 @@ jobs:
         run: |
           mkdir -p dist
           cp "target/${{ inputs.target }}/release/${{ inputs.bin }}" "dist/${{ inputs.asset }}"
+
+      - name: Verify client and MeowZ package match
+        if: runner.os != 'Linux'
+        run: python meowz/package.py --verify "${{ inputs.asset }}"
 
       - name: Build Linux desktop client
         if: runner.os == 'Linux'

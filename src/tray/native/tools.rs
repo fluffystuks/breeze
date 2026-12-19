@@ -184,6 +184,26 @@ fn edit(paths: &Paths, id: &str) -> Result<Option<&'static str>> {
     Ok(Some("Правила сохранены"))
 }
 
+// Manual checks allow a retry after a failed or declined update.
+pub(super) fn offer_meowz(paths: &Paths) {
+    static BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_guard) = BUSY.try_lock() else { return };
+    let result = (|| -> std::result::Result<(), String> {
+        if !crate::system::pending_meowz(paths)? {
+            return Ok(());
+        }
+        let prompt = "Обновить MeowZ из релиза клиента? Работающий VPN через MeowZ переподключится. Собственная сборка будет заменена.";
+        if dialog("confirm", prompt, "")?.is_some() && crate::system::pending_meowz(paths)? {
+            crate::system::install_release_meowz(paths)?;
+            window("Обновление MeowZ", "Установлена сборка MeowZ из текущего релиза mihomo-lite.", false)?;
+        }
+        Ok(())
+    })();
+    if let Err(message) = result {
+        let _ = window("Обновление MeowZ", &message, false);
+    }
+}
+
 fn core(paths: &Paths, id: &str) -> Result<Option<&'static str>> {
     let info = CoreInfo::read(paths);
     let managed = info
@@ -191,17 +211,12 @@ fn core(paths: &Paths, id: &str) -> Result<Option<&'static str>> {
         .as_ref()
         .map_err(|_| "Проверьте managed-core.txt")?
         .name();
-    if id == "upgrade"
-        && info.managed == Ok(crate::core::Core::MeowZ)
-        && core_switch::observed(paths)
-            .map_err(|_| "Проверьте состояние ядра")?
-            .is_some()
-    {
-        return Err("Для обновления MeowZ сначала отключите VPN");
+    if id == "upgrade" && info.managed != Ok(crate::core::Core::Mihomo) {
+        return Err("Для MeowZ выберите «Проверить обновления»");
     }
     let question = match id {
         "upgrade" => format!("Обновить ядро {managed}? VPN может ненадолго отключиться."),
-        "core:install" => "Установить официальную сборку MeowZ? Выбор ядра сохранится.".into(),
+        "core:install" => "Установить MeowZ из релиза mihomo-lite? Выбор ядра сохранится.".into(),
         "core:meowz" => format!("Выбрать экспериментальное ядро MeowZ? Пресет: {}. Возможен краткий перерыв связи. Если запуск недоступен, может сохраниться только предпочтение.",presets::get_preset(paths)),
         "core:mihomo" => "Вернуться к mihomo? VPN может ненадолго отключиться.".into(),
         _ => return Err("Неизвестное действие"),

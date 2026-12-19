@@ -446,6 +446,17 @@ fn grouped_settings_show_current_values() {
     assert_eq!(list[10].value, "mihomo");
     assert_eq!(list[11].value, "2 ч");
     assert_eq!(list[14].value, format!("v{}", crate::paths::VERSION));
+    assert!(list[10].children.iter().any(|r| r.id == "tool:upgrade"));
+
+    let mut state = state;
+    let info = state.cores.as_mut().unwrap();
+    info.managed = Ok(crate::core::Core::MeowZ);
+    info.installed = true;
+    let menu = rows(menu::build_menu(&paths, &state, false, ""));
+    let list = &menu.iter().find(|r| r.title == "Настройки").unwrap().children;
+    let core = list.iter().find(|r| r.title == "Ядро VPN").unwrap();
+    assert!(!core.children.iter().any(|r| r.id == "tool:upgrade"));
+    assert!(list.iter().any(|r| r.id == "check_update"));
 }
 
 #[test]

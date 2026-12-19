@@ -19,8 +19,10 @@ pub use update_check::{
     set_update_check_enabled,
 };
 pub use upgrade::cmd_upgrade;
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use upgrade::meowz::pending_meowz;
 #[cfg(any(target_os = "macos", windows, feature = "linux-tray"))]
-pub(crate) use upgrade::install_official_meowz;
+pub(crate) use upgrade::install_release_meowz;
 
 #[cfg(windows)]
 use crate::windows::hidden;
@@ -79,8 +81,8 @@ pub fn show_help() {
   update-check [on|off|status]         Автопроверка обновлений клиента при запуске VPN или трея
   tray mode [native|tweed]             Интерфейс трея (macOS, Windows)
   tray [on|off|status|autostart]       Иконка в системном трее / Menu Bar
-  upgrade [client|core]                Обновить клиент или ядро
-  upgrade meowz                        Установить официальный MeowZ 1.4.1
+  upgrade [client|core]                Обновить клиент (включая установленный MeowZ на macOS и Windows) или ядро
+  upgrade meowz                        Установить MeowZ из релиза клиента (Linux: официальный)
   upgrade meowz <файл|HTTPS-URL> <SHA256>  Установить или заменить MeowZ
   uninstall                            Удалить задачи, конфиги и автозапуск
   completions <zsh|bash|powershell>    Вывести скрипт автодополнения
@@ -226,11 +228,12 @@ fn mac_mihomo_service(start: bool, paths: &Paths) -> bool {
     let mut cmd = Command::new(sudo);
     if binary == std::path::Path::new(crate::paths::MAC_CORE) {
         if start {
-            // After a crash the job can still be registered with launchd.
-            return cmd.args(["/bin/launchctl", "bootstrap", "system", MAC_SERVICE])
-                .status().is_ok_and(|s| s.success())
-                || Command::new(sudo).args(["/bin/launchctl", "kickstart", "system/io.mihomo-lite.core"])
-                    .status().is_ok_and(|s| s.success());
+            let bootstrap = || Command::new(sudo)
+                .args(["/bin/launchctl", "bootstrap", "system", MAC_SERVICE])
+                .status().is_ok_and(|s| s.success());
+            // A registered job may still be waiting for internet at boot.
+            return bootstrap() || is_mihomo_running()
+                || (mac_mihomo_service(false, paths) && bootstrap());
         } else {
             cmd.args(["/bin/launchctl", "bootout", "system/io.mihomo-lite.core"]);
         }
@@ -462,10 +465,13 @@ pub fn cmd_autostart(paths: &Paths, arg: &str) -> i32 {
         }
         if paths.mihomo_bin == std::path::Path::new(crate::paths::MAC_CORE) {
             let result = match sub {
-                "on" => Command::new("sudo")
-                    .args(["install", "-o", "root", "-g", "wheel", "-m", "644", MAC_SERVICE, MAC_AUTOSTART])
-                    .status(),
-                "off" => Command::new("sudo").args(["rm", "-f", MAC_AUTOSTART]).status(),
+                "on" => core_switch::set_mac_autostart(Core::Mihomo, true),
+                "off" => {
+                    let sudo = if cfg!(debug_assertions) { "sudo" } else { "/usr/bin/sudo" };
+                    return i32::from(!Command::new(sudo)
+                        .args(["/bin/rm", "-f", MAC_AUTOSTART])
+                        .status().is_ok_and(|s| s.success()));
+                }
                 "status" => {
                     let enabled = std::path::Path::new(MAC_AUTOSTART).exists();
                     println!("Автозапуск VPN: {}", if enabled { "включён" } else { "выключен" });
@@ -473,7 +479,13 @@ pub fn cmd_autostart(paths: &Paths, arg: &str) -> i32 {
                 }
                 _ => return 1,
             };
-            return if result.is_ok_and(|s| s.success()) { 0 } else { 1 };
+            return match result {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("{error}");
+                    1
+                }
+            };
         }
         match sub {
             "on" => {

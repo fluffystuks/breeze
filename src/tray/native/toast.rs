@@ -139,7 +139,7 @@ impl Toast {
     pub(super) fn current() -> Self {
         Self::new(
             UpToDate,
-            "Установлена последняя версия",
+            "Установлен актуальный клиент",
             format!("Версия {VERSION}"),
             "OK",
         )
@@ -424,6 +424,8 @@ impl Dialog {
         match self {
             Self::Upgrade(v) => {
                 let text = format!("{VERSION} → {v}\nОбновить mihomo-lite сейчас?");
+                #[cfg(any(windows, target_os = "macos"))]
+                let text = format!("{text}\nЕсли потребуется обновить работающий MeowZ, VPN переподключится автоматически.");
                 #[cfg(target_os = "linux")]
                 return super::notify::confirm_upgrade(&text);
                 #[cfg(not(target_os = "linux"))]

@@ -1,4 +1,6 @@
 use crate::paths::Paths;
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use native::kernel_dialog;
 
 #[cfg(all(debug_assertions, any(target_os = "macos", windows)))]
 pub(crate) use native::toast::preview;
@@ -51,6 +53,14 @@ mod native {
     mod menu;
     #[cfg(any(windows, target_os = "macos"))]
     mod preferences;
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn kernel_dialog(prompt: &str, confirm: bool) -> Result<bool, String> {
+        if confirm {
+            return Ok(preferences::dialog("confirm", prompt, "")?.is_some());
+        }
+        report::window("Обновление MeowZ", prompt, false).map_err(str::to_string)?;
+        Ok(false)
+    }
     #[cfg(any(windows, target_os = "macos"))]
     mod setup;
     #[cfg(any(windows, target_os = "macos"))]
@@ -487,7 +497,7 @@ mod native {
 
     fn select_core(paths: &Paths, id: &str) -> Result<(), String> {
         if id == "install" {
-            return crate::system::install_official_meowz(paths);
+            return crate::system::install_release_meowz(paths);
         }
         let core = Core::parse(id).ok_or("Неизвестное ядро")?;
         core_switch::select(paths, core)
@@ -657,9 +667,9 @@ mod native {
         let mut light = initial_state.light();
         let (_, mut tooltip) = initial_state.indicator();
         let mut notice = String::new();
-        if std::env::var("MIHOMO_TRAY_PREVIOUS_VERSION")
-            .is_ok_and(|old| is_version_greater(VERSION, &old))
-        {
+        let just_updated = std::env::var("MIHOMO_TRAY_PREVIOUS_VERSION")
+            .is_ok_and(|old| is_version_greater(VERSION, &old));
+        if just_updated {
             notice = format!("Клиент обновлён до v{VERSION}");
             let _ = proxy.send_event(UserEvent::Toast(Toast::updated()));
         }
@@ -722,6 +732,24 @@ mod native {
                             && core_switch::meowz_exited_at_login(&paths)
                     }
                     _ => false,
+                };
+                #[cfg(target_os = "macos")]
+                let needs_start = needs_start && {
+                    let still_needed = || paths.cfg_dir.join(preferences::CONNECT).exists()
+                        && matches!(core_switch::observed(&paths), Ok(None));
+                    let mut online = false;
+                    while still_needed() {
+                        if core_switch::internet_ready() {
+                            online = true;
+                            break;
+                        }
+                        thread::sleep(Duration::from_secs(3));
+                    }
+                    if online && (core_switch::meowz_autostart() || core_switch::mihomo_autostart()) {
+                        // Give the system service time to complete its own network check.
+                        thread::sleep(Duration::from_secs(8));
+                    }
+                    online && still_needed()
                 };
                 // Starting the VPN already refreshes the active subscription.
                 if needs_start {
@@ -1235,14 +1263,41 @@ mod native {
                             } else if let Some(id) = check_id {
                                 let found = check_client_update(&act_paths);
                                 let _=act_proxy.send_event(UserEvent::CheckDone(id,found.clone()));
+                                #[cfg(any(windows, target_os = "macos"))]
+                                if found.as_deref() == Some("") {
+                                    tools::offer_meowz(&act_paths);
+                                }
                                 let fresh = fetch_state(&act_paths, found.as_deref().unwrap_or(&act_upd));
                                 let _ = act_proxy.send_event(UserEvent::StateUpdated(fresh));
                                 return;
                             } else if action_id == "upgrade_client" {
-                                report("Обновляем клиент…", false);
+                                report("Скачиваем клиент…", false);
                                 if let Ok(mut updater) = tray_command() {
                                     updater.env("MIHOMO_TRAY_UPGRADE", "1").args(["upgrade", "client"]);
-                                    match updater.status() {
+                                    #[cfg(any(windows, target_os = "macos"))]
+                                    let result = updater.stdout(std::process::Stdio::piped()).spawn().and_then(|mut child| {
+                                        use std::io::{BufRead, BufReader};
+                                        if let Some(output) = child.stdout.take() {
+                                            let events = act_proxy.clone();
+                                            // A launched service can inherit the pipe. Wait only for the updater.
+                                            thread::spawn(move || {
+                                                for line in BufReader::new(output).lines().map_while(Result::ok) {
+                                                    let stage = match line.as_str() {
+                                                        "Проверяем клиент…" => "Проверяем клиент…",
+                                                        "Скачиваем MeowZ…" => "Скачиваем MeowZ…",
+                                                        "Проверяем MeowZ…" => "Проверяем MeowZ…",
+                                                        "Переподключаем MeowZ…" => "Переподключаем MeowZ…",
+                                                        _ => continue,
+                                                    };
+                                                    let _ = events.send_event(UserEvent::Notice(stage, false));
+                                                }
+                                            });
+                                        }
+                                        child.wait()
+                                    });
+                                    #[cfg(target_os = "linux")]
+                                    let result = updater.status();
+                                    match result {
                                         Ok(status) if status.success() => {
                                             let _ = act_proxy.send_event(UserEvent::UpgradeFinished);
                                             return;

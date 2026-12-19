@@ -1,6 +1,17 @@
 #[cfg(target_os = "macos")]
 use super::*;
 
+#[cfg(target_os = "macos")]
+const ONLINE_SCRIPT: &str = include_str!("online-macos.sh");
+
+#[cfg(target_os = "macos")]
+pub(crate) fn internet_ready() -> bool {
+    Command::new("/bin/sh")
+        .args(["-c", ONLINE_SCRIPT])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Startup {
     Off,
@@ -22,13 +33,34 @@ fn files(core: Core) -> (&'static str, &'static str, &'static str) {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn set_mac(core: Core, on: bool) -> Result<()> {
+pub(crate) fn set_mac(core: Core, on: bool) -> Result<()> {
     let (plist, dest, job) = files(core);
     if !on {
         return remove_system_files(&[dest]);
     }
-    launchctl("enable", &[job])?;
-    let status = Command::new("/usr/bin/sudo")
+    let staging = PrivateDir::new(&std::env::temp_dir()).map_err(|e| e.to_string())?;
+    let autostart = staging.0.join("autostart.plist");
+    fs::copy(plist, &autostart).map_err(|e| e.to_string())?;
+    // Keep the original program and arguments as positional parameters to the shell.
+    for arg in [dest, "mihomo-lite-autostart", ONLINE_SCRIPT, "-c", "/bin/sh"] {
+        let status = Command::new("/usr/bin/plutil")
+            .args(["-insert", "ProgramArguments.0", "-string", arg, "--"])
+            .arg(&autostart)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("Не удалось подготовить службу автозапуска VPN".into());
+        }
+    }
+    if core == Core::MeowZ {
+        launchctl("enable", &[job])?;
+    }
+    let sudo = if core == Core::Mihomo && cfg!(debug_assertions) {
+        "sudo"
+    } else {
+        "/usr/bin/sudo"
+    };
+    let status = Command::new(sudo)
         .args([
             "/usr/bin/install",
             "-o",
@@ -37,9 +69,9 @@ pub(super) fn set_mac(core: Core, on: bool) -> Result<()> {
             "wheel",
             "-m",
             "644",
-            plist,
-            dest,
         ])
+        .arg(autostart)
+        .arg(dest)
         .status()
         .map_err(|e| e.to_string())?;
     if !status.success() {

@@ -32,7 +32,101 @@ pub(in crate::system) fn artifact(source: &str, sha: &str) -> Result<Vec<u8>, St
     Ok(bytes)
 }
 
-#[cfg(unix)]
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) const BINARY_HASH: Option<&str> = option_env!("MEOWZ_BINARY_SHA256");
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(in crate::system) fn desktop_archive() -> Result<(Vec<u8>, &'static str), String> {
+    let (Some(tag), Some(archive), Some(binary)) = (
+        option_env!("MEOWZ_RELEASE_TAG"),
+        option_env!("MEOWZ_ARCHIVE_SHA256"),
+        BINARY_HASH,
+    ) else {
+        return Err("Для этой сборки клиента не задан пакет MeowZ. Используйте vpn upgrade meowz <файл> <SHA256>".into());
+    };
+    let url = format!(
+        "https://github.com/{}/releases/download/{tag}/{}.meowz.zip",
+        crate::paths::GITHUB_REPO,
+        super::release_asset_name()
+    );
+    println!("Скачиваем MeowZ…");
+    let bytes = artifact(&url, archive)?;
+    println!("Проверяем MeowZ…");
+    Ok((bytes, binary))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(in crate::system) fn installed_hash(file: &Path) -> Result<Option<String>, String> {
+    let mut input = match fs::File::open(file) {
+        Ok(input) => input,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0; 32768];
+    loop {
+        let n = input.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buf[..n]);
+    }
+    let actual: String = digest
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(Some(actual))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn differs(file: &Path, hash: &str) -> Result<bool, String> {
+    Ok(installed_hash(file)?.is_some_and(|actual| !actual.eq_ignore_ascii_case(hash)))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn pending_meowz(paths: &Paths) -> Result<bool, String> {
+    let Some(hash) = BINARY_HASH else {
+        return Ok(false);
+    };
+    differs(&Core::MeowZ.binary(paths), hash)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn desktop(paths: &Paths) -> Result<(), String> {
+    check_home(paths)?;
+    let (data, hash) = desktop_archive()?;
+    let work = PrivateDir::new(&std::env::temp_dir()).map_err(|e| e.to_string())?;
+    let file = work.0.join("meowz.zip");
+    fs::write(&file, data).map_err(|e| e.to_string())?;
+    let result = Command::new("/usr/bin/unzip")
+        .arg("-p")
+        .arg(file)
+        .arg("meowz")
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !result.status.success() {
+        return Err("Ошибка распаковки MeowZ".into());
+    }
+    super::verify_sha256(&result.stdout, hash)?;
+    install_bytes(paths, &result.stdout, hash, true)
+}
+
+#[test]
+#[cfg(any(windows, target_os = "macos"))]
+fn only_offer_a_different_installed_kernel() {
+    let dir = PrivateDir::new(&std::env::temp_dir()).unwrap();
+    let file = dir.0.join("kernel");
+    let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert!(!differs(&file, hash).unwrap());
+    fs::write(&file, b"abc").unwrap();
+    assert!(!differs(&file, hash).unwrap());
+    fs::write(&file, b"old").unwrap();
+    assert!(differs(&file, hash).unwrap());
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn official(paths: &Paths) -> Result<(), String> {
     let (target, sha) = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => (
@@ -42,14 +136,6 @@ pub(super) fn official(paths: &Paths) -> Result<(), String> {
         ("linux", "aarch64") => (
             "aarch64-unknown-linux-musl",
             "1716002747b161886ee29e4ed3fbc9ccca715a43ccc47f44632812ebf37afd5f",
-        ),
-        ("macos", "aarch64") => (
-            "aarch64-apple-darwin",
-            "51eda3fec63b762ce54e1b6e3122f6321f8e8c831c167347bd7e8d2e54370bd7",
-        ),
-        ("macos", "x86_64") => (
-            "x86_64-apple-darwin",
-            "283a9318d3430f4c788b23fee1492da926b3a3d6dd25bf352296720ede47968c",
         ),
         _ => return Err("Нет сборки MeowZ для этой платформы".into()),
     };
@@ -72,7 +158,7 @@ pub(super) fn official(paths: &Paths) -> Result<(), String> {
     }
     let digest = ring::digest::digest(&ring::digest::SHA256, &result.stdout);
     let hash: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
-    install_bytes(paths, &result.stdout, &hash)
+    install_bytes(paths, &result.stdout, &hash, false)
 }
 
 fn check_home(paths: &Paths) -> Result<(), String> {
@@ -91,13 +177,14 @@ fn check_home(paths: &Paths) -> Result<(), String> {
 pub(super) fn install(paths: &Paths, source: &str, sha: &str) -> Result<(), String> {
     check_home(paths)?;
     let bytes = artifact(source, sha)?;
-    install_bytes(paths, &bytes, sha)
+    install_bytes(paths, &bytes, sha, false)
 }
 
-fn install_bytes(paths: &Paths, bytes: &[u8], sha: &str) -> Result<(), String> {
+fn install_bytes(paths: &Paths, bytes: &[u8], sha: &str, official: bool) -> Result<(), String> {
     paths.ensure_cfg_dir().map_err(|e| e.to_string())?;
-    let _lock = update_lock(paths)?;
-    if core_switch::observed(paths)? == Some(Core::MeowZ) {
+    let _lock = if official { None } else { Some(update_lock(paths)?) };
+    let live = core_switch::observed(paths)? == Some(Core::MeowZ);
+    if live && !(official && cfg!(target_os = "macos") && core_switch::managed(paths)? == Core::MeowZ) {
         return Err("Сначала остановите MeowZ через vpn off".into());
     }
     let dir = PrivateDir::new(&paths.cfg_dir).map_err(|e| e.to_string())?;
@@ -143,6 +230,10 @@ fn install_bytes(paths: &Paths, bytes: &[u8], sha: &str) -> Result<(), String> {
         )?;
     }
     super::verify_sha256(&fs::read(&binary).map_err(|e| e.to_string())?, sha)?;
+    #[cfg(target_os = "macos")]
+    if live {
+        return core_switch::replace_live(paths, &binary, sha);
+    }
     deploy(paths, &binary, sha)?;
     println!(
         "Установлен {} ({} {}, SHA-256 {sha})",
@@ -160,8 +251,12 @@ fn deploy(paths: &Paths, binary: &Path, _: &str) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn deploy(_: &Paths, binary: &Path, sha: &str) -> Result<(), String> {
-    let script = include_str!("install-macos.sh");
-    let mut command = if std::env::args().nth(1).as_deref() == Some("tray") {
+    privileged(include_str!("install-macos.sh"), binary, sha)
+}
+
+#[cfg(target_os = "macos")]
+pub(in crate::system) fn privileged(script: &str, binary: &Path, sha: &str) -> Result<(), String> {
+    let mut command = if std::env::args().nth(1).as_deref() == Some("tray") || std::env::var("MIHOMO_TRAY_UPGRADE").as_deref() == Ok("1") {
         // Keep paths and the embedded installer out of AppleScript source.
         let mut command = Command::new("/usr/bin/osascript");
         command.args(["-e", r#"on run argv
@@ -170,8 +265,8 @@ fn deploy(_: &Paths, binary: &Path, sha: &str) -> Result<(), String> {
 end run"#, script]);
         command
     } else {
-        let mut command = Command::new("/bin/bash");
-        command.args(["-c", script, "install-macos.sh", "--verified"]);
+        let mut command = Command::new("/usr/bin/sudo");
+        command.args(["/bin/bash", "-c", script, "install-macos.sh", "--verified"]);
         command
     };
     let status = command
@@ -223,4 +318,73 @@ mv -fT "$stage/meowz" /usr/local/bin/meowz
     } else {
         Err("Ошибка установки MeowZ для systemd".into())
     }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn install_locked(paths: &Paths) -> Result<(), String> {
+    #[cfg(windows)]
+    core_switch::windows_backend::install_meowz_locked(paths)?;
+    #[cfg(target_os = "macos")]
+    desktop(paths)?;
+    remember(paths, BINARY_HASH.unwrap_or_default())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn remember(paths: &Paths, hash: &str) -> Result<(), String> {
+    if !hash.is_empty() {
+        let work = PrivateDir::new(&paths.cfg_dir).map_err(|e| e.to_string())?;
+        let tmp = work.0.join("sha");
+        fs::write(&tmp, hash).and_then(|_| fs::rename(tmp, paths.cfg_dir.join("meowz-release.sha256")))
+            .map_err(|e| format!("Не удалось сохранить SHA-256 MeowZ: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn sync(paths: &Paths, previous: &str) -> Result<(), String> {
+    use std::io::IsTerminal;
+    let Some(target) = BINARY_HASH else { return Ok(()) };
+    let binary = Core::MeowZ.binary(paths);
+    if !binary.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    paths.ensure_cfg_dir().map_err(|e| e.to_string())?;
+    let _lock = update_lock(paths)?;
+    let Some(actual) = installed_hash(&binary)? else { return Ok(()) };
+    let known = fs::read_to_string(paths.cfg_dir.join("meowz-release.sha256")).unwrap_or_default();
+    if actual.eq_ignore_ascii_case(target) {
+        return Ok(());
+    }
+    if recognized(&actual, previous, &known) {
+        remember(paths, &actual)?;
+    } else {
+        let prompt = "Установлена неизвестная сборка MeowZ. Заменить её официальной? Работающий MeowZ переподключится.";
+        let accepted = if std::env::var("MIHOMO_TRAY_UPGRADE").as_deref() == Ok("1") {
+            crate::tray::kernel_dialog(prompt, true)?
+        } else if std::io::stdin().is_terminal() {
+            eprintln!("{prompt} [y/N]");
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer).map_err(|e| e.to_string())?;
+            matches!(answer.trim(), "y" | "Y" | "да" | "Да")
+        } else { false };
+        if !accepted {
+            println!("Сохранена текущая сборка MeowZ");
+            return Ok(());
+        }
+    }
+    install_locked(paths)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn recognized(actual: &str, previous: &str, known: &str) -> bool {
+    [previous, known.trim()].iter().any(|hash| actual.eq_ignore_ascii_case(hash))
+}
+
+#[test]
+#[cfg(any(windows, target_os = "macos"))]
+fn only_known_release_builds_can_be_replaced_silently() {
+    assert!(recognized("abc", "ABC", ""));
+    assert!(recognized("abc", "", "abc\n"));
+    assert!(!recognized("custom", "old", "official"));
+    assert!(!recognized("custom", "", ""));
 }

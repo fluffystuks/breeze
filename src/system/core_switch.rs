@@ -1,6 +1,8 @@
 //! Core handover. The original mihomo profile is never replaced.
 mod reload;
 mod startup;
+#[cfg(target_os = "macos")]
+pub(crate) use startup::{internet_ready, set_mac as set_mac_autostart};
 use startup::Startup;
 mod validation;
 
@@ -177,7 +179,7 @@ pub(crate) fn meowz_autostart() -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn mihomo_autostart() -> bool {
+pub(crate) fn mihomo_autostart() -> bool {
     Path::new(super::MAC_AUTOSTART).exists() || brew_autostart()
 }
 
@@ -272,6 +274,7 @@ pub(crate) fn uninstall_helper(paths: &Paths) -> Result<()> {
     PlatformService(paths).stop(Core::MeowZ)?;
     remove_system_files(&[
         AUTOSTART,
+        "/Library/PrivilegedHelperTools/mihomo-lite/meowz.previous",
         PLIST,
         binary.to_str().ok_or("Некорректный путь MeowZ")?,
     ])
@@ -390,6 +393,36 @@ trait Service {
     fn start(&mut self, core: Core) -> Result<()>;
     fn groups(&self) -> Result<Groups>;
     fn choose(&mut self, group: &str, node: &str) -> Result<()>;
+}
+
+#[cfg(any(windows, test))]
+fn replace_running_files(
+    service: &mut impl Service,
+    work: PrivateDir,
+    files: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+) -> Result<()> {
+    let groups = service.groups()?;
+    println!("Переподключаем MeowZ…");
+    service.stop(Core::MeowZ)?;
+    let result = crate::config::commit_checked(work, files, || {
+        if let Err(e) = start_checked(service, Core::MeowZ, &groups) {
+            if service.running()? == Some(Core::MeowZ) {
+                service.stop(Core::MeowZ).map_err(|r| format!("{e}. {r}"))?;
+            }
+            return Err(e);
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => (),
+        Err(crate::config::CommitError::Incomplete(e)) => return Err(e),
+        Err(crate::config::CommitError::Unchanged(e)) => {
+            start_checked(service, Core::MeowZ, &groups)
+                .map_err(|r| format!("{e}. Ошибка отката MeowZ: {r}"))?;
+            return Err(format!("{e}. Прежний MeowZ восстановлен"));
+        }
+    }
+    Ok(())
 }
 
 fn start_checked(service: &mut impl Service, core: Core, expected: &Groups) -> Result<()> {
@@ -775,6 +808,10 @@ impl PlatformService<'_> {
         {
             return Err("VM trial: injected MeowZ readiness failure".into());
         }
+        self.wait_ready(core)
+    }
+
+    fn wait_ready(&self, core: Core) -> Result<()> {
         // Cold starts can outlast the normal API probe. Allow extra time
         // only while MeowZ remains the sole running core.
         let started = std::time::Instant::now();
@@ -792,6 +829,37 @@ impl PlatformService<'_> {
         Ok(())
     }
 
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn replace_live(paths: &Paths, binary: &Path, sha: &str) -> Result<()> {
+    use super::upgrade::meowz::privileged;
+    let mut service = PlatformService(paths);
+    if runtime_service(paths)?.1 != JOB || !job_registered(JOB)? {
+        return Err("MeowZ запущен вне штатной службы".into());
+    }
+    let groups = service.groups()?;
+    let old_hash = super::upgrade::meowz::installed_hash(&Core::MeowZ.binary(paths))?
+        .ok_or("Не найден установленный MeowZ")?;
+    let script = include_str!("core_switch/replace-macos.sh");
+    let ready = |service: &mut PlatformService<'_>| {
+        service.wait_ready(Core::MeowZ)?;
+        restore_groups(service, &groups)
+    };
+    println!("Переподключаем MeowZ…");
+    if let Err(e) = privileged(script, binary, sha) {
+        if service.running()? == Some(Core::MeowZ) {
+            ready(&mut service)?;
+        }
+        return Err(e);
+    }
+    if let Err(e) = ready(&mut service) {
+        privileged(script, Path::new("rollback"), &old_hash)
+            .and_then(|_| ready(&mut service))
+            .map_err(|r| format!("{e}. Ошибка отката MeowZ: {r}"))?;
+        return Err(format!("{e}. Прежний MeowZ восстановлен"));
+    }
+    Ok(())
 }
 
 impl Service for PlatformService<'_> {

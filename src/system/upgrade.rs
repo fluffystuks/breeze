@@ -68,6 +68,8 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
         .ok_or_else(|| "Не удалось проверить последнюю версию на GitHub".to_string())?;
     if !is_version_greater(&remote, VERSION) {
         println!("У вас уже установлена последняя версия mihomo-lite (v{VERSION})");
+        #[cfg(any(windows, target_os = "macos"))]
+        meowz::sync(paths, "")?;
         return Ok(false);
     }
 
@@ -112,6 +114,7 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
         return Err("Размер клиента превышает 64 МиБ".into());
     }
 
+    println!("Проверяем клиент…");
     verify_sha256(&bytes, expected)?;
     let current_exe = env::current_exe().map_err(|e| format!("Не удалось определить путь exe: {e}"))?;
     let parent = current_exe.parent().ok_or("Не найден каталог клиента")?;
@@ -169,6 +172,17 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
         }
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    let kernel = {
+        #[cfg(windows)]
+        let mut child = hidden(&current_exe);
+        #[cfg(target_os = "macos")]
+        let mut child = Command::new(&current_exe);
+        child.args(["upgrade", "client"])
+            .env("MIHOMO_SYNC_MEOWZ", meowz::BINARY_HASH.unwrap_or(""))
+            .status()
+    };
+
     write_update_state(
         paths,
         &UpdateState {
@@ -183,6 +197,10 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
         if let Err(e) = spawn_tray_at(&current_exe) {
             eprintln!("Не удалось вернуть значок трея: {e}");
         }
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    if !kernel.is_ok_and(|s| s.success()) && !tray_reloads_itself {
+        return Err("Клиент обновлён. Повторите обновление MeowZ через vpn upgrade client".into());
     }
     Ok(true)
 }
@@ -326,15 +344,19 @@ fn switch_core(paths: &Paths, candidate: &std::path::Path, work: crate::paths::P
     Ok(())
 }
 
-pub(crate) fn install_official_meowz(paths: &Paths) -> Result<(), String> {
-    #[cfg(windows)]
-    { super::core_switch::windows_backend::install_meowz(paths) }
-    #[cfg(unix)]
+pub(crate) fn install_release_meowz(paths: &Paths) -> Result<(), String> {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        paths.ensure_cfg_dir().map_err(|e| e.to_string())?;
+        let _lock = crate::config::update_lock(paths)?;
+        meowz::install_locked(paths)
+    }
+    #[cfg(target_os = "linux")]
     { meowz::official(paths) }
 }
 
 fn install_meowz(paths: &Paths) -> i32 {
-    match install_official_meowz(paths) {
+    match install_release_meowz(paths) {
         Ok(()) => 0,
         Err(e) => { eprintln!("{e}"); 1 }
     }
@@ -559,6 +581,21 @@ pub fn upgrade_core(paths: &Paths) -> i32 {
 pub(super) mod meowz;
 
 pub fn cmd_upgrade(paths: &Paths, args: &[String]) -> i32 {
+    #[cfg(any(windows, target_os = "macos"))]
+    if args == ["client"] {
+        if let Ok(previous) = env::var("MIHOMO_SYNC_MEOWZ") {
+            return match meowz::sync(paths, &previous) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("{e}");
+                    if env::var("MIHOMO_TRAY_UPGRADE").as_deref() == Ok("1") {
+                        let _ = crate::tray::kernel_dialog(&format!("Клиент обновлён. MeowZ: {e}"), false);
+                    }
+                    1
+                }
+            };
+        }
+    }
     let target = args.first().map(String::as_str).unwrap_or("");
     if matches!(target, "meowz" | "core") && args.len() > 1 {
         let [_, source, sha] = args else {
@@ -596,7 +633,8 @@ pub fn cmd_upgrade(paths: &Paths, args: &[String]) -> i32 {
                 rc = 1;
             }
             if matches!(super::core_switch::managed(paths), Ok(crate::core::Core::MeowZ)) {
-                println!("Для установки официального MeowZ выполните vpn upgrade core");
+                #[cfg(target_os = "linux")]
+                println!("Для установки MeowZ выполните vpn upgrade core");
                 return rc;
             }
             if upgrade_core(paths) != 0 {

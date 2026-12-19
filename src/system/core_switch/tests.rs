@@ -857,3 +857,35 @@ fn macos_core_check_reads_flags_only_from_argv() {
         assert_eq!(check, expected, "{flag}");
     }
 }
+
+#[test]
+fn kernel_update_restores_files_and_selections_after_failed_start() {
+    for fault in ["", "once"] {
+        let (_dir, paths) = fixture();
+        let mut service = Fake {
+            active: Some(MeowZ),
+            selected: "second".into(),
+            startup: Some(MeowZ),
+            fault,
+            ..Default::default()
+        };
+        let work = PrivateDir::new(&paths.cfg_dir).unwrap();
+        let mut files = Vec::new();
+        for name in ["meowz.exe", "wintun.dll"] {
+            let dest = paths.cfg_dir.join(name);
+            let new = work.0.join(name);
+            fs::write(&dest, "old").unwrap();
+            fs::write(&new, "new").unwrap();
+            files.push((dest, new));
+        }
+        let result = replace_running_files(&mut service, work, files);
+        assert_eq!(result.is_err(), fault == "once");
+        for name in ["meowz.exe", "wintun.dll"] {
+            assert_eq!(fs::read_to_string(paths.cfg_dir.join(name)).unwrap(),
+                if fault == "once" { "old" } else { "new" });
+        }
+        assert_eq!(service.selected, "second");
+        assert_eq!(service.active, Some(MeowZ));
+        assert_eq!(service.startup, Some(MeowZ));
+    }
+}
