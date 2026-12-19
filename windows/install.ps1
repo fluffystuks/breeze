@@ -70,6 +70,10 @@ public static extern bool MoveFileEx(string source, string destination, uint fla
         if ((Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ne $clientHash) {
             throw 'Staged vpn.exe checksum mismatch'
         }
+        $candidateVersion = & $stage version
+        if ($LASTEXITCODE -ne 0 -or $candidateVersion -notmatch '^mihomo-lite v[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw 'Cannot start the downloaded vpn.exe. Existing installation unchanged.'
+        }
         $tray = Get-CimInstance Win32_Process -Filter "Name='vpn.exe'" | Where-Object {
             $_.ExecutablePath -eq $vpnExe -and $_.CommandLine -like '*tray run*'
         }

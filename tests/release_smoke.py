@@ -86,6 +86,14 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPReq
     assert hashlib.sha256(vpn.read_bytes()).hexdigest() == digest
     assert (cfg / "config.yaml").read_text() == config
     if windows:
+        # Recover an interrupted legacy upgrade without relying on PATH.
+        backup = vpn.with_suffix(".old")
+        vpn.rename(backup)
+        run(*install)
+        assert hashlib.sha256(vpn.read_bytes()).hexdigest() == digest
+        assert hashlib.sha256(backup.read_bytes()).hexdigest() == digest
+        assert (cfg / "config.yaml").read_text() == config
+        backup.unlink()
         # The Windows CRT opens without FILE_SHARE_DELETE. Force the final
         # rename to fail, then verify the installed executable still works.
         with vpn.open("rb"):

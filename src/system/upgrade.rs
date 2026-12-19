@@ -51,10 +51,36 @@ fn client_hash<'a>(manifest: &'a str, asset: &str) -> Result<&'a str, String> {
 
 #[cfg(any(windows, test))]
 fn replace_client(current: &std::path::Path, new: &std::path::Path) -> Result<(), String> {
-    // Never move the installed exe out of PATH. If Windows refuses the
-    // same-volume rename, the old client must stay reachable.
-    fs::rename(new, current)
-        .map_err(|e| format!("Не удалось заменить {}: {e}", current.display()))
+    // Windows refuses to overwrite a mapped executable but allows renaming it.
+    // Keep recovery files outside PrivateDir, which is deleted on every exit.
+    if !new.is_file() {
+        return Err(format!("Не найден новый клиент: {}", new.display()));
+    }
+    let mut nonce = [0; 8];
+    getrandom::getrandom(&mut nonce).map_err(|e| e.to_string())?;
+    let backup = current.with_extension(format!("{:016x}.old", u64::from_le_bytes(nonce)));
+    fs::rename(current, &backup)
+        .map_err(|e| format!("Не удалось сохранить {}: {e}", current.display()))?;
+    if let Err(install) = fs::rename(new, current) {
+        let mut rollback = fs::rename(&backup, current);
+        for _ in 0..10 {
+            if rollback.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            rollback = fs::rename(&backup, current);
+        }
+        if let Err(err) = rollback {
+            // A scanner may block renaming the mapped file but allow a link.
+            fs::hard_link(&backup, current).map_err(|link| {
+                format!("Ошибка установки: {install}. Ошибка отката: {err} / {link}. Копия: {}", backup.display())
+            })?;
+            let _ = fs::remove_file(&backup);
+        }
+        return Err(format!("Ошибка установки: {install}. Прежний клиент восстановлен"));
+    }
+    let _ = fs::remove_file(backup);
+    Ok(())
 }
 
 pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
@@ -677,6 +703,13 @@ mod tests {
             .args(["wait_for_client_replacement", "--ignored"])
             .stdin(Stdio::piped())
             .spawn().unwrap();
+        // Deny deletion of the staged file to force rollback while the old image runs.
+        use std::os::windows::fs::OpenOptionsExt;
+        let locked = fs::OpenOptions::new().read(true).share_mode(1).open(&staged).unwrap();
+        let failure = replace_client(&exe, &staged).unwrap_err();
+        assert!(failure.contains("восстановлен"), "{failure}");
+        assert_eq!(fs::metadata(&exe).unwrap().len(), fs::metadata(env::current_exe().unwrap()).unwrap().len());
+        drop(locked);
         let result = replace_client(&exe, &staged);
         drop(child.stdin.take());
         assert!(child.wait().unwrap().success());

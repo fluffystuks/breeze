@@ -30,6 +30,8 @@ curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/instal
 (irm https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/windows/install.ps1).TrimStart([char]0xFEFF) | iex
 ```
 
+При переходе с версии 1.3.10 или более ранней повторите установку командой выше вместо обновления через трей. Установщик проверит новый клиент до остановки трея и сохранит подписку и настройки. Если после сбоя команда `vpn` пропала, та же команда установки восстановит `vpn.exe`. Затем выполните `vpn version` и `vpn tray on`.
+
 Команда `vpn` доступна сразу. Клиент находится в `%LOCALAPPDATA%\mihomo\bin`. При включении VPN подтвердите запрос прав администратора для TUN.
 
 ### Linux
