@@ -30,6 +30,8 @@ def package(target, client):
             archive.write(source / "wintun/LICENSE.txt", "LICENSE.wintun.txt")
     if os.environ["GITHUB_REF"] == "refs/heads/develop":
         tag = "develop-windows" if windows else "develop"
+    elif os.environ["GITHUB_REF"] == "refs/heads/windows-preview-1.3.13":
+        tag = "v1.3.13-rc.1"
     else:
         tag = "v" + Path("VERSION").read_text().strip()
     with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
