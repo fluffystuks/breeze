@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
 use std::time::Duration;
@@ -126,18 +126,22 @@ pub fn percent_encode(input: &str) -> String {
     out
 }
 
+pub(crate) fn group_alias(action: &str) -> Option<&'static str> {
+    Some(match action {
+        "yt" | "youtube" => "📺 YouTube",
+        "ds" | "discord" => "Discord",
+        "tg" | "telegram" => "Telegram",
+        "ai" => "AI",
+        "games" | "game" => "🎮 Игры",
+        "ru" => "Российские сайты",
+        "torrent" => "🧲 Торрент",
+        _ => return None,
+    })
+}
+
 pub fn resolve_group_name(proxies: &serde_json::Map<String, Value>, requested: &str) -> String {
     if !requested.is_empty() {
-        let alias = match requested.to_lowercase().as_str() {
-            "yt" | "youtube" => "📺 YouTube",
-            "ds" | "discord" => "Discord",
-            "tg" | "telegram" => "Telegram",
-            "ai" => "AI",
-            "games" | "game" => "🎮 Игры",
-            "ru" => "Российские сайты",
-            "torrent" => "🧲 Торрент",
-            _ => requested,
-        };
+        let alias = group_alias(&requested.to_lowercase()).unwrap_or(requested);
         if proxies.contains_key(alias) {
             return alias.to_string();
         }
@@ -198,7 +202,11 @@ pub fn last_delay(proxies: &serde_json::Map<String, Value>, node: &str) -> Optio
 pub fn measure_delay(paths: &Paths, node: &str) -> Result<u64, String> {
     let encoded = percent_encode(node);
     let path = format!("/proxies/{encoded}/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=3000");
-    api_get(paths, &path, 5)?["delay"].as_u64().filter(|d| *d > 0)
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    let agent = AGENT.get_or_init(|| build_agent(5));
+    let response = local_request(agent, paths, "GET", &path).call().map_err(|e| e.to_string())?;
+    let result: Value = response.into_json().map_err(|e| e.to_string())?;
+    result["delay"].as_u64().filter(|d| *d > 0)
         .ok_or_else(|| "ядро не вернуло задержку".into())
 }
 
@@ -237,6 +245,22 @@ pub fn reload_mihomo(paths: &Paths, ram_mb: Option<f64>) -> bool {
     }
 }
 
+struct GroupView<'a> {
+    proxies: &'a serde_json::Map<String, Value>,
+    group: String,
+    now: &'a str,
+    nodes: Vec<&'a str>,
+}
+
+fn group_view<'a>(root: &'a Value, requested: &str) -> Result<GroupView<'a>, String> {
+    let proxies = root["proxies"].as_object().ok_or("Некорректный ответ API /proxies")?;
+    let group = resolve_group_name(proxies, requested);
+    let info = proxies.get(&group).ok_or_else(|| format!("Группа «{group}» не найдена"))?;
+    let now = info["now"].as_str().unwrap_or("");
+    let nodes = info["all"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    Ok(GroupView { proxies, group, now, nodes })
+}
+
 pub fn cmd_ping(paths: &Paths, group_arg: &str) -> i32 {
     let root = match api_get(paths, "/proxies", 4) {
         Ok(v) => v,
@@ -245,25 +269,10 @@ pub fn cmd_ping(paths: &Paths, group_arg: &str) -> i32 {
             return 1;
         }
     };
-    let Some(proxies) = root.get("proxies").and_then(|v| v.as_object()) else {
-        eprintln!("Некорректный ответ API /proxies");
-        return 1;
+    let GroupView { group, now, nodes, .. } = match group_view(&root, group_arg) {
+        Ok(view) => view,
+        Err(e) => { eprintln!("{e}"); return 1; }
     };
-    let group = resolve_group_name(proxies, group_arg);
-    let Some(info) = proxies.get(&group) else {
-        eprintln!("Группа «{group}» не найдена");
-        return 1;
-    };
-    let now = info.get("now").and_then(|v| v.as_str()).unwrap_or("");
-    let nodes: Vec<String> = info
-        .get("all")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
 
     println!("Пингую группу «{group}» ({} серверов)...", nodes.len());
     let enc = percent_encode(&group);
@@ -278,23 +287,14 @@ pub fn cmd_ping(paths: &Paths, group_arg: &str) -> i32 {
         "/group/{enc}/delay?url={}&timeout=3000",
         percent_encode(url)
     );
-    let delays_map: HashMap<String, u64> = api_get(paths, &delay_path, 10)
-        .ok()
-        .and_then(|v| v.as_object().cloned())
-        .map(|obj| {
-            obj.into_iter()
-                .filter_map(|(k, v)| v.as_u64().map(|d| (k, d)))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let mut rows: Vec<(u64, usize, String, u64)> = nodes
-        .iter()
+    let delays = api_get(paths, &delay_path, 10).unwrap_or_default();
+    let mut rows: Vec<_> = nodes
+        .into_iter()
         .enumerate()
         .map(|(i, n)| {
-            let d = delays_map.get(n).copied().unwrap_or(0);
+            let d = delays[n].as_u64().unwrap_or(0);
             let sort = if d > 0 { d } else { 99999 };
-            (sort, i + 1, n.clone(), d)
+            (sort, i + 1, n, d)
         })
         .collect();
     rows.sort_by_key(|r| (r.0, r.1));
@@ -326,29 +326,14 @@ pub fn cmd_use(paths: &Paths, pick_arg: &str, group_arg: &str) -> i32 {
             return 1;
         }
     };
-    let Some(proxies) = root.get("proxies").and_then(|v| v.as_object()) else {
-        eprintln!("Некорректный ответ API /proxies");
-        return 1;
+    let GroupView { group, now, nodes, proxies } = match group_view(&root, group_arg) {
+        Ok(view) => view,
+        Err(e) => { eprintln!("{e}"); return 1; }
     };
-    let group = resolve_group_name(proxies, group_arg);
-    let Some(info) = proxies.get(&group) else {
-        eprintln!("Группа «{group}» не найдена");
-        return 1;
-    };
-    let now = info.get("now").and_then(|v| v.as_str()).unwrap_or("");
-    let nodes: Vec<String> = info
-        .get("all")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
 
     let pick = if pick_arg.is_empty() {
         println!("Группа: {group}");
-        for (i, n) in nodes.iter().enumerate() {
+        for (i, &n) in nodes.iter().enumerate() {
             let mark = if n == now { "*" } else { " " };
             let d_str = match last_delay(proxies, n) {
                 Some(d) => format!("{d:4} ms"),
@@ -373,7 +358,7 @@ pub fn cmd_use(paths: &Paths, pick_arg: &str, group_arg: &str) -> i32 {
 
     let chosen = if let Ok(idx) = pick.parse::<usize>() {
         if idx >= 1 && idx <= nodes.len() {
-            Some(nodes[idx - 1].clone())
+            Some(nodes[idx - 1])
         } else {
             None
         }
@@ -391,7 +376,7 @@ pub fn cmd_use(paths: &Paths, pick_arg: &str, group_arg: &str) -> i32 {
         return 1;
     };
 
-    if let Err(e) = switch_node(paths, &group, &chosen) {
+    if let Err(e) = switch_node(paths, &group, chosen) {
         eprintln!("Не удалось переключить сервер: {e}");
         return 1;
     }

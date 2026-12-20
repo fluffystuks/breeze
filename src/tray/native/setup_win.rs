@@ -64,8 +64,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             match (id, event) {
                 (1 | 2, 0) => super::action(id, index, checked(4), checked(5)),
                 (3, CBN_SELCHANGE) => {
-                    if let Some(detail) = super::DETAILS.get(index) {
-                        SetWindowTextW(GetDlgItem(hwnd, 6), wide(detail).as_ptr());
+                    if let Some(&preset) = super::Preset::ALL.get(index) {
+                        SetWindowTextW(GetDlgItem(hwnd, 6), wide(super::detail(preset)).as_ptr());
                     }
                 }
                 _ => {}
@@ -214,11 +214,11 @@ pub(super) fn show(tweed: bool, index: usize) {
             384,
             160,
         );
-        for title in super::LABELS {
+        for title in super::Preset::ALL.map(super::label) {
             SendMessageW(combo, CB_ADDSTRING, 0, wide(title).as_ptr() as isize);
         }
         SendMessageW(combo, CB_SETCURSEL, index, 0);
-        label(6, super::DETAILS[index], 218, 0);
+        label(6, super::detail(super::Preset::ALL[index]), 218, 0);
         for (id, title, y) in [
             (4, "Запускать при входе в систему", 272),
             (5, "Подключаться автоматически", 304),

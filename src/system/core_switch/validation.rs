@@ -40,10 +40,12 @@ pub(super) fn prepare(
     let dir = PrivateDir::new(&paths.cfg_dir).map_err(|e| e.to_string())?;
     let cfg: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml).map_err(|_| "Ошибка YAML")?;
     let mut missing = Vec::new();
-    let lite: Value = serde_yaml_ng::from_str(crate::presets::PRESET_SMART_RU_LITE_YAML)
-        .map_err(|_| "Ошибка пресета smart-ru-lite")?;
-    let full: Value = serde_yaml_ng::from_str(crate::presets::PRESET_SMART_RU_YAML)
-        .map_err(|_| "Ошибка пресета smart-ru")?;
+    // A warm profile needs neither bundled preset. Parse each at most once per preparation.
+    let bundled = |yaml: &'static str, error: &'static str| {
+        std::cell::LazyCell::new(move || serde_yaml_ng::from_str::<Value>(yaml).map_err(|_| error.to_owned()))
+    };
+    let lite = bundled(crate::presets::PRESET_SMART_RU_LITE_YAML, "Ошибка пресета smart-ru-lite");
+    let full = bundled(crate::presets::PRESET_SMART_RU_YAML, "Ошибка пресета smart-ru");
     let home = paths.cfg_dir.join("meowz");
     let managed = super::managed(paths)? == Core::MeowZ;
     for section in ["proxy-providers", "rule-providers"] {
@@ -102,9 +104,11 @@ pub(super) fn prepare(
                 Ok(_) => return Err("Ожидался обычный файл провайдера".into()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     // Only bootstrap bundled lists. Never request a subscription-supplied URL.
-                    if rule && (lite["rule-providers"].get(name) == Some(spec)
-                        || (super::FULL_SMART_RU && full["rule-providers"].get(name) == Some(spec)))
-                    {
+                    let matches = |preset: &Result<Value>| -> Result<bool> {
+                        let cfg = preset.as_ref().map_err(Clone::clone)?;
+                        Ok(cfg["rule-providers"].get(name) == Some(spec))
+                    };
+                    if rule && (matches(&lite)? || (super::FULL_SMART_RU && matches(&full)?)) {
                         let url = spec["url"].as_str().ok_or("Нет URL списка правил")?;
                         missing.push((dest, url.to_owned()));
                     } else {

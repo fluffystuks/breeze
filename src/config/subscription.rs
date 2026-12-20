@@ -7,6 +7,37 @@ use std::env;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use super::accounts::Usage;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Format {
+    Clash,
+    Uri,
+}
+
+pub(super) struct Subscription {
+    pub body: String,
+    pub format: Format,
+    pub usage: Usage,
+    pub title: Option<String>,
+}
+
+impl Subscription {
+    fn read(response: ureq::Response, require_nodes: bool) -> Result<Option<Self>, String> {
+        let title = super::title::read(&response);
+        let usage = Usage::parse(response.header("Subscription-Userinfo"));
+        let body = response.into_string().map_err(|e| format!("Ошибка чтения ответа: {e}"))?;
+        let format = if is_clash_yaml(&body, require_nodes) {
+            Format::Clash
+        } else if is_uri_subscription(&body) {
+            Format::Uri
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(Self { body, format, usage, title }))
+    }
+}
+
 const URI_PREFIXES: &[&str] = &[
     "vless://",
     "vmess://",
@@ -26,22 +57,14 @@ const FALLBACK_UAS: &[&str] = &[
     "HiddifyNext/2.0.5",
 ];
 
-fn is_clash_yaml(text: &str) -> bool {
+fn is_clash_yaml(text: &str, require_nodes: bool) -> bool {
     if !text.contains("proxies") && !text.contains("proxy-providers") {
         return false;
     }
-    // Quoted keys and flow mappings are valid. Nested keys are not a profile.
+    // An empty fallback must not displace a usable URI subscription.
     serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).is_ok_and(|root| {
-        root.get("proxies").is_some_and(|v| v.is_sequence())
-            || root.get("proxy-providers").is_some_and(|v| v.is_mapping())
-    })
-}
-
-// An empty fallback profile must not displace a usable URI subscription.
-fn has_nodes(text: &str) -> bool {
-    serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).is_ok_and(|root| {
-        root["proxies"].as_sequence().is_some_and(|v| !v.is_empty())
-            || root["proxy-providers"].as_mapping().is_some_and(|v| !v.is_empty())
+        root["proxies"].as_sequence().is_some_and(|v| !require_nodes || !v.is_empty())
+            || root["proxy-providers"].as_mapping().is_some_and(|v| !require_nodes || !v.is_empty())
     })
 }
 
@@ -122,7 +145,7 @@ fn detect_device_headers() -> (String, &'static str, String, &'static str) {
     }
 }
 
-pub(super) fn fetch_subscription(url: &str, timeout_secs: u64, local_fixture: bool) -> Result<(String, bool, super::accounts::Usage, Option<String>), String> {
+pub(super) fn fetch_subscription(url: &str, timeout_secs: u64, local_fixture: bool) -> Result<Subscription, String> {
     let start = Instant::now();
     let remaining = || Duration::from_secs(timeout_secs).checked_sub(start.elapsed())
         .filter(|t| !t.is_zero()).ok_or("Истекло время загрузки подписки");
@@ -140,11 +163,8 @@ pub(super) fn fetch_subscription(url: &str, timeout_secs: u64, local_fixture: bo
         let response = agent.get(url).timeout(remaining()?).call()
             .map_err(|e| format!("Локальная подписка: {e}"))?;
         if response.status() == 200 {
-            let title = super::title::read(&response);
-            let usage = super::accounts::Usage::parse(response.header("Subscription-Userinfo"));
-            let body = response.into_string().map_err(|e| e.to_string())?;
-            if is_clash_yaml(&body) {
-                return Ok((body, true, usage, title));
+            if let Some(data) = Subscription::read(response, false)?.filter(|s| s.format == Format::Clash) {
+                return Ok(data);
             }
         }
         return Err("Локальная подписка должна вернуть Clash YAML с HTTP 200".into());
@@ -187,7 +207,7 @@ fn fetch_remote(
     url: &str,
     remaining: impl Fn() -> Result<Duration, &'static str>,
     (hwid, dev_os, ver_os, model): (String, &str, String, &str),
-) -> Result<(String, bool, super::accounts::Usage, Option<String>), String> {
+) -> Result<Subscription, String> {
     let request = |ua: &str| {
         agent.get(url)
             .set("User-Agent", ua)
@@ -210,14 +230,9 @@ fn fetch_remote(
     let mut candidate = None;
     match first {
         Ok(resp) => {
-            let title = super::title::read(&resp);
-            let usage = super::accounts::Usage::parse(resp.header("Subscription-Userinfo"));
-            let body = resp.into_string().map_err(|e| format!("Ошибка чтения ответа: {e}"))?;
-            if is_clash_yaml(&body) {
-                return Ok((body, true, usage, title));
-            }
-            if is_uri_subscription(&body) {
-                candidate = Some((body, false, usage, title));
+            candidate = Subscription::read(resp, false)?;
+            if let Some(data @ Subscription { format: Format::Clash, .. }) = candidate {
+                return Ok(data);
             }
         }
         Err(ureq::Error::Transport(t)) => {
@@ -236,15 +251,8 @@ fn fetch_remote(
         };
         match request(ua).timeout(timeout).call() {
             Ok(resp) => {
-                let name = super::title::read(&resp);
-                let info = super::accounts::Usage::parse(resp.header("Subscription-Userinfo"));
-                if let Ok(body) = resp.into_string() {
-                    if is_clash_yaml(&body) && (candidate.is_none() || has_nodes(&body)) {
-                        return Ok((body, true, info, name));
-                    }
-                    if is_uri_subscription(&body) {
-                        return Ok((body, false, info, name));
-                    }
+                if let Ok(Some(data)) = Subscription::read(resp, candidate.is_some()) {
+                    return Ok(data);
                 }
             }
             Err(ureq::Error::Transport(t)) if candidate.is_none() => {
@@ -284,10 +292,10 @@ fn fallback_preserves_windows_device_headers() {
     let device = ("TEST-PC".into(), "Windows", "10.0".into(), "PC");
     let result = fetch_remote(&agent, &url, || Ok(Duration::from_secs(3)), device).unwrap();
     server.join().unwrap();
-    assert_eq!(result.0, "proxies: []");
-    assert!(result.1);
-    assert_eq!(result.3.as_deref(), Some("Home"));
-    assert_eq!(result.2, super::accounts::Usage::parse(Some("total=5; download=0; upload=0")));
+    assert_eq!(result.body, "proxies: []");
+    assert_eq!(result.format, Format::Clash);
+    assert_eq!(result.title.as_deref(), Some("Home"));
+    assert_eq!(result.usage, super::accounts::Usage::parse(Some("total=5; download=0; upload=0")));
 }
 
 #[test]
@@ -350,17 +358,19 @@ fn fallback_keeps_uri_and_metadata_on_unsupported_response_or_deadline() {
             (calls.get() <= attempts).then_some(Duration::from_secs(2)).ok_or_else(|| "deadline".into())
         }, ("test".into(), "Windows", "10".into(), "PC")).unwrap();
         server.join().unwrap();
-        assert_eq!(result.0, "vless://test@example.invalid:443");
-        assert!(!result.1);
-        assert_eq!(result.2, super::accounts::Usage::parse(Some("total=10; download=0; upload=0")));
-        assert_eq!(result.3.as_deref(), Some("First"));
+        assert_eq!(result.body, "vless://test@example.invalid:443");
+        assert_eq!(result.format, Format::Uri);
+        assert_eq!(result.usage, super::accounts::Usage::parse(Some("total=10; download=0; upload=0")));
+        assert_eq!(result.title.as_deref(), Some("First"));
     }
 }
 
 #[test]
 fn clash_detection_checks_root_keys() {
-    assert!(is_clash_yaml("'proxies': []"));
-    assert!(is_clash_yaml(r#"{"proxy-providers":{"sub":{"type":"file"}}}"#));
-    assert!(!is_clash_yaml(r#"{"outbounds":[{"settings":{"proxies":[]}}]}"#));
-    assert!(!is_clash_yaml("proxies: invalid"));
+    assert!(!is_clash_yaml("proxies: []", true));
+    assert!(is_clash_yaml("proxies: [{name: A}]", true));
+    assert!(is_clash_yaml("'proxies': []", false));
+    assert!(is_clash_yaml(r#"{"proxy-providers":{"sub":{"type":"file"}}}"#, false));
+    assert!(!is_clash_yaml(r#"{"outbounds":[{"settings":{"proxies":[]}}]}"#, false));
+    assert!(!is_clash_yaml("proxies: invalid", false));
 }

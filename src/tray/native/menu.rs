@@ -301,23 +301,13 @@ fn build_settings(
 }
 
 pub(super) fn status_label(st: &TrayState) -> String {
-    if st.connecting {
-        return "Подключение…".into();
-    }
-    if let Some(error) = &st.process_error {
-        return error.clone();
-    }
-    if !st.running {
-        return "○ VPN выключен".into();
-    }
-    if !st.api_ok {
-        return "Нет связи с API ядра".into();
-    }
-    if st.tun_enabled == Some(false) {
-        return "TUN выключен".into();
-    }
-    if st.mode == "direct" {
-        return "Пауза · трафик идёт напрямую".into();
+    use super::Indicator;
+    match st.status() {
+        Indicator::Off => return "○ VPN выключен".into(),
+        Indicator::ApiUnavailable => return "Нет связи с API ядра".into(),
+        Indicator::Direct => return "Пауза · трафик идёт напрямую".into(),
+        Indicator::Active => {}
+        other => return st.status_text(&other).into(),
     }
     if st.server.is_empty() {
         return "Ядро запущено".into();

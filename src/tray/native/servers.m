@@ -297,6 +297,9 @@ void ml_servers_show(bool tweed,void (*callback)(int,int,const char *)){
     [picker.window makeFirstResponder:picker.search];
 }
 void ml_servers_close(void){ [picker.window close]; }
+void ml_servers_progress(const char *status){
+    picker.status.stringValue=[NSString stringWithUTF8String:status];
+}
 void ml_servers_update(const char *json){
     NSDictionary *data=[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:strlen(json)] options:0 error:nil];
     picker.updating=YES;

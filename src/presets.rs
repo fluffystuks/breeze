@@ -1,4 +1,3 @@
-use std::fs;
 use std::io;
 
 use crate::paths::{read_trimmed, write_utf8_file, Paths};
@@ -401,6 +400,40 @@ rules:
   - MATCH,PROXY
 "#;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Preset {
+    SmartRu,
+    SmartRuLite,
+    Custom,
+    Provider,
+}
+
+impl Preset {
+    pub const ALL: [Self; 4] = [Self::SmartRu, Self::SmartRuLite, Self::Custom, Self::Provider];
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.name() == name)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SmartRu => "smart-ru",
+            Self::SmartRuLite => "smart-ru-lite",
+            Self::Custom => "custom",
+            Self::Provider => "provider",
+        }
+    }
+
+    pub fn yaml(self) -> Option<&'static str> {
+        match self {
+            Self::SmartRu => Some(PRESET_SMART_RU_YAML),
+            Self::SmartRuLite => Some(PRESET_SMART_RU_LITE_YAML),
+            Self::Custom => Some(PRESET_CUSTOM_YAML),
+            Self::Provider => None,
+        }
+    }
+}
+
 pub fn get_preset(paths: &Paths) -> String {
     read_trimmed(&paths.preset_txt()).unwrap_or_else(|| "provider".to_string())
 }
@@ -429,13 +462,62 @@ pub fn get_mode(paths: &Paths) -> String {
     }
 }
 
-pub fn save_mode(paths: &Paths, mode: &str) -> io::Result<()> {
-    write_utf8_file(&paths.mode_txt(), &format!("{mode}\n"))
+pub fn set_mode(paths: &Paths, mode: &str) -> Result<bool, String> {
+    paths.ensure_cfg_dir().map_err(|e| e.to_string())?;
+    // Profile generation reads mode.txt under the same lock.
+    let _lock = crate::config::update_lock(paths)?;
+    let running = crate::system::managed_core_running(paths)
+        .map_err(|e| format!("Не удалось подтвердить ядро для смены режима: {e}"))?;
+    apply_mode(paths, mode, running, |method, path, body| {
+        crate::api::api_request(paths, method, path, body, 4).map(|_| ())
+    })?;
+    Ok(running)
 }
 
-pub fn cfg_has_group(paths: &Paths, group_name: &str) -> bool {
-    let Ok(content) = fs::read_to_string(paths.config_yaml()) else {
-        return false;
-    };
-    content.contains(&format!("name: {group_name}"))
+#[test]
+fn mode_change_respects_profile_update_lock() {
+    let dir = crate::paths::PrivateDir::new(&std::env::temp_dir()).unwrap();
+    let paths = Paths { cfg_dir: dir.0.clone(), mihomo_bin: dir.0.join("missing") };
+    let _update = crate::config::update_lock(&paths).unwrap();
+    assert!(set_mode(&paths, "direct").unwrap_err().contains("заблокировать обновление"));
+    assert!(!paths.mode_txt().exists());
+}
+
+fn apply_mode(
+    paths: &Paths,
+    mode: &str,
+    running: bool,
+    mut request: impl FnMut(&str, &str, Option<&serde_json::Value>) -> Result<(), String>,
+) -> Result<(), String> {
+    if running {
+        request("PATCH", "/configs", Some(&serde_json::json!({ "mode": mode })))
+            .map_err(|e| format!("Не удалось переключить режим через API: {e}"))?;
+        let _ = request("DELETE", "/connections", None);
+    }
+    write_utf8_file(&paths.mode_txt(), &format!("{mode}\n")).map_err(|e| {
+        if running {
+            format!("Режим переключён, но сохранить его не удалось: {e}")
+        } else {
+            format!("Не удалось сохранить режим: {e}")
+        }
+    })
+}
+
+#[test]
+fn mode_changes_only_after_successful_patch() {
+    let dir = crate::paths::PrivateDir::new(&std::env::temp_dir()).unwrap();
+    let paths = Paths { cfg_dir: dir.0.clone(), mihomo_bin: dir.0.join("missing") };
+    apply_mode(&paths, "global", false, |_, _, _| panic!()).unwrap();
+    assert!(apply_mode(&paths, "direct", true, |method, _, _| {
+        assert_eq!(method, "PATCH");
+        Err("offline".into())
+    }).is_err());
+    assert_eq!(get_mode(&paths), "global");
+    let mut calls = Vec::new();
+    apply_mode(&paths, "direct", true, |method, _, _| {
+        calls.push(method.to_owned());
+        Ok(())
+    }).unwrap();
+    assert_eq!(calls, ["PATCH", "DELETE"]);
+    assert_eq!(get_mode(&paths), "direct");
 }

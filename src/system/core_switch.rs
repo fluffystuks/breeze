@@ -5,6 +5,8 @@ mod startup;
 pub(crate) use startup::{internet_ready, set_mac as set_mac_autostart};
 use startup::Startup;
 mod validation;
+#[cfg(any(windows, test))]
+mod windows_process;
 
 pub(crate) use reload::{check_provider_session, update_profile};
 use validation::prepare;

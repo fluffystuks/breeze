@@ -3,11 +3,31 @@ use std::fs;
 use std::net::Ipv4Addr;
 use std::process::Command;
 
-use crate::api::reload_mihomo;
-use crate::config::update_cfg;
-use crate::paths::{write_utf8_file, Paths};
-use crate::presets::cfg_has_group;
-use crate::system::{is_mihomo_running, mihomo_ram_mb};
+use crate::config::{apply_rules, read_rules, update_and_reload};
+use crate::paths::{write_utf8_file, Paths, PrivateDir};
+
+fn rule_group(paths: &Paths, action: &str) -> &'static str {
+    #[derive(serde::Deserialize)]
+    struct Group { name: String }
+    #[derive(serde::Deserialize)]
+    struct Profile {
+        #[serde(rename = "proxy-groups")]
+        groups: Vec<Group>,
+    }
+    let profile = fs::read_to_string(paths.config_yaml()).ok()
+        .and_then(|yaml| serde_yaml_ng::from_str::<Profile>(&yaml).ok());
+    let has = |name: &str| profile.as_ref().is_some_and(|p| p.groups.iter().any(|g| g.name == name));
+    let group = crate::api::group_alias(action);
+    if let Some(name) = group.filter(|name| has(name)) {
+        name
+    } else if action == "torrent" {
+        "DIRECT"
+    } else if has("Зарубежные сайты") {
+        "Зарубежные сайты"
+    } else {
+        "PROXY"
+    }
+}
 
 const RAW_RULE_PREFIXES: &[&str] = &[
     "DOMAIN,",
@@ -52,58 +72,12 @@ pub fn resolve_rule(paths: &Paths, arg1: &str, arg2: Option<&str>) -> Option<Str
     }
 
     let arg2 = arg2.unwrap();
-    let main_group = if cfg_has_group(paths, "Зарубежные сайты") {
-        "Зарубежные сайты"
-    } else {
-        "PROXY"
-    };
-
-    let target = match arg1.to_lowercase().as_str() {
+    let action = arg1.to_lowercase();
+    let target = match action.as_str() {
         "direct" | "dir" | "ru" => "DIRECT",
-        "vpn" | "proxy" => main_group,
         "block" | "reject" | "ads" => "REJECT",
-        "youtube" | "yt" => {
-            if cfg_has_group(paths, "📺 YouTube") {
-                "📺 YouTube"
-            } else {
-                main_group
-            }
-        }
-        "discord" | "ds" => {
-            if cfg_has_group(paths, "Discord") {
-                "Discord"
-            } else {
-                main_group
-            }
-        }
-        "telegram" | "tg" => {
-            if cfg_has_group(paths, "Telegram") {
-                "Telegram"
-            } else {
-                main_group
-            }
-        }
-        "ai" => {
-            if cfg_has_group(paths, "AI") {
-                "AI"
-            } else {
-                main_group
-            }
-        }
-        "games" | "game" => {
-            if cfg_has_group(paths, "🎮 Игры") {
-                "🎮 Игры"
-            } else {
-                main_group
-            }
-        }
-        "torrent" => {
-            if cfg_has_group(paths, "🧲 Торрент") {
-                "🧲 Торрент"
-            } else {
-                "DIRECT"
-            }
-        }
+        "vpn" | "proxy" | "youtube" | "yt" | "discord" | "ds" | "telegram" | "tg"
+        | "ai" | "games" | "game" | "torrent" => rule_group(paths, &action),
         _ => {
             if arg1.contains(',') || arg1.contains(';') || arg1.contains('#') {
                 return None;
@@ -220,37 +194,23 @@ pub fn cmd_rule(paths: &Paths, args: &[String]) -> i32 {
                 return 1;
             };
 
-            let old_content = fs::read_to_string(&rf).ok();
-            let mut new_content = old_content.clone().unwrap_or_default();
+            let before = match read_rules(paths) {
+                Ok(content) => content.unwrap_or_default(),
+                Err(e) => { eprintln!("{e}"); return 1; }
+            };
+            let mut new_content = before.clone();
             if !new_content.is_empty() && !new_content.ends_with('\n') {
                 new_content.push('\n');
             }
             new_content.push_str(&resolved);
             new_content.push('\n');
 
-            if let Err(e) = write_utf8_file(&rf, &new_content) {
-                eprintln!("Ошибка записи {}: {e}", rf.display());
-                return 1;
-            }
-
             println!("Проверяю правило: {resolved}");
-            if let Err(e) = update_cfg(paths, None, None, None) {
+            if let Err(e) = apply_rules(paths, &before, &new_content) {
                 eprintln!("{e}");
-                match old_content {
-                    Some(old) => {
-                        let _ = write_utf8_file(&rf, &old);
-                    }
-                    None => {
-                        let _ = fs::remove_file(&rf);
-                    }
-                }
-                eprintln!("Правило откачено из {}", rf.display());
                 return 1;
             }
             println!("Правило добавлено: {resolved}");
-            if is_mihomo_running() && !reload_mihomo(paths, mihomo_ram_mb()) {
-                return 1;
-            }
             0
         }
         "rm" | "remove" | "del" => {
@@ -286,66 +246,49 @@ pub fn cmd_rule(paths: &Paths, args: &[String]) -> i32 {
             } else {
                 format!("{}\n", filtered.join("\n"))
             };
-            if let Err(e) = write_utf8_file(&rf, &out) {
-                eprintln!("Ошибка записи {}: {e}", rf.display());
-                return 1;
-            }
-            if let Err(e) = update_cfg(paths, None, None, None) {
+            if let Err(e) = apply_rules(paths, &content, &out) {
                 eprintln!("{e}");
-                if let Err(restore) = write_utf8_file(&rf, &content) {
-                    eprintln!("Не удалось вернуть прежние правила: {restore}");
-                }
                 return 1;
             }
             println!("Правило удалено");
-            if is_mihomo_running() && !reload_mihomo(paths, mihomo_ram_mb()) {
-                return 1;
-            }
             0
         }
         "edit" => {
-            let _ = paths.ensure_cfg_dir();
-            let before = fs::read_to_string(&rf).ok();
-            if before.is_none() && !rf.exists() {
-                let _ = write_utf8_file(&rf, "");
+            let before = match read_rules(paths) {
+                Ok(content) => content.unwrap_or_default(),
+                Err(e) => { eprintln!("{e}"); return 1; }
+            };
+            let dir = match PrivateDir::new(&env::temp_dir()) {
+                Ok(dir) => dir,
+                Err(e) => { eprintln!("{e}"); return 1; }
+            };
+            let draft = dir.0.join("custom-rules.txt");
+            if let Err(e) = write_utf8_file(&draft, &before) {
+                eprintln!("{e}");
+                return 1;
             }
             #[cfg(target_os = "windows")]
             let editor = env::var("EDITOR").unwrap_or_else(|_| "notepad.exe".to_string());
             #[cfg(not(target_os = "windows"))]
             let editor = env::var("EDITOR").unwrap_or_else(|_| "nano".to_string());
 
-            let _ = Command::new(&editor).arg(&rf).status();
-            let after = fs::read_to_string(&rf).ok();
+            if !Command::new(&editor).arg(&draft).status().is_ok_and(|s| s.success()) {
+                eprintln!("Не удалось завершить редактирование правил");
+                return 1;
+            }
+            let Ok(after) = fs::read_to_string(&draft) else {
+                eprintln!("Не удалось прочитать изменения правил");
+                return 1;
+            };
             if before != after {
-                println!("Применяю изменения из {}...", rf.display());
-                if let Err(e) = update_cfg(paths, None, None, None) {
+                if let Err(e) = apply_rules(paths, &before, &after) {
                     eprintln!("{e}");
-                    let restore = match before {
-                        Some(old) => write_utf8_file(&rf, &old),
-                        None if rf.exists() => fs::remove_file(&rf),
-                        None => Ok(()),
-                    };
-                    if let Err(restore) = restore {
-                        eprintln!("Не удалось вернуть прежние правила: {restore}");
-                    }
-                    return 1;
-                }
-                if is_mihomo_running() && !reload_mihomo(paths, mihomo_ram_mb()) {
                     return 1;
                 }
             }
             0
         }
-        "apply" => {
-            if let Err(e) = update_cfg(paths, None, None, None) {
-                eprintln!("{e}");
-                return 1;
-            }
-            if is_mihomo_running() && !reload_mihomo(paths, mihomo_ram_mb()) {
-                return 1;
-            }
-            0
-        }
+        "apply" => update_and_reload(paths, None, None),
         "list" => {
             let Ok(content) = fs::read_to_string(&rf) else {
                 println!("Кастомных правил пока нет ({})", rf.display());
@@ -378,6 +321,16 @@ mod tests {
             cfg_dir: PathBuf::from("/nonexistent-mihomo-test"),
             mihomo_bin: PathBuf::from("mihomo"),
         }
+    }
+
+    #[test]
+    fn rule_groups_match_only_exact_group_names() {
+        let home = PrivateDir::new(&env::temp_dir()).unwrap();
+        let paths = Paths { cfg_dir: home.0.clone(), ..dummy_paths() };
+        fs::write(paths.config_yaml(), "proxies: [{name: AI}]\nproxy-groups: [{name: AI Backup}, {name: 'Discord'}, {name: 'Зарубежные сайты'}]").unwrap();
+        assert_eq!(rule_group(&paths, "ai"), "Зарубежные сайты");
+        assert_eq!(rule_group(&paths, "ds"), "Discord");
+        assert_eq!(rule_group(&paths, "torrent"), "DIRECT");
     }
 
     #[test]

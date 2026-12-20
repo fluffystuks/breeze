@@ -18,6 +18,11 @@ enum AutoUpdate {
     Status,
 }
 
+pub(crate) fn update_hours(value: &str) -> Option<u64> {
+    value.parse::<u64>().ok()
+        .filter(|hours| value.bytes().all(|b| b.is_ascii_digit()) && (1..=MAX_HOURS).contains(hours))
+}
+
 fn parse_autoupdate(args: &[String]) -> Result<AutoUpdate, String> {
     let value = match args {
         [] => return Ok(AutoUpdate::Status),
@@ -28,8 +33,7 @@ fn parse_autoupdate(args: &[String]) -> Result<AutoUpdate, String> {
         [value] => value,
         _ => return Err("Использование: vpn autoupdate [on [часы]|часы|off|status]".into()),
     };
-    value.parse::<u64>().ok()
-        .filter(|hours| value.bytes().all(|b| b.is_ascii_digit()) && (1..=MAX_HOURS).contains(hours))
+    update_hours(value)
         .map(AutoUpdate::On)
         .ok_or_else(|| format!("Интервал автообновления должен быть целым числом от 1 до {MAX_HOURS} часов"))
 }

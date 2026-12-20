@@ -1,5 +1,5 @@
 use super::reload::{
-    check_provider_update, refresh_subscription, reload_rules, replace_subscription,
+    refresh_subscription, reload_rules, replace_subscription,
     profile_update, Update,
 };
 use super::*;
@@ -171,12 +171,17 @@ fn repeat_handover_with_nonwritable_runtime_files() {
 fn choose_profile_update_for_running_meowz() {
     let config = "mode: rule\nrules: ['MATCH,choice']".to_owned();
     let blocked = config.replace("MATCH,choice", "MATCH,REJECT");
-    assert_eq!(profile_update(&config, &blocked, || false), Ok(Update::Rules));
-    assert_eq!(profile_update(&config, &blocked, || true), Ok(Update::Restart));
-    assert_eq!(profile_update(&config, &config, || true), Ok(Update::Unchanged));
+    let (_dir, paths) = fixture();
+    let source = paths.sub_txt();
+    fs::write(&source, "old").unwrap();
+    let new = Some((source.as_path(), "new"));
+    assert_eq!(profile_update(&config, &blocked, None), Ok(Update::Rules));
+    assert_eq!(profile_update(&config, &blocked, Some((&source, "old"))), Ok(Update::Rules));
+    assert_eq!(profile_update(&config, &blocked, new), Ok(Update::Restart));
+    assert_eq!(profile_update(&config, &config, None), Ok(Update::Unchanged));
     let changed = config.replace("mode: rule", "mode: direct");
-    assert_eq!(profile_update(&config, &changed, || false), Ok(Update::Restart));
-    assert!(profile_update(&config, "rules: invalid", || true).is_err());
+    assert_eq!(profile_update(&config, &changed, None), Ok(Update::Restart));
+    assert!(profile_update(&config, "rules: invalid", new).is_err());
 }
 
 #[test]
@@ -502,11 +507,14 @@ fn validator_rejects_lost_group_even_on_zero_exit() {
 fn provider_update_keeps_configuration_and_rolls_back_on_failure() {
     let (_dir, paths) = fixture();
     let yaml = "proxy-providers: {sub: {type: file, path: ./sub.txt}}\nrules: [MATCH]";
-    assert!(check_provider_update(yaml, yaml).is_ok());
-    assert!(check_provider_update(yaml, &yaml.replace("MATCH", "REJECT")).is_err());
-    assert!(check_provider_update("{}", "{}").is_err());
-
     let sub = paths.sub_txt();
+    let desired = Some((sub.as_path(), "new"));
+    assert_eq!(profile_update(yaml, yaml, desired), Ok(Update::Unchanged));
+    assert_eq!(profile_update(yaml, &yaml.replace("MATCH", "REJECT"), desired), Ok(Update::Restart));
+    for invalid in [yaml.replace("file", "http"), yaml.replace("./sub.txt", "../sub.txt"), "rules: []".into()] {
+        assert!(profile_update(&invalid, &invalid, desired).is_err());
+    }
+
     for fail_refresh in [true, false] {
         fs::write(&sub, "old").unwrap();
         let mut received = Vec::new();

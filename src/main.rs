@@ -14,17 +14,15 @@ use std::env;
 use std::io::{self, Write};
 use std::process;
 
-use serde_json::json;
-
-use crate::api::{api_get, api_request, cmd_ping, cmd_trace, cmd_use};
+use crate::api::{api_get, cmd_ping, cmd_trace, cmd_use};
 use crate::completions::cmd_completions;
 use crate::config::update_and_reload;
 use crate::paths::{Paths, VERSION};
-use crate::presets::{get_preset, save_mode, save_preset};
+use crate::presets::{get_preset, set_mode, save_preset, Preset};
 use crate::rules::cmd_rule;
 use crate::system::{
     cmd_autostart, cmd_autoupdate, cmd_doctor, cmd_off, cmd_on, cmd_restart, cmd_status, cmd_tray,
-    cmd_uninstall, cmd_update_check, cmd_upgrade, managed_core_running, open_web_ui, show_help,
+    cmd_uninstall, cmd_update_check, cmd_upgrade, open_web_ui, show_help,
 };
 
 fn main() {
@@ -116,7 +114,7 @@ fn main() {
                 println!("Переключить: vpn preset <имя>");
                 0
             }
-            Some(p @ ("smart-ru" | "smart-ru-lite" | "custom" | "provider")) => {
+            Some(p) if Preset::parse(p).is_some() => {
                 let rc = if paths.subscription_url().exists() {
                     update_and_reload(&paths, None, Some(p))
                 } else {
@@ -148,36 +146,13 @@ fn main() {
                 0
             }
             Some(m @ ("rule" | "global" | "direct")) => {
-                let running = match managed_core_running(&paths) {
-                    Ok(running) => running,
+                match set_mode(&paths, m) {
+                    Ok(true) => println!("Режим переключён на: {m}"),
+                    Ok(false) => println!("Режим сохранён: {m} (применится при запуске)"),
                     Err(e) => {
-                        eprintln!("Не удалось подтвердить ядро для смены режима: {e}");
+                        eprintln!("{e}");
                         process::exit(1);
                     }
-                };
-                if running {
-                    if let Err(e) = api_request(
-                        &paths,
-                        "PATCH",
-                        "/configs",
-                        Some(&json!({ "mode": m })),
-                        4,
-                    ) {
-                        eprintln!("Не удалось переключить режим через API: {e}");
-                        process::exit(1);
-                    }
-                    let _ = api_request(&paths, "DELETE", "/connections", None, 4);
-                    if let Err(e) = save_mode(&paths, m) {
-                        eprintln!("Режим переключён, но сохранить его не удалось: {e}");
-                        process::exit(1);
-                    }
-                    println!("Режим переключён на: {m}");
-                } else {
-                    if let Err(e) = save_mode(&paths, m) {
-                        eprintln!("Не удалось сохранить режим: {e}");
-                        process::exit(1);
-                    }
-                    println!("Режим сохранён: {m} (применится при запуске)");
                 }
                 0
             }

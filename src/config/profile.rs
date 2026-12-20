@@ -1,4 +1,4 @@
-use crate::presets::{PRESET_CUSTOM_YAML, PRESET_SMART_RU_LITE_YAML, PRESET_SMART_RU_YAML};
+use crate::presets::{Preset, PRESET_SMART_RU_YAML};
 
 const PRESET_DNS_YAML: &str = r#"dns:
   enable: true
@@ -83,13 +83,8 @@ proxy-providers:
       lazy: true
 "#
     );
-    if preset == "custom" {
-        out.push_str(PRESET_CUSTOM_YAML);
-    } else if preset == "smart-ru-lite" {
-        out.push_str(PRESET_SMART_RU_LITE_YAML);
-    } else {
-        out.push_str(PRESET_SMART_RU_YAML);
-    }
+    // URI subscriptions carry no provider rules. Keep the existing smart-ru fallback.
+    out.push_str(Preset::parse(preset).and_then(Preset::yaml).unwrap_or(PRESET_SMART_RU_YAML));
     out
 }
 
@@ -164,7 +159,8 @@ pub fn transform_clash_yaml(
     let mut doc: Value = serde_yaml_ng::from_str(&norm).map_err(invalid)?;
     doc.apply_merge().map_err(invalid)?;
     let root = doc.as_mapping_mut().ok_or("Ожидается YAML-словарь")?;
-    let strip_sections = preset != "provider";
+    let preset = Preset::parse(preset);
+    let strip_sections = preset != Some(Preset::Provider);
 
     // Only import outbound settings. Never inherit listeners, controller, UI or routes.
     root.retain(|key, _| match key.as_str() {
@@ -223,55 +219,56 @@ pub fn transform_clash_yaml(
     if strip_sections {
         out.push_str(PRESET_DNS_YAML);
     }
-    if preset == "smart-ru" {
-        out.push_str(PRESET_SMART_RU_YAML);
-    } else if preset == "smart-ru-lite" {
-        out.push_str(PRESET_SMART_RU_LITE_YAML);
-    } else if preset == "custom" {
-        out.push_str(PRESET_CUSTOM_YAML);
+    if let Some(yaml) = preset.and_then(Preset::yaml) {
+        out.push_str(yaml);
     }
 
     Ok(out)
 }
 
-pub fn inject_custom_rules(yaml: &str, custom_rules_text: &str) -> String {
-    let custom_lines: Vec<String> = custom_rules_text
-        .lines()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(|l| {
-            if l.starts_with("- ") {
-                format!("  {l}")
-            } else {
-                format!("  - {l}")
-            }
-        })
-        .collect();
+const WINDOWS_LOOPBACK: &str = "DOMAIN-SUFFIX,localhost,DIRECT
+IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+IP-CIDR6,::1/128,DIRECT,no-resolve";
 
-    if custom_lines.is_empty() {
-        return yaml.to_string();
+pub(super) fn inject_custom_rules(mut yaml: String, custom: &str, windows: bool) -> String {
+    let extra = if windows { WINDOWS_LOOPBACK } else { "" };
+    let mut insertion = String::new();
+    for line in custom.lines().chain(extra.lines()).map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        insertion.push_str("  ");
+        if !line.starts_with("- ") {
+            insertion.push_str("- ");
+        }
+        insertion.push_str(line);
+        insertion.push('\n');
     }
-
-    let mut out = String::with_capacity(yaml.len() + custom_rules_text.len() + 64);
-    let mut injected = false;
-    for line in yaml.lines() {
-        out.push_str(line);
-        out.push('\n');
-        if !injected && line.starts_with("rules:") {
-            for r in &custom_lines {
-                out.push_str(r);
-                out.push('\n');
+    if insertion.is_empty() {
+        return yaml;
+    }
+    let mut offset = 0;
+    for line in yaml.split_inclusive('\n') {
+        offset += line.len();
+        if line.starts_with("rules:") {
+            if !line.ends_with('\n') {
+                insertion.insert(0, '\n');
             }
-            injected = true;
+            yaml.insert_str(offset, &insertion);
+            break;
         }
     }
-    out
+    yaml
 }
 
-fn windows_loopback(yaml: &str) -> String {
-    inject_custom_rules(yaml, "DOMAIN-SUFFIX,localhost,DIRECT
-IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
-IP-CIDR6,::1/128,DIRECT,no-resolve")
+#[test]
+fn user_rules_precede_windows_loopback() {
+    let yaml = "rules:\n  - MATCH,PROXY\n".to_owned();
+    let result = inject_custom_rules(yaml, "# note\n- DOMAIN,test.example,DIRECT", true);
+    let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&result).unwrap();
+    assert_eq!(doc["rules"][0], "DOMAIN,test.example,DIRECT");
+    assert_eq!(doc["rules"][1], "DOMAIN-SUFFIX,localhost,DIRECT");
+    assert_eq!(doc["rules"][4], "MATCH,PROXY");
 }
 
 #[test]
@@ -284,7 +281,7 @@ fn windows_callbacks_precede_preset_rules() {
                 "rule", "test", preset,
             ).unwrap(),
         ] {
-            let yaml = windows_loopback(&profile);
+            let yaml = inject_custom_rules(profile, "", true);
             let cfg: serde_yaml_ng::Value = serde_yaml_ng::from_str(&yaml).unwrap();
             assert_eq!(cfg["rules"][0], "DOMAIN-SUFFIX,localhost,DIRECT");
             assert_eq!(cfg["rules"][1], "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve");
@@ -311,11 +308,7 @@ pub(super) fn build_profile(
         Some(raw) => transform_clash_yaml(raw, mode, secret, preset)?,
         None => build_v2ray_config(mode, secret, preset),
     };
-    let yaml = if cfg!(windows) { windows_loopback(&yaml) } else { yaml };
-    Ok(match custom_rules {
-        Some(rules) => inject_custom_rules(&yaml, rules),
-        None => yaml,
-    })
+    Ok(inject_custom_rules(yaml, custom_rules.unwrap_or_default(), cfg!(windows)))
 }
 
 #[cfg(test)]
@@ -332,6 +325,18 @@ mod tests {
         assert!(out.contains("log-level: error"));
         assert!(out.contains("DOMAIN-SUFFIX,ru,DIRECT"));
         assert!(out.contains("tun:\n  enable: true\n  auto-route: true"));
+    }
+
+    #[test]
+    fn provider_preserves_clash_rules_and_uses_smart_ru_for_uri() {
+        let raw = "proxies: []\nrules:\n  - MATCH,REJECT\n";
+        let clash = build_profile(Some(raw), "rule", "test", "provider", None).unwrap();
+        assert!(clash.contains("MATCH,REJECT"));
+        assert!(!clash.contains("MATCH,Зарубежные сайты"));
+        let uri = |name| build_profile(None, "rule", "test", name, None).unwrap();
+        assert_eq!(uri("provider"), uri("smart-ru"));
+        assert_eq!(uri("unknown"), uri("smart-ru"));
+        assert_eq!(Preset::parse("unknown"), None);
     }
 
     #[test]
@@ -382,7 +387,7 @@ rules: [MATCH]
     fn test_inject_custom_rules() {
         let yaml = "rules:\n  - MATCH,PROXY\n";
         let custom = "# comment\nDOMAIN-SUFFIX,sberbank.ru,DIRECT\n- IP-CIDR,1.2.3.4/32,PROXY,no-resolve\n";
-        let out = inject_custom_rules(yaml, custom);
+        let out = inject_custom_rules(yaml.into(), custom, false);
         assert!(out.contains("rules:\n  - DOMAIN-SUFFIX,sberbank.ru,DIRECT\n  - IP-CIDR,1.2.3.4/32,PROXY,no-resolve\n  - MATCH,PROXY"));
     }
 }
