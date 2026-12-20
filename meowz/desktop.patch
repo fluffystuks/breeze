@@ -833,6 +833,80 @@ index ae00c0608772a2578e4b9150de8309aa649fb4c4..42654883368f65f6fc0ac53c46e089d7
      // A vision node whose configured mux pool is `only-tcp` has no
      // accepted wire shape — the pool declines UDP, the transient
      // session is skipped (a configured pool wins), and strict servers
+diff --git a/crates/meowz-tunnel/src/rule_ir.rs b/crates/meowz-tunnel/src/rule_ir.rs
+index a983957b07a9e75e177f752fdaddcc2b5819735c..3ee87ae9d692566d4e2b6de97f2f8916e8119eac 100644
+--- a/crates/meowz-tunnel/src/rule_ir.rs
++++ b/crates/meowz-tunnel/src/rule_ir.rs
+@@ -808,6 +808,18 @@ impl CompiledRuleSet {
+         rules: &'a [Box<dyn Rule>],
+         probe: &dyn TargetProbe,
+         gate: DemandGate,
++    ) -> LazyMatchOutcome<'a> {
++        self.match_rules_lazy_from(metadata, rules, probe, gate, None)
++    }
++
++    /// With a cursor, the caller commits each scanned prefix exactly once.
++    pub(crate) fn match_rules_lazy_from<'a>(
++        &'a self,
++        metadata: &Metadata,
++        rules: &'a [Box<dyn Rule>],
++        probe: &dyn TargetProbe,
++        gate: DemandGate,
++        resume: Option<usize>,
+     ) -> LazyMatchOutcome<'a> {
+         debug_assert_eq!(
+             self.source_rule_count,
+@@ -815,6 +827,13 @@ impl CompiledRuleSet {
+             "CompiledRuleSet must be evaluated with the rule slice it was built from",
+         );
+ 
++        // The standalone API may replay the whole table. A tunnel scan
++        // resumes at the demanding rule and never revisits skipped targets.
++        let start = match resume {
++            None | Some(0) => 0,
++            Some(index) => self.slots.partition_point(|slot| slot.rule_index() < index),
++        };
++
+         // Dead-target matches are buffered, not warned: a `NeedsEnrichment`
+         // outcome means the caller re-runs `match_rules`, which re-fires the
+         // same skips deterministically — emitting here too would warn twice
+@@ -829,7 +848,7 @@ impl CompiledRuleSet {
+             'scan: {
+                 if self.execution_plan == ExecutionPlan::LinearScan {
+                     break 'scan match self.scan_range_ctl::<true, true>(
+-                        0..self.slots.len(),
++                        start..self.slots.len(),
+                         &input,
+                         rules,
+                         &helper,
+@@ -852,6 +871,9 @@ impl CompiledRuleSet {
+                     self.domain_index.search(input.host)
+                 };
+                 let (scan_end, hit_slot) = match trie_hit {
++                    // An earlier trie hit already passed or had no target.
++                    // Evaluate later domain slots individually in the tail.
++                    Some(rule_idx) if rule_idx < resume.unwrap_or(0) => (start, None),
+                     Some(rule_idx) => {
+                         let pos = self.slots.partition_point(|s| s.rule_index() < rule_idx);
+                         let slot = self
+@@ -864,7 +886,7 @@ impl CompiledRuleSet {
+                 };
+ 
+                 match self.scan_range_ctl::<true, false>(
+-                    0..scan_end,
++                    start..scan_end,
+                     &input,
+                     rules,
+                     &helper,
+@@ -923,7 +945,7 @@ impl CompiledRuleSet {
+             }
+         };
+ 
+-        if !matches!(outcome, LazyMatchOutcome::NeedsEnrichment { .. }) {
++        if resume.is_some() || !matches!(outcome, LazyMatchOutcome::NeedsEnrichment { .. }) {
+             for m in &skipped {
+                 warn_missing_target(m);
+             }
 diff --git a/crates/meowz-tunnel/src/statistics.rs b/crates/meowz-tunnel/src/statistics.rs
 index 5013d2349477e693a8a877a9e5a9dbd04b4f17d0..02719265971c7858878739f5204f73e35ac29ca8 100644
 --- a/crates/meowz-tunnel/src/statistics.rs
@@ -863,7 +937,7 @@ index a5d8175c4a62f5a59dc52d09d5c15ef47c18c16b..1a3233d9908a159e82cc030571d4c842
      let mut next = if adapter.balances_adaptively() {
          None
 diff --git a/crates/meowz-tunnel/src/tunnel.rs b/crates/meowz-tunnel/src/tunnel.rs
-index 6a10fdc15ac0f00dd1f97849fd8e112de4f8ddb9..1c8d13eaf3cb260fba58365e5fb5788caf4ba741 100644
+index 6a10fdc15ac0f00dd1f97849fd8e112de4f8ddb9..93eede69124133a3ab8c6472956188b674843468 100644
 --- a/crates/meowz-tunnel/src/tunnel.rs
 +++ b/crates/meowz-tunnel/src/tunnel.rs
 @@ -592,7 +592,10 @@ impl TunnelInner {
@@ -878,7 +952,50 @@ index 6a10fdc15ac0f00dd1f97849fd8e112de4f8ddb9..1c8d13eaf3cb260fba58365e5fb5788c
              if let Some(host) = resolver.reverse_lookup(ip).filter(|h| is_valid_host(h)) {
                  conn_note!(Dns, "{ip} was resolved earlier for {host}; using that name");
                  metadata.host = host;
-@@ -2435,6 +2438,37 @@ impl Tunnel {
+@@ -1149,10 +1152,8 @@ impl TunnelInner {
+     /// The rule-table scan both dispatch paths share: a demand-stop pass,
+     /// materialize the *reached* slot's own demands (`dst_ip` into
+     /// `metadata` when `allow_ip`, the owning process into a match-only
+-    /// working copy), then re-scan — until the scan matches, misses, or no
+-    /// gated demand remains. Dead-target warnings fire exactly once: only
+-    /// a terminal pass emits them (an earlier pass's skips are
+-    /// re-buffered, not lost).
++    /// working copy), then retry the demanding rule. Earlier no-resolve
++    /// rules must not see an IP obtained by a later rule.
+     ///
+     /// `find-process-mode` plugs in here: `always` already filled
+     /// `metadata` pre-dispatch so process demand is never actionable;
+@@ -1179,6 +1180,7 @@ impl TunnelInner {
+         // copy so the scan sees it without a second OS walk.
+         let mut enriched = stored_process_clone(metadata);
+         let rematch = std::cell::Cell::new(None);
++        let mut cursor = 0;
+         loop {
+             let input = enriched.as_ref().unwrap_or(&*metadata);
+             let gate = DemandGate {
+@@ -1189,11 +1191,12 @@ impl TunnelInner {
+             // Bind the outcome first: the probe's `&Cell` would otherwise
+             // live as a match scrutinee temporary across the enrichment
+             // awaits below, and `&Cell` is not `Send`.
+-            let outcome = scan.compiled.match_rules_lazy(
++            let outcome = scan.compiled.match_rules_lazy_from(
+                 input,
+                 scan.rules,
+                 &Self::target_probe(route, input, scan.stats, scan.fail_closed_udp, &rematch),
+                 gate,
++                Some(cursor),
+             );
+             match outcome {
+                 LazyMatchOutcome::Matched(m) => return (Some(m), rematch.take()),
+@@ -1203,6 +1206,7 @@ impl TunnelInner {
+                     needs_process,
+                     blocked_rule,
+                 } => {
++                    cursor = blocked_rule;
+                     if let Some(rule) = scan.rules.get(blocked_rule) {
+                         let needs = match (needs_ip, needs_process) {
+                             (true, true) => "the destination IP and the owning process",
+@@ -2435,6 +2439,37 @@ impl Tunnel {
              .filter(|(_, adapter)| adapter.adapter_type() == meowz_common::AdapterType::Dns)
              .map(|(name, _)| name.clone())
              .collect();
@@ -916,7 +1033,7 @@ index 6a10fdc15ac0f00dd1f97849fd8e112de4f8ddb9..1c8d13eaf3cb260fba58365e5fb5788c
          let route = Arc::new(RouteTable::new(
              proxies,
              rules,
-@@ -2445,13 +2479,7 @@ impl Tunnel {
+@@ -2445,13 +2480,7 @@ impl Tunnel {
          let _publication = meowz_common::route_check::publishing();
          let mut generation = self.inner.tcp_generation.write();
          *generation = generation.checked_add(1).expect("TCP generation exhausted");
@@ -931,6 +1048,51 @@ index 6a10fdc15ac0f00dd1f97849fd8e112de4f8ddb9..1c8d13eaf3cb260fba58365e5fb5788c
          let old = self.install_routing(route);
          if let Some(mode) = mode {
              self.set_mode(mode);
+@@ -4183,6 +4212,44 @@ mod tests {
+         );
+     }
+ 
++    #[tokio::test]
++    async fn lazy_dns_does_not_revisit_earlier_no_resolve_rules() {
++        use meowz_dns::HostEntry;
++        use meowz_rules::final_rule::FinalRule;
++        use meowz_rules::ipcidr::IpCidrRule;
++
++        let ip = "192.0.2.7".parse::<std::net::IpAddr>().unwrap();
++        let mut hosts: DomainTrie<HostEntry> = DomainTrie::new();
++        hosts.insert("split.test", vec![ip].into());
++        let resolver = Resolver::new(vec![], vec![], DnsMode::Normal, hosts, true, true);
++        let tunnel = Tunnel::new(Arc::new(resolver));
++        let proxies = meowz_config::rebuild_from_raw(&Default::default())
++            .unwrap()
++            .proxies;
++        tunnel.update_routing(
++            proxies,
++            vec![
++                Box::new(IpCidrRule::new("192.0.2.0/24", "REJECT", false, true).unwrap()),
++                Box::new(IpCidrRule::new("192.0.2.7/32", "DIRECT", false, false).unwrap()),
++                Box::new(FinalRule::new("REJECT")),
++            ],
++            Default::default(),
++            Default::default(),
++        );
++        let mut meta = Metadata {
++            host: "split.test".into(),
++            dst_port: 443,
++            network: Network::Tcp,
++            ..Default::default()
++        };
++        let target = tunnel.inner().resolve_proxy_lazy(&mut meta).await.unwrap();
++        assert_eq!(meta.dst_ip, Some(ip));
++        assert_eq!(target.adapter.adapter_type(), AdapterType::Direct);
++        let route = tunnel.route_snapshot();
++        assert_eq!(route.rule_stats.view(0).hits, 0);
++        assert_eq!(route.rule_stats.view(1).hits, 1);
++    }
++
+     /// The probe's decision stays the committed route even when the
+     /// direct-nameserver fill it performs would change a later scan: an
+     /// `IP-CIDR,…,no-resolve` front slot sees no `dst_ip` at probe time,
 diff --git a/crates/meowz-tunnel/src/udp.rs b/crates/meowz-tunnel/src/udp.rs
 index c6b94a1e9efe71fdcc391df20c49048c787b19c9..4dbaf9eaf544f6e8353072a83475a9cc21620388 100644
 --- a/crates/meowz-tunnel/src/udp.rs

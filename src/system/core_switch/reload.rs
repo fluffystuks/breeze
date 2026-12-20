@@ -51,9 +51,7 @@ pub(crate) fn update_profile(
     let migrated = migrate_dashboard(&active)?;
     let active = migrated.as_deref().unwrap_or(&active);
     let source = home.join("sub.txt");
-    let action = profile_update(active, &candidate, || {
-        raw.is_some_and(|new| fs::read_to_string(&source).as_deref().ok() != Some(new))
-    })?;
+    let action = profile_update(active, &candidate, raw.map(|new| (source.as_path(), new)))?;
     let config = std::path::absolute(home.join("config.yaml")).map_err(|e| e.to_string())?;
     if service.running()? != Some(Core::MeowZ) {
         return Err(
@@ -91,15 +89,14 @@ pub(crate) fn update_profile(
     }
     let mut files = files;
     if migrated.is_some() {
-        files.push((config, candidate.clone()));
+        files.push((config, candidate));
     }
     let Some(raw) = raw else {
         return save_config(paths, files);
     };
-    check_provider_update(active, &candidate)?;
     refresh_subscription(
         &mut service,
-        &home.join("sub.txt"),
+        &source,
         raw,
         || api_request(paths, "PUT", "/providers/proxies/sub", None, 5).map(|_| ()),
         || save_config(paths, files),
@@ -205,7 +202,7 @@ fn migrate_dashboard(active: &str) -> Result<Option<String>> {
 fn migrate_only_dashboard() {
     let active = "external-ui: ui\nrules: [MATCH]\nmode: rule";
     let next = migrate_dashboard(active).unwrap().unwrap();
-    assert_eq!(profile_update(&next, &active.replace(": ui", ": ../ui"), || false), Ok(Update::Unchanged));
+    assert_eq!(profile_update(&next, &active.replace(": ui", ": ../ui"), None), Ok(Update::Unchanged));
     assert!(migrate_dashboard(&next).unwrap().is_none());
 }
 
@@ -219,7 +216,7 @@ pub(super) enum Update {
 pub(super) fn profile_update(
     active: &str,
     candidate: &str,
-    subscription_changed: impl FnOnce() -> bool,
+    subscription: Option<(&Path, &str)>,
 ) -> Result<Update> {
     let parse = |yaml: &str| {
         serde_yaml_ng::from_str::<serde_yaml_ng::Mapping>(yaml)
@@ -235,13 +232,22 @@ pub(super) fn profile_update(
     if before != after {
         return Ok(Update::Restart);
     }
-    Ok(if old_rules == new_rules {
-        Update::Unchanged
-    } else if subscription_changed() {
-        Update::Restart
-    } else {
-        Update::Rules
-    })
+    if old_rules != new_rules {
+        if let Some((source, new)) = subscription {
+            if fs::read_to_string(source).as_deref().ok() != Some(new) {
+                return Ok(Update::Restart);
+            }
+        }
+        return Ok(Update::Rules);
+    }
+    // Both mappings and rules match. Only a local file provider can refresh in place.
+    if subscription.is_some() {
+        let sub = after.get("proxy-providers").and_then(|providers| providers.get("sub"));
+        if !sub.is_some_and(|s| s["type"] == "file" && s["path"] == "./sub.txt") {
+            return Err("Отсутствует файловый провайдер sub".into());
+        }
+    }
+    Ok(Update::Unchanged)
 }
 
 pub(super) fn reload_rules(
@@ -281,25 +287,6 @@ pub(super) fn refresh_subscription(
         },
         commit,
     )
-}
-
-pub(super) fn check_provider_update(active: &str, candidate: &str) -> Result<()> {
-    let parse = |yaml: &str| {
-        serde_yaml_ng::from_str::<serde_yaml_ng::Value>(yaml)
-            .map_err(|_| "Некорректный профиль MeowZ".to_string())
-    };
-    let active = parse(active)?;
-    let candidate = parse(candidate)?;
-    if active != candidate {
-        return Err(
-            "Обновление меняет конфигурацию MeowZ. Полная перезагрузка пока недоступна".into(),
-        );
-    }
-    let sub = &candidate["proxy-providers"]["sub"];
-    if sub["type"] != "file" || sub["path"] != "./sub.txt" {
-        return Err("Отсутствует файловый провайдер sub".into());
-    }
-    Ok(())
 }
 
 pub(super) fn replace_subscription(

@@ -10,21 +10,24 @@ use std::{
     time::Duration,
 };
 
-const PRESETS: [(&str, &str); 4] = [
-    ("smart-ru", "Рекомендуемый"),
-    ("smart-ru-lite", "Облегчённый"),
-    ("custom", "Свои правила"),
-    ("provider", "Из подписки"),
-];
+use presets::Preset;
+
 const UNAVAILABLE: &str = "Нет ответа от API ядра";
 const FAILED: &str = "Проверьте подписку, правила и совместимость профиля";
 type Result<T> = std::result::Result<T, &'static str>;
 
 pub(super) fn routing(paths: &Paths, enabled: bool) -> Entry {
     let preset = presets::get_preset(paths);
-    let rows: Vec<_> = PRESETS
-        .iter()
-        .map(|&(name, description)| {
+    let rows: Vec<_> = Preset::ALL
+        .into_iter()
+        .map(|choice| {
+            let name = choice.name();
+            let description = match choice {
+                Preset::SmartRu => "Рекомендуемый",
+                Preset::SmartRuLite => "Облегчённый",
+                Preset::Custom => "Свои правила",
+                Preset::Provider => "Из подписки",
+            };
             check(
                 format!("tool:preset:{name}"),
                 format!("{name} · {description}"),
@@ -274,7 +277,7 @@ fn core_info(paths: &Paths) -> String {
 }
 
 pub(super) fn change(paths: &Paths, id: &str) -> Result<Option<&'static str>> {
-    if let Some(name) = id.strip_prefix("preset:").filter(|p| PRESETS.iter().any(|(name, _)| name == p)) {
+    if let Some(name) = id.strip_prefix("preset:").filter(|p| Preset::parse(p).is_some()) {
         let old = presets::get_preset(paths);
         if dialog(
             "confirm",

@@ -611,6 +611,15 @@ pub(super) fn close() {
         DestroyWindow(HANDLE.get());
     }
 }
+pub(super) fn progress(status: &str) {
+    let hwnd = HANDLE.get();
+    if !hwnd.is_null() {
+        unsafe {
+            SetWindowTextW(GetDlgItem(hwnd, 9), wide(status).as_ptr());
+        }
+    }
+}
+
 pub(super) fn update(view: &super::View) {
     unsafe {
         let hwnd = HANDLE.get();

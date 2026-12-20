@@ -383,6 +383,35 @@ fn install_meowz(paths: &Paths) -> i32 {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct MihomoRelease {
+    tag_name: String,
+    #[serde(default)]
+    assets: Vec<ReleaseAsset>,
+}
+
+#[derive(serde::Deserialize)]
+struct ReleaseAsset {
+    name: String,
+    browser_download_url: Option<String>,
+    digest: Option<String>,
+}
+
+impl MihomoRelease {
+    fn download(&self, name: &str) -> Result<(String, &str), String> {
+        let asset = self.assets.iter().find(|a| a.name == name)
+            .ok_or_else(|| format!("В релизе отсутствует {name}"))?;
+        let sha = asset.digest.as_deref()
+            .and_then(|d| d.strip_prefix("sha256:"))
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| format!("Нет SHA-256 для {name}"))?;
+        let url = asset.browser_download_url.clone().unwrap_or_else(|| {
+            format!("https://github.com/MetaCubeX/mihomo/releases/download/{}/{name}", self.tag_name.trim())
+        });
+        Ok((url, sha))
+    }
+}
+
 pub fn upgrade_core(paths: &Paths) -> i32 {
     #[cfg(windows)]
     if let Err(e) = super::core_switch::windows_backend::check_core_update(paths) {
@@ -409,7 +438,7 @@ pub fn upgrade_core(paths: &Paths) -> i32 {
             .timeout_read(Duration::from_secs(60))
             .build();
 
-        let rel: serde_json::Value = match agent
+        let rel: MihomoRelease = match agent
             .get("https://api.github.com/repos/MetaCubeX/mihomo/releases/latest")
             .set("User-Agent", "mihomo-lite")
             .call()
@@ -422,11 +451,7 @@ pub fn upgrade_core(paths: &Paths) -> i32 {
             }
         };
 
-        let tag = rel
-            .get("tag_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
+        let tag = rel.tag_name.trim();
         if tag.is_empty() {
             eprintln!("Не удалось определить тег релиза mihomo");
             return 1;
@@ -455,27 +480,14 @@ pub fn upgrade_core(paths: &Paths) -> i32 {
         #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
         let asset_name = format!("mihomo-windows-arm64-{tag}.zip");
 
-        let asset_obj = rel
-            .get("assets")
-            .and_then(|a| a.as_array())
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|item| item.get("name").and_then(|n| n.as_str()) == Some(&asset_name))
-            });
-
-        let dl_url = asset_obj
-            .and_then(|a| a.get("browser_download_url").and_then(|u| u.as_str()))
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| {
-                format!("https://github.com/MetaCubeX/mihomo/releases/download/{tag}/{asset_name}")
-            });
-
-        println!("Скачиваю mihomo {tag} ({asset_name})...");
-        let Some(expected) = asset_obj.and_then(|a| a["digest"].as_str())
-            .and_then(|d| d.strip_prefix("sha256:")) else {
-            eprintln!("Нет SHA-256 для {asset_name}");
-            return 1;
+        let (dl_url, expected) = match rel.download(&asset_name) {
+            Ok(download) => download,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
         };
+        println!("Скачиваю mihomo {tag} ({asset_name})...");
         let resp = match agent.get(&dl_url).set("User-Agent", "mihomo-lite").call() {
             Ok(r) => r,
             Err(e) => {
@@ -673,6 +685,27 @@ pub fn cmd_upgrade(paths: &Paths, args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_requires_exact_asset_and_valid_digest() {
+        let sha = "ab".repeat(32);
+        let release: MihomoRelease = serde_json::from_value(serde_json::json!({
+            "tag_name": "v1",
+            "assets": [
+                {"name":"a.zip", "digest":format!("sha256:{sha}")},
+                {"name":"b.zip", "digest":null},
+                {"name":"c.zip", "digest":"sha256:bad"},
+                {"name":"d.zip", "digest":format!("sha256:{sha}"), "browser_download_url":"https://example.invalid/d.zip"}
+            ]
+        })).unwrap();
+        assert_eq!(release.download("a.zip").unwrap(), (
+            "https://github.com/MetaCubeX/mihomo/releases/download/v1/a.zip".into(), sha.as_str()
+        ));
+        assert_eq!(release.download("d.zip").unwrap().0, "https://example.invalid/d.zip");
+        for name in ["a", "b.zip", "c.zip"] {
+            assert!(release.download(name).is_err());
+        }
+    }
 
     #[test]
     fn client_install_preserves_original_on_failure_and_keeps_existing_backup() {
