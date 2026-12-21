@@ -213,11 +213,10 @@ pub(in crate::system) fn check_core_update(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-pub(in crate::system) fn install_meowz_locked(paths: &Paths) -> Result<()> {
-    check_core_update(paths)?;
+const RELEASE_FILES: [&str; 4] = ["LICENSE.meowz.txt", "LICENSE.wintun.txt", "wintun.dll", "meowz.exe"];
+
+pub(in crate::system) fn unpack_release(paths: &Paths, data: &[u8], hash: &str) -> Result<PrivateDir> {
     check_architecture()?;
-    println!("Скачиваю MeowZ и Wintun из релиза mihomo-lite…");
-    let (data, hash) = crate::system::upgrade::meowz::desktop_archive()?;
     let work = PrivateDir::new(&paths.cfg_dir).map_err(|e| e.to_string())?;
     let archive = work.0.join("meowz.zip");
     fs::write(&archive, data).map_err(|e| e.to_string())?;
@@ -237,16 +236,52 @@ pub(in crate::system) fn install_meowz_locked(paths: &Paths) -> Result<()> {
     check_native_pe(&binary)?;
     crate::system::upgrade::verify_sha256(&fs::read(&binary).map_err(|e| e.to_string())?, hash)?;
     check_native_pe(&source.join("wintun.dll"))?;
+    let home = paths.cfg_dir.join("meowz");
+    if managed(paths)? == Core::MeowZ {
+        // Process discovery counts meowz.exe instances, including short-lived probes.
+        let probe = source.join("meowz-check.exe");
+        fs::rename(&binary, &probe).map_err(|e| e.to_string())?;
+        validate(&probe, &home, Duration::from_secs(15))?;
+        fs::rename(&probe, &binary).map_err(|e| e.to_string())?;
+    }
+    Ok(work)
+}
+
+pub(in crate::system) fn apply_release(paths: &Paths, data: &[u8], hash: &str) -> Result<()> {
+    let work = unpack_release(paths, data, hash)?;
+    let source = work.0.join("unpacked");
+    let protected = service::installed(paths)?;
+    let dll_hash = service::hash(&source.join("wintun.dll"))?;
+    if PlatformService(paths).running()? == Some(Core::MeowZ) {
+        return Err("MeowZ уже запущен".into());
+    }
+    let files = RELEASE_FILES
+        .into_iter()
+        .map(|name| (paths.cfg_dir.join(name), source.join(name)))
+        .collect();
+    crate::config::commit_checked(work, files, || {
+        if protected {
+            service::update_meowz(paths, hash, &dll_hash)?;
+        }
+        Ok(())
+    }).map_err(|e| match e {
+        crate::config::CommitError::Unchanged(e) | crate::config::CommitError::Incomplete(e) => e,
+    })
+}
+
+pub(in crate::system) fn install_meowz_locked(paths: &Paths) -> Result<()> {
+    check_core_update(paths)?;
+    check_architecture()?;
+    println!("Скачиваю MeowZ и Wintun из релиза mihomo-lite…");
+    let (data, hash) = crate::system::upgrade::meowz::desktop_archive()?;
+    let work = unpack_release(paths, &data, hash)?;
+    let source = work.0.join("unpacked");
     let mut service = PlatformService(paths);
     let live = service.running()? == Some(Core::MeowZ);
     if live && managed(paths)? != Core::MeowZ {
         return Err("Запущен неуправляемый MeowZ".into());
     }
-    let home = paths.cfg_dir.join("meowz");
-    if managed(paths)? == Core::MeowZ {
-        validate(&binary, &home, Duration::from_secs(15))?;
-    }
-    let files = ["LICENSE.meowz.txt", "LICENSE.wintun.txt", "wintun.dll", "meowz.exe"]
+    let files = RELEASE_FILES
         .into_iter()
         .map(|name| (paths.cfg_dir.join(name), source.join(name)))
         .collect();
@@ -350,6 +385,7 @@ impl PlatformService<'_> {
 
     pub(super) fn platform_start(&mut self, core: Core) -> Result<()> {
         if core == Core::MeowZ {
+            crate::system::upgrade::meowz::apply_pending_locked(self.0);
             check_trial(self.0)?;
         }
         let home = match core {

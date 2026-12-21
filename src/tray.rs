@@ -789,7 +789,7 @@ mod native {
         #[cfg(any(windows, target_os = "macos"))]
         let mut welcome = setup::Window::new(&paths, &proxy);
         #[cfg(any(windows, target_os = "macos"))]
-        if !welcome.pending() {
+        if !welcome.pending() && !just_updated {
             let paths = paths.clone();
             let start = proxy.clone();
             thread::spawn(move || {
@@ -845,10 +845,6 @@ mod native {
             let (version, notify) = startup_update(&update_paths, check_client_update);
             if notify {
                 let _ = update_proxy.send_event(UserEvent::Toast(Toast::available(&version)));
-            }
-            #[cfg(any(windows, target_os = "macos"))]
-            if just_updated && version.is_empty() {
-                tools::offer_meowz(&update_paths);
             }
             let _ = update_proxy.send_event(UserEvent::StartupUpdate(version));
         });

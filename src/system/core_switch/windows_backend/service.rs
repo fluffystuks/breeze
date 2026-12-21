@@ -70,7 +70,7 @@ pub(super) fn login(paths: &Paths, action: &str) -> Result<bool> {
     }
 }
 
-fn hash(path: &Path) -> Result<String> {
+pub(super) fn hash(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     let mut bytes = [0; 65536];
@@ -88,6 +88,14 @@ fn hash(path: &Path) -> Result<String> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect())
+}
+
+pub(super) fn update_meowz(paths: &Paths, exe: &str, dll: &str) -> Result<()> {
+    elevated(&format!(
+        "$profileDir={}; $hashes=@{{'meowz.exe'='{exe}';'wintun.dll'='{dll}'}}\n{}",
+        literal(&paths.cfg_dir),
+        include_str!("../../../../windows/update-service-meowz.ps1")
+    ))
 }
 
 pub(super) fn configure(paths: &Paths, action: &str) -> Result<()> {

@@ -20,8 +20,10 @@ pub use update_check::{
     set_update_check_enabled,
 };
 pub use upgrade::cmd_upgrade;
+#[cfg(windows)]
+pub(crate) use upgrade::meowz::apply_pending_locked;
 #[cfg(any(windows, target_os = "macos"))]
-pub(crate) use upgrade::meowz::pending_meowz;
+pub(crate) use upgrade::meowz::{checked_install, pending_meowz};
 #[cfg(any(target_os = "macos", windows, feature = "linux-tray"))]
 pub(crate) use upgrade::install_release_meowz;
 

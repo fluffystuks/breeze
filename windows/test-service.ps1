@@ -38,6 +38,18 @@ fn main() {
     $remove = $false
     & $setup
     $installed = $true
+    # Exercise the protected copy with a different offline executable and a dummy DLL.
+    $next = $stub.Replace('home.join("ready"), "ok"', 'home.join("ready"), "updated"')
+    Set-Content -LiteralPath "$profileDir/stub.rs" -Value $next -Encoding ASCII
+    rustc --edition 2021 "$profileDir/stub.rs" -o "$profileDir/meowz.exe"
+    if ($LASTEXITCODE) { throw 'Replacement stub build failed' }
+    Set-Content -LiteralPath "$profileDir/wintun.dll" -Value 'offline stub' -Encoding ASCII
+    $hashes = @{}
+    foreach ($file in 'meowz.exe','wintun.dll') {
+        $hashes[$file] = (Get-FileHash -LiteralPath "$profileDir/$file").Hash
+    }
+    $update = [scriptblock]::Create((Get-Content -Raw -LiteralPath "$PSScriptRoot/update-service-meowz.ps1"))
+    & $update
     foreach ($core in 'mihomo','meowz') {
         $dir = if ($core -eq 'meowz') { "$profileDir/meowz" } else { $profileDir }
         Set-Content -LiteralPath "$dir/config.yaml" -Value 'tun: {enable: false}'
@@ -46,6 +58,9 @@ fn main() {
         $svc.WaitForStatus('Running',[TimeSpan]::FromSeconds(15))
         for ($i=0; $i -lt 50 -and !(Test-Path "$dir/ready"); $i++) { Start-Sleep -Milliseconds 100 }
         if (!(Test-Path "$dir/ready")) { throw "Wrong profile for $core" }
+        if ($core -eq 'meowz' -and [IO.File]::ReadAllText("$dir/ready") -ne 'updated') {
+            throw 'Service started the previous executable'
+        }
         $servicePid = (Get-CimInstance Win32_Service -Filter "Name='mihomo-lite'").ProcessId
         $before = Get-Process -Id $servicePid
         $cpu = $before.TotalProcessorTime

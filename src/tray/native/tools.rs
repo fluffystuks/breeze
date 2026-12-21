@@ -195,10 +195,14 @@ pub(super) fn offer_meowz(paths: &Paths) {
         if !crate::system::pending_meowz(paths)? {
             return Ok(());
         }
-        let prompt = "Обновить MeowZ из релиза клиента? Работающий VPN через MeowZ переподключится. Собственная сборка будет заменена.";
+        let prompt = "Обновить MeowZ из релиза клиента? Работающий MeowZ перейдёт на новую версию при следующем запуске. Собственная сборка будет заменена.";
         if dialog("confirm", prompt, "")?.is_some() && crate::system::pending_meowz(paths)? {
-            crate::system::install_release_meowz(paths)?;
-            window("Обновление MeowZ", "Установлена сборка MeowZ из текущего релиза mihomo-lite.", false)?;
+            let message = if crate::system::checked_install(paths)? {
+                "Установлена сборка MeowZ из текущего релиза mihomo-lite."
+            } else {
+                "Обновление готово. Новая версия MeowZ запустится при следующем включении VPN."
+            };
+            window("Обновление MeowZ", message, false)?;
         }
         Ok(())
     })();

@@ -834,11 +834,16 @@ impl PlatformService<'_> {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn replace_live(paths: &Paths, binary: &Path, sha: &str) -> Result<()> {
+pub(super) fn replace_live(paths: &Paths, binary: &Path, sha: &str, next_start: bool) -> Result<()> {
     use super::upgrade::meowz::privileged;
     let mut service = PlatformService(paths);
     if runtime_service(paths)?.1 != JOB || !job_registered(JOB)? {
         return Err("MeowZ запущен вне штатной службы".into());
+    }
+    if next_start {
+        // launchd may start before the client. Publish the new inode without
+        // unloading the existing job or changing its startup settings.
+        return privileged(concat!("next_start=1\n", include_str!("core_switch/replace-macos.sh")), binary, sha);
     }
     let groups = service.groups()?;
     let old_hash = super::upgrade::meowz::installed_hash(&Core::MeowZ.binary(paths))?

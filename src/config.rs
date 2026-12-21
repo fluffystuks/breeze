@@ -113,7 +113,7 @@ pub(crate) fn update_lock(paths: &Paths) -> Result<fs::File, String> {
     acquire_update_lock(paths, Duration::ZERO)
 }
 
-fn acquire_update_lock(paths: &Paths, wait: Duration) -> Result<fs::File, String> {
+pub(crate) fn acquire_update_lock(paths: &Paths, wait: Duration) -> Result<fs::File, String> {
     let lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
         .open(paths.cfg_dir.join("update.lock")).map_err(|e| e.to_string())?;
     let began = Instant::now();

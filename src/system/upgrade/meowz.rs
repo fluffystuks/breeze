@@ -4,6 +4,9 @@ use crate::{
     paths::{Paths, PrivateDir},
     system::core_switch,
 };
+#[cfg(any(windows, all(test, target_os = "macos")))]
+mod pending;
+
 use std::{fs, io::Read, path::Path, process::Command, time::Duration};
 
 pub(in crate::system) fn artifact(source: &str, sha: &str) -> Result<Vec<u8>, String> {
@@ -81,8 +84,10 @@ pub(in crate::system) fn installed_hash(file: &Path) -> Result<Option<String>, S
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn differs(file: &Path, hash: &str) -> Result<bool, String> {
-    Ok(installed_hash(file)?.is_some_and(|actual| !actual.eq_ignore_ascii_case(hash)))
+fn differs(file: &Path, hash: &str, deferred: &str) -> Result<bool, String> {
+    Ok(installed_hash(file)?.is_some_and(|actual| {
+        !actual.eq_ignore_ascii_case(hash) && deferred != format!("{actual} {hash}")
+    }))
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -90,11 +95,15 @@ pub(crate) fn pending_meowz(paths: &Paths) -> Result<bool, String> {
     let Some(hash) = BINARY_HASH else {
         return Ok(false);
     };
-    differs(&Core::MeowZ.binary(paths), hash)
+    #[cfg(windows)]
+    let deferred = pending::verified_pair(paths).unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    let deferred = String::new();
+    differs(&Core::MeowZ.binary(paths), hash, &deferred)
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn desktop(paths: &Paths) -> Result<(), String> {
+fn desktop(paths: &Paths, next_start: bool) -> Result<(), String> {
     check_home(paths)?;
     let (data, hash) = desktop_archive()?;
     let work = PrivateDir::new(&std::env::temp_dir()).map_err(|e| e.to_string())?;
@@ -110,7 +119,7 @@ pub(super) fn desktop(paths: &Paths) -> Result<(), String> {
         return Err("Ошибка распаковки MeowZ".into());
     }
     super::verify_sha256(&result.stdout, hash)?;
-    install_bytes(paths, &result.stdout, hash, true)
+    install_bytes(paths, &result.stdout, hash, true, next_start)
 }
 
 #[test]
@@ -119,11 +128,17 @@ fn only_offer_a_different_installed_kernel() {
     let dir = PrivateDir::new(&std::env::temp_dir()).unwrap();
     let file = dir.0.join("kernel");
     let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-    assert!(!differs(&file, hash).unwrap());
+    assert!(!differs(&file, hash, "").unwrap());
     fs::write(&file, b"abc").unwrap();
-    assert!(!differs(&file, hash).unwrap());
+    assert!(!differs(&file, hash, "").unwrap());
     fs::write(&file, b"old").unwrap();
-    assert!(differs(&file, hash).unwrap());
+    assert!(differs(&file, hash, "").unwrap());
+    let actual = installed_hash(&file).unwrap().unwrap();
+    let pending = format!("{actual} {hash}");
+    assert!(!differs(&file, hash, &pending).unwrap());
+    assert!(differs(&file, "another-release", &pending).unwrap());
+    fs::write(&file, b"custom").unwrap();
+    assert!(differs(&file, hash, &pending).unwrap());
 }
 
 #[cfg(target_os = "linux")]
@@ -158,7 +173,7 @@ pub(super) fn official(paths: &Paths) -> Result<(), String> {
     }
     let digest = ring::digest::digest(&ring::digest::SHA256, &result.stdout);
     let hash: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
-    install_bytes(paths, &result.stdout, &hash, false)
+    install_bytes(paths, &result.stdout, &hash, false, false)
 }
 
 fn check_home(paths: &Paths) -> Result<(), String> {
@@ -177,10 +192,10 @@ fn check_home(paths: &Paths) -> Result<(), String> {
 pub(super) fn install(paths: &Paths, source: &str, sha: &str) -> Result<(), String> {
     check_home(paths)?;
     let bytes = artifact(source, sha)?;
-    install_bytes(paths, &bytes, sha, false)
+    install_bytes(paths, &bytes, sha, false, false)
 }
 
-fn install_bytes(paths: &Paths, bytes: &[u8], sha: &str, official: bool) -> Result<(), String> {
+fn install_bytes(paths: &Paths, bytes: &[u8], sha: &str, official: bool, _next_start: bool) -> Result<(), String> {
     paths.ensure_cfg_dir().map_err(|e| e.to_string())?;
     let _lock = if official { None } else { Some(update_lock(paths)?) };
     let live = core_switch::observed(paths)? == Some(Core::MeowZ);
@@ -190,7 +205,7 @@ fn install_bytes(paths: &Paths, bytes: &[u8], sha: &str, official: bool) -> Resu
     let dir = PrivateDir::new(&paths.cfg_dir).map_err(|e| e.to_string())?;
     let binary = std::path::absolute(
         dir.0
-            .join(if cfg!(windows) { "meowz.exe" } else { "meowz" }),
+            .join(if cfg!(windows) { "meowz.exe" } else { "meowz-check" }),
     )
     .map_err(|e| e.to_string())?;
     fs::write(&binary, bytes).map_err(|e| e.to_string())?;
@@ -232,7 +247,7 @@ fn install_bytes(paths: &Paths, bytes: &[u8], sha: &str, official: bool) -> Resu
     super::verify_sha256(&fs::read(&binary).map_err(|e| e.to_string())?, sha)?;
     #[cfg(target_os = "macos")]
     if live {
-        return core_switch::replace_live(paths, &binary, sha);
+        return core_switch::replace_live(paths, &binary, sha, _next_start);
     }
     deploy(paths, &binary, sha)?;
     println!(
@@ -325,7 +340,7 @@ pub(super) fn install_locked(paths: &Paths) -> Result<(), String> {
     #[cfg(windows)]
     core_switch::windows_backend::install_meowz_locked(paths)?;
     #[cfg(target_os = "macos")]
-    desktop(paths)?;
+    desktop(paths, false)?;
     remember(paths, BINARY_HASH.unwrap_or_default())
 }
 
@@ -355,10 +370,17 @@ pub(super) fn sync(paths: &Paths, previous: &str) -> Result<(), String> {
     if actual.eq_ignore_ascii_case(target) {
         return Ok(());
     }
+    #[cfg(windows)]
+    if pending::verified_pair(paths).is_ok_and(|pair| pair == format!("{actual} {target}")) {
+        if core_switch::observed(paths)? != Some(Core::MeowZ) {
+            pending::apply(paths)?;
+        }
+        return Ok(());
+    }
     if recognized(&actual, previous, &known) {
         remember(paths, &actual)?;
     } else {
-        let prompt = "Установлена неизвестная сборка MeowZ. Заменить её официальной? Работающий MeowZ переподключится.";
+        let prompt = "Установлена неизвестная сборка MeowZ. Заменить её официальной? Работающий MeowZ перейдёт на новую версию при следующем запуске.";
         let accepted = if std::env::var("MIHOMO_TRAY_UPGRADE").as_deref() == Ok("1") {
             crate::tray::kernel_dialog(prompt, true)?
         } else if std::io::stdin().is_terminal() {
@@ -372,7 +394,53 @@ pub(super) fn sync(paths: &Paths, previous: &str) -> Result<(), String> {
             return Ok(());
         }
     }
-    install_locked(paths)
+    install_or_defer(paths, &actual, target).map(|_| ())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn install_or_defer(paths: &Paths, _actual: &str, target: &str) -> Result<bool, String> {
+    let running = core_switch::observed(paths)? == Some(Core::MeowZ);
+    #[cfg(target_os = "macos")]
+    {
+        desktop(paths, true)?;
+        remember(paths, target)?;
+    }
+    #[cfg(windows)]
+    {
+        let (archive, _) = desktop_archive()?;
+        if running {
+            if core_switch::managed(paths)? != Core::MeowZ {
+                return Err("Запущен неуправляемый MeowZ".into());
+            }
+            core_switch::windows_backend::unpack_release(paths, &archive, target)?;
+            pending::save(paths, _actual, target, &archive)?;
+        } else {
+            core_switch::windows_backend::apply_release(paths, &archive, target)?;
+            remember(paths, target)?;
+        }
+    }
+    if running {
+        println!("Проверенный MeowZ будет использован при следующем запуске");
+    }
+    Ok(!running)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn checked_install(paths: &Paths) -> Result<bool, String> {
+    let _lock = update_lock(paths)?;
+    let target = BINARY_HASH.ok_or("Нет сборки MeowZ")?;
+    let actual = installed_hash(&Core::MeowZ.binary(paths))?.ok_or("MeowZ не установлен")?;
+    if actual.eq_ignore_ascii_case(target) {
+        return Ok(true);
+    }
+    install_or_defer(paths, &actual, target)
+}
+
+#[cfg(windows)]
+pub(crate) fn apply_pending_locked(paths: &Paths) {
+    if let Err(e) = pending::apply(paths) {
+        eprintln!("Не удалось применить обновление MeowZ: {e}. Пробую запустить установленную версию.");
+    }
 }
 
 #[cfg(any(windows, target_os = "macos"))]
