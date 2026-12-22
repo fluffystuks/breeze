@@ -489,10 +489,96 @@ index feeeb153a2acd28cbbdd0eb888aef267b0a78da1..8750e8425aee4b2e8c14857790006fca
      fn parses_vless_reality() {
          let link = "vless://22222222-3333-4444-5555-666666666666@1.2.3.4:443\
 diff --git a/crates/meowz-config/src/proxy_parser.rs b/crates/meowz-config/src/proxy_parser.rs
-index 754fd7300bc4e4f4f9c2264af8e51f2ace3c12cc..81fdd4660b36cc5a515a50fed27b3a20473306f1 100644
+index 754fd7300bc4e4f4f9c2264af8e51f2ace3c12cc..eaac0cf3bdd8a00d5b2dfbefdf91dd3344a71a03 100644
 --- a/crates/meowz-config/src/proxy_parser.rs
 +++ b/crates/meowz-config/src/proxy_parser.rs
-@@ -4261,9 +4261,7 @@ fn parse_vless(
+@@ -317,11 +317,31 @@ impl Proxy for WrappedProxy {
+ /// sliding to a later rule the way a plain `udp: false` node does.
+ pub struct ChainedProxy {
+     inner: Arc<dyn Proxy>,
++    // Some wraps a provider member transparently, without marking a dialer hop.
++    usage: Option<Arc<std::sync::atomic::AtomicBool>>,
+ }
+ 
+ impl ChainedProxy {
+     pub fn new(inner: Arc<dyn Proxy>) -> Self {
+-        Self { inner }
++        Self { inner, usage: None }
++    }
++
++    pub(crate) fn tracked(
++        inner: Arc<dyn Proxy>,
++        usage: Arc<std::sync::atomic::AtomicBool>,
++    ) -> Self {
++        Self {
++            inner,
++            usage: Some(usage),
++        }
++    }
++
++    fn touch(&self, metadata: &Metadata) {
++        if let Some(used) = &self.usage {
++            if !metadata.is_internal() {
++                used.store(true, std::sync::atomic::Ordering::Relaxed);
++            }
++        }
+     }
+ }
+ 
+@@ -339,10 +359,34 @@ impl ProxyAdapter for ChainedProxy {
+     fn support_udp(&self) -> bool {
+         self.inner.support_udp()
+     }
++    fn uses_default_outbound_path(&self) -> bool {
++        self.usage.is_some() && self.inner.uses_default_outbound_path()
++    }
++    fn balances_adaptively(&self) -> bool {
++        self.usage.is_some() && self.inner.balances_adaptively()
++    }
++    fn terminal_is_local_resolution(&self, metadata: &Metadata) -> bool {
++        if self.usage.is_some() {
++            return self.inner.terminal_is_local_resolution(metadata);
++        }
++        matches!(
++            self.adapter_type(),
++            AdapterType::Direct
++                | AdapterType::Compatible
++                | AdapterType::WireGuard
++                | AdapterType::Masque
++        )
++    }
++    fn transparent_dialer_front(&self) -> Option<Arc<dyn Proxy>> {
++        self.usage.as_ref()?;
++        self.inner.transparent_dialer_front()
++    }
+     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
++        self.touch(metadata);
+         self.inner.dial_tcp(metadata).await
+     }
+     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
++        self.touch(metadata);
+         self.inner.dial_udp(metadata).await
+     }
+     async fn connect_over(
+@@ -350,6 +394,7 @@ impl ProxyAdapter for ChainedProxy {
+         stream: Box<dyn ProxyConn>,
+         metadata: &Metadata,
+     ) -> Result<Box<dyn ProxyConn>> {
++        self.touch(metadata);
+         self.inner.connect_over(stream, metadata).await
+     }
+ 
+@@ -430,6 +475,9 @@ impl Proxy for ChainedProxy {
+     /// `udp: true`) answers `false` so a group pick forwarding this
+     /// verdict stays truthful.
+     fn is_dialer_proxy_non_transparent(&self) -> bool {
++        if self.usage.is_some() {
++            return self.inner.is_dialer_proxy_non_transparent();
++        }
+         !self.inner.support_udp()
+     }
+ 
+@@ -4261,9 +4309,7 @@ fn parse_vless(
      // Validate server domain length (Class A — wrong destination with no diagnostic).
      if server.len() > 255 {
          return Err(format!(
@@ -503,7 +589,7 @@ index 754fd7300bc4e4f4f9c2264af8e51f2ace3c12cc..81fdd4660b36cc5a515a50fed27b3a20
              server.len()
          )
          .into());
-@@ -4658,12 +4656,7 @@ fn parse_vless(
+@@ -4658,12 +4704,7 @@ fn parse_vless(
          // and Xray servers: the mux session dials the reserved mux
          // destination and the server tears the Vision-wrapped connection
          // down with no diagnostic — hard error at config time rather than a
@@ -517,7 +603,7 @@ index 754fd7300bc4e4f4f9c2264af8e51f2ace3c12cc..81fdd4660b36cc5a515a50fed27b3a20
          #[cfg(feature = "vless-vision")]
          if flow == Some(VlessFlow::XtlsRprxVision)
              && mux_options.protocol != meowz_proxy::mux::Protocol::MuxCool
-@@ -4675,6 +4668,10 @@ fn parse_vless(
+@@ -4675,6 +4716,10 @@ fn parse_vless(
                      .into(),
              );
          }
@@ -528,7 +614,7 @@ index 754fd7300bc4e4f4f9c2264af8e51f2ace3c12cc..81fdd4660b36cc5a515a50fed27b3a20
          adapter = adapter.with_mux(mux_options);
      }
      #[cfg(not(feature = "mux"))]
-@@ -7010,6 +7007,22 @@ mod tests {
+@@ -7010,6 +7055,22 @@ mod tests {
          );
      }
  
@@ -552,10 +638,31 @@ index 754fd7300bc4e4f4f9c2264af8e51f2ace3c12cc..81fdd4660b36cc5a515a50fed27b3a20
      /// declares the fingerprint only at the top level, so the node must
      /// inherit it — while the same node with neither a node nor a global
 diff --git a/crates/meowz-config/src/proxy_provider.rs b/crates/meowz-config/src/proxy_provider.rs
-index 721adf8c9f43abc0ed4ab83d719279329ec46993..d73fe1eb840680358a46f0027888189031c8b6a4 100644
+index 721adf8c9f43abc0ed4ab83d719279329ec46993..75ef084cf084d5114e356213997ef10e2f9c17f6 100644
 --- a/crates/meowz-config/src/proxy_provider.rs
 +++ b/crates/meowz-config/src/proxy_provider.rs
-@@ -189,7 +189,7 @@ pub struct ProxyProvider {
+@@ -53,11 +53,7 @@ pub struct HealthCheckConfig {
+     pub interval: u64,
+     pub timeout: u64,
+     pub expected_status: String,
+-    /// Upstream `Lazy` skips a tick when the provider saw no traffic in
+-    /// the last interval. Parsed for config compatibility only, never
+-    /// read: meowz tracks no per-provider last-touch, so ticks are never
+-    /// skipped (same precedent as group `lazy` — #555, ADR-0002; an
+-    /// explicit `lazy: true` warns at build).
++    /// Skip periodic sweeps after intervals without user dials.
+     pub lazy: bool,
+ }
+ 
+@@ -126,6 +122,7 @@ pub struct ProxyProvider {
+     /// at least once — lets a queued background attempt skip the fetch a
+     /// straggling startup fetch just completed.
+     fetched_remote: AtomicBool,
++    usage: Option<Arc<AtomicBool>>,
+     /// Signalled by [`Self::commit`] whenever the member set is replaced —
+     /// the health-check sweep sleeps on it between interval ticks so a
+     /// payload landing mid-interval is probed on arrival, the way
+@@ -189,7 +186,7 @@ pub struct ProxyProvider {
      /// `--config-string` run, or a cache the payload deadline never
      /// wrote) that gap would make provider-backed selectors answer "no
      /// proxy selected" (issue #974 review).
@@ -564,7 +671,7 @@ index 721adf8c9f43abc0ed4ab83d719279329ec46993..d73fe1eb840680358a46f00278881890
      /// Plan usage reported with the payload this provider serves: the
      /// `subscription-userinfo` header of the last fetch it accepted (`None`
      /// when that fetch carried none), or, for a payload loaded from the
-@@ -273,7 +273,7 @@ fn split_exclude_types(raw: Option<&[String]>) -> Vec<String> {
+@@ -273,7 +270,7 @@ fn split_exclude_types(raw: Option<&[String]>) -> Vec<String> {
  
  enum Vehicle {
      File(PathBuf),
@@ -573,7 +680,7 @@ index 721adf8c9f43abc0ed4ab83d719279329ec46993..d73fe1eb840680358a46f00278881890
      Http {
          url: String,
          /// `None` = fetch to memory only (no containment root available for
-@@ -407,7 +407,55 @@ fn expect_string<'a>(
+@@ -407,7 +404,55 @@ fn expect_string<'a>(
          .ok_or_else(|| format!("proxy-provider '{provider}': override.{key} must be a string"))
  }
  
@@ -629,7 +736,7 @@ index 721adf8c9f43abc0ed4ab83d719279329ec46993..d73fe1eb840680358a46f00278881890
      pub fn new(
          name: &str,
          raw: &RawProxyProvider,
-@@ -517,7 +565,7 @@ impl ProxyProvider {
+@@ -517,7 +562,7 @@ impl ProxyProvider {
                  let payload = raw.payload.as_deref().unwrap_or_default();
                  let text = serde_json::to_string(payload)
                      .map_err(|e| format!("proxy-provider '{name}': invalid inline payload: {e}"))?;
@@ -638,7 +745,18 @@ index 721adf8c9f43abc0ed4ab83d719279329ec46993..d73fe1eb840680358a46f00278881890
              }
              t => return Err(format!("unknown proxy-provider type '{t}'")),
          };
-@@ -715,7 +763,7 @@ impl ProxyProvider {
+@@ -629,6 +674,10 @@ impl ProxyProvider {
+             filter,
+             exclude_filter,
+             exclude_type,
++            usage: health_check
++                .as_ref()
++                .filter(|hc| hc.enable && hc.lazy && !hc.url.is_empty())
++                .map(|_| Arc::new(AtomicBool::new(false))),
+             health_check,
+             updated_at: AtomicU::new(0),
+             header,
+@@ -715,7 +764,7 @@ impl ProxyProvider {
      /// Bytes of the last committed payload — `None` until one parses
      /// ([`Self::last_payload`]). A fingerprint-only rebuild hands them to
      /// [`ProxyProvider::adopt_transferred_payload`] on the fresh provider.
@@ -647,7 +765,7 @@ index 721adf8c9f43abc0ed4ab83d719279329ec46993..d73fe1eb840680358a46f00278881890
          self.last_payload.lock().clone()
      }
  
-@@ -771,13 +819,13 @@ impl ProxyProvider {
+@@ -771,13 +820,13 @@ impl ProxyProvider {
      ///
      /// An HTTP fetch also returns the plan usage the response reported in
      /// its `subscription-userinfo` header.
@@ -663,7 +781,7 @@ index 721adf8c9f43abc0ed4ab83d719279329ec46993..d73fe1eb840680358a46f00278881890
                  .map_err(|e| {
                      format!(
                          "proxy-provider '{}': failed to read {:?}: {}",
-@@ -816,7 +864,7 @@ impl ProxyProvider {
+@@ -816,7 +865,7 @@ impl ProxyProvider {
                      .and_then(SubscriptionUserinfo::parse);
                  let text = String::from_utf8(response.body)
                      .map_err(|e| format!("response body is not UTF-8: {e}"))?;
@@ -672,7 +790,7 @@ index 721adf8c9f43abc0ed4ab83d719279329ec46993..d73fe1eb840680358a46f00278881890
              }
          }
      }
-@@ -833,7 +881,7 @@ impl ProxyProvider {
+@@ -833,7 +882,7 @@ impl ProxyProvider {
      /// may still be rejected (see [`Self::initial_load_blocking`]) — the
      /// rejection itself is already reported, and the provider might never
      /// be committed under this name.
@@ -681,7 +799,7 @@ index 721adf8c9f43abc0ed4ab83d719279329ec46993..d73fe1eb840680358a46f00278881890
          let e = match self.fetch_source().await {
              Ok((text, userinfo)) => return Ok((text, Source::Fetched(userinfo))),
              Err(e) => e,
-@@ -848,20 +896,20 @@ impl ProxyProvider {
+@@ -848,20 +897,20 @@ impl ProxyProvider {
                  warn!(provider = %self.name, error = %e, "HTTP provider fetch failed, trying cache");
                  read_cache(cache_path.as_deref(), &self.name)
                      .await
@@ -705,7 +823,7 @@ index 721adf8c9f43abc0ed4ab83d719279329ec46993..d73fe1eb840680358a46f00278881890
          }
      }
  
-@@ -933,7 +981,7 @@ impl ProxyProvider {
+@@ -933,7 +982,7 @@ impl ProxyProvider {
      /// entry — the verdict belongs to the rebuild's return value.
      async fn ingest(
          &self,
@@ -714,7 +832,7 @@ index 721adf8c9f43abc0ed4ab83d719279329ec46993..d73fe1eb840680358a46f00278881890
          source: Source,
          ech: EchResolution,
          record: bool,
-@@ -966,7 +1014,7 @@ impl ProxyProvider {
+@@ -966,7 +1015,7 @@ impl ProxyProvider {
          let (proxies, ech_resolved) = self.parse_proxies(&content, ech).await?;
          match source {
              Source::Fetched(userinfo) => {
@@ -723,7 +841,7 @@ index 721adf8c9f43abc0ed4ab83d719279329ec46993..d73fe1eb840680358a46f00278881890
                  // Rewritten with the cache whether it changed or not, so
                  // the two on disk always come from the same fetch.
                  self.set_userinfo(userinfo);
-@@ -1065,7 +1113,7 @@ impl ProxyProvider {
+@@ -1065,7 +1114,7 @@ impl ProxyProvider {
              return false;
          }
          let content = match tokio::fs::read_to_string(path).await {
@@ -732,7 +850,7 @@ index 721adf8c9f43abc0ed4ab83d719279329ec46993..d73fe1eb840680358a46f00278881890
              Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
              Err(e) => {
                  warn!(provider = %self.name, path = ?path, error = %e, "ignoring unreadable provider cache");
-@@ -1253,7 +1301,7 @@ impl ProxyProvider {
+@@ -1253,7 +1302,7 @@ impl ProxyProvider {
      /// leaves the provider to the commit's detached fetch. Runs on a
      /// scoped thread + `current_thread` runtime for the same reason
      /// [`Self::initial_load_blocking`] does.
@@ -741,7 +859,37 @@ index 721adf8c9f43abc0ed4ab83d719279329ec46993..d73fe1eb840680358a46f00278881890
          let name = self.name.clone();
          let dispatch = tracing::dispatcher::get_default(Clone::clone);
          std::thread::scope(|s| {
-@@ -1939,6 +1987,7 @@ pub async fn load_proxy_providers_within(
+@@ -1483,7 +1532,15 @@ impl ProxyProvider {
+ 
+     /// Publish a freshly parsed node set — shared by `refresh` and the
+     /// strict-gated initial load in [`load_proxy_providers`].
+-    fn commit(&self, proxies: Vec<Arc<dyn Proxy>>) {
++    fn commit(&self, mut proxies: Vec<Arc<dyn Proxy>>) {
++        if let Some(usage) = &self.usage {
++            for member in &mut proxies {
++                *member = Arc::new(proxy_parser::ChainedProxy::tracked(
++                    member.clone(),
++                    usage.clone(),
++                ));
++            }
++        }
+         info!(provider = %self.name, count = proxies.len(), "proxy-provider refreshed");
+         let _publication = meowz_common::route_check::publishing();
+         // Main slot first, then the derived views — readers can never
+@@ -1506,6 +1563,12 @@ impl ProxyProvider {
+         self.members_changed.notify_one();
+     }
+ 
++    pub(crate) fn sweep_due(&self, initial_or_changed: bool) -> bool {
++        self.usage
++            .as_ref()
++            .is_none_or(|used| used.swap(false, Ordering::Relaxed) || initial_or_changed)
++    }
++
+     /// Waitable signalled on every [`commit`](Self::commit) — the
+     /// health-check sweep uses it to probe a landed payload without
+     /// waiting out the rest of the current interval.
+@@ -1939,6 +2002,7 @@ pub async fn load_proxy_providers_within(
  ) -> Result<HashMap<String, Arc<ProxyProvider>>, anyhow::Error> {
      let mut result = HashMap::new();
      let mut fetches = Vec::new();
@@ -749,7 +897,7 @@ index 721adf8c9f43abc0ed4ab83d719279329ec46993..d73fe1eb840680358a46f00278881890
      for (name, raw) in raw_map {
          let provider = match ProxyProvider::new_with_client_fingerprint(
              name,
-@@ -1950,7 +1999,10 @@ pub async fn load_proxy_providers_within(
+@@ -1950,7 +2014,10 @@ pub async fn load_proxy_providers_within(
              global_client_fingerprint,
              dns_cell.cloned(),
          ) {
@@ -761,7 +909,35 @@ index 721adf8c9f43abc0ed4ab83d719279329ec46993..d73fe1eb840680358a46f00278881890
              Err(e) if strict => {
                  return Err(anyhow::anyhow!(
                      "proxy-provider '{name}' failed to load (strict mode): {e}"
-@@ -2354,6 +2406,100 @@ mod tests {
+@@ -2312,14 +2379,6 @@ fn build_health_check_config(
+              members will not be probed"
+         );
+     }
+-    if hc.lazy == Some(true) {
+-        // Per provider per build — a process-global `Once` would hide
+-        // every offender's name but the first's.
+-        warn!(
+-            provider = %name,
+-            "proxy-provider health-check `lazy` is not honoured: members are probed every interval"
+-        );
+-    }
+     Ok(Some(HealthCheckConfig {
+         url,
+         enable,
+@@ -2339,11 +2398,7 @@ fn build_health_check_config(
+             Some(v) => v.min(meowz_common::MAX_DURATION_SECS.saturating_mul(1000)),
+         },
+         expected_status: hc.expected_status.clone().unwrap_or_default(),
+-        // Upstream defaults `lazy: true` (`healthCheckSchema{Lazy: true}`,
+-        // parser.go) and skips ticks the provider saw no traffic during.
+-        // We keep `false`: meowz tracks no per-provider last-touch, so
+-        // `lazy` could only ever mean "never probe" — parsed for compat,
+-        // not honoured (same precedent as group `lazy` — #555, ADR-0002).
++        // Preserve the existing default for profiles without explicit lazy mode.
+         lazy: hc.lazy.unwrap_or(false),
+     }))
+ }
+@@ -2354,6 +2409,100 @@ mod tests {
      use crate::raw::RawProxyProvider;
      use crate::test_support::{eventually, Origin, TestLogbook};
  
@@ -862,6 +1038,108 @@ index 721adf8c9f43abc0ed4ab83d719279329ec46993..d73fe1eb840680358a46f00278881890
      fn raw_file_provider(path: &str) -> RawProxyProvider {
          RawProxyProvider {
              provider_type: "file".to_string(),
+@@ -2650,6 +2799,60 @@ mod tests {
+         }
+     }
+ 
++    #[tokio::test]
++    async fn lazy_sweeps_only_follow_user_dials_or_member_changes() {
++        use meowz_common::{AdapterType, ConnType, Metadata};
++        let dir = tempfile::tempdir().unwrap();
++        for lazy in [Some(true), Some(false), None] {
++            let mut raw = raw_file_provider("proxies.yaml");
++            raw.health_check = Some(hc(
++                Some(true),
++                Some("https://example.test"),
++                None,
++                None,
++                None,
++                lazy,
++            ));
++            let provider = ProxyProvider::new(
++                "test",
++                &raw,
++                Some(dir.path()),
++                true,
++                false,
++                Default::default(),
++            )
++            .unwrap();
++            let member = crate::unavailable_placeholder(
++                "offline",
++                "test",
++                AdapterType::Http,
++                proxy_parser::StaticFailureClass::InvalidConfiguration,
++            );
++            let marker = member.is_dialer_proxy_non_transparent();
++            provider.commit(vec![member]);
++            let node = provider.proxies().pop().unwrap();
++            assert_eq!(node.is_dialer_proxy_non_transparent(), marker);
++            assert!(provider.sweep_due(true));
++            let eager = lazy != Some(true);
++            assert_eq!(provider.sweep_due(false), eager);
++            let mut metadata = Metadata::default();
++            metadata.internal = true;
++            let _ = node.dial_tcp(&metadata).await;
++            metadata.internal = false;
++            metadata.conn_type = ConnType::Tunnel;
++            let _ = node.dial_udp(&metadata).await;
++            assert_eq!(provider.sweep_due(false), eager);
++            metadata.conn_type = ConnType::Http;
++            let _ = node.dial_tcp(&metadata).await;
++            assert!(provider.sweep_due(false));
++            assert_eq!(provider.sweep_due(false), eager);
++            let _ = node.dial_udp(&metadata).await;
++            assert!(provider.sweep_due(false));
++            assert_eq!(provider.sweep_due(false), eager);
++            assert!(provider.sweep_due(true));
++        }
++    }
++
+     /// No `health-check:` block at all → no config (the `None` early
+     /// return the rest of the build depends on).
+     #[test]
+diff --git a/crates/meowz-config/src/proxy_provider_refresh.rs b/crates/meowz-config/src/proxy_provider_refresh.rs
+index dc5090b8a121f13416b8a8f8df36790c73dfc038..1dbc99a1e9b139ae82cc13af6148a7899dfe9a51 100644
+--- a/crates/meowz-config/src/proxy_provider_refresh.rs
++++ b/crates/meowz-config/src/proxy_provider_refresh.rs
+@@ -21,8 +21,7 @@
+ //! only for `enable: true` plus a non-empty `url` — upstream's `auto()`
+ //! (`NewHealthCheck` zeroes the interval when either is missing) —
+ //! and between ticks the loop also wakes on member commits, like
+-//! upstream's `setProxies` → `hc.check()`. meowz tracks no per-provider
+-//! traffic, so `lazy` does not skip ticks here.
++//! upstream's `setProxies` → `hc.check()`. Lazy providers skip idle ticks.
+ 
+ use std::collections::HashMap;
+ use std::sync::{Arc, Weak};
+@@ -298,6 +297,7 @@ async fn health_check_loop(
+ ) {
+     let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
++    let mut first = true;
+     loop {
+         // Resolve this iteration's generation *before* the wait: the
+         // sleep listens on that provider's member-commit Notify, so a
+@@ -329,9 +329,15 @@ async fn health_check_loop(
+         // permit and fires the first `notified()` immediately). The
+         // generation parked on may swap out mid-sleep; the probe below
+         // still runs on it — harmless — and the next iteration rebinds.
+-        tokio::select! {
+-            _ = ticker.tick() => {}
+-            _ = provider.members_changed().notified() => {}
++        let changed = tokio::select! {
++            biased;
++            _ = provider.members_changed().notified() => true,
++            _ = ticker.tick() => false,
++        };
++        let due = provider.sweep_due(first || changed);
++        first = false;
++        if !due {
++            continue;
+         }
+         let members: Vec<_> = provider
+             .proxies()
 diff --git a/crates/meowz-config/src/raw.rs b/crates/meowz-config/src/raw.rs
 index 9670b52f981bfe270080d54e39218b4e9ff9029d..8bc7d0a87c5770acef4c7a22876567effd5e68e6 100644
 --- a/crates/meowz-config/src/raw.rs

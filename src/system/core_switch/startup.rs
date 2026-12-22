@@ -5,7 +5,36 @@ use super::*;
 const ONLINE_SCRIPT: &str = include_str!("online-macos.sh");
 
 #[cfg(target_os = "macos")]
-pub(crate) fn internet_ready() -> bool {
+fn has_pid(status: &str) -> bool {
+    status.lines().any(|line| {
+        line.trim().strip_prefix("pid = ")
+            .and_then(|pid| pid.parse::<u32>().ok())
+            .is_some_and(|pid| pid > 0)
+    })
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn registered_job_without_pid_does_not_block_tray_fallback() {
+    assert!(!has_pid("state = exited\nlast exit code = 1"));
+    assert!(!has_pid("last pid = 123"));
+    assert!(has_pid("state = running\n\tpid = 123\n"));
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn internet_ready(paths: &Paths) -> bool {
+    // A live launchd wrapper already probes the network. A registered
+    // job without a PID may have exited early and needs the tray fallback.
+    if let Ok(core) = managed(paths) {
+        let (_, plist, job) = files(core);
+        if Path::new(plist).exists() && Command::new("/bin/launchctl")
+            .args(["print", job])
+            .output()
+            .is_ok_and(|out| out.status.success() && has_pid(&String::from_utf8_lossy(&out.stdout)))
+        {
+            return false;
+        }
+    }
     Command::new("/bin/sh")
         .args(["-c", ONLINE_SCRIPT])
         .status()

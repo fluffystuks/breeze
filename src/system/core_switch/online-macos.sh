@@ -13,10 +13,13 @@ fi
 
 autostart_plist=$1
 shift
+delay=3
 while [ -f "$autostart_plist" ]; do
     if online; then
         [ -f "$autostart_plist" ] || exit 0
         exec "$@"
     fi
-    /bin/sleep 3
+    /bin/sleep "$delay"
+    delay=$((delay * 2))
+    if [ "$delay" -gt 60 ]; then delay=60; fi
 done

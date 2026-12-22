@@ -817,12 +817,14 @@ mod native {
                     let still_needed = || paths.cfg_dir.join(preferences::CONNECT).exists()
                         && matches!(core_switch::observed(&paths), Ok(None));
                     let mut online = false;
+                    let mut delay = Duration::from_secs(3);
                     while still_needed() {
-                        if core_switch::internet_ready() {
+                        if core_switch::internet_ready(&paths) {
                             online = true;
                             break;
                         }
-                        thread::sleep(Duration::from_secs(3));
+                        thread::sleep(delay);
+                        delay = (delay * 2).min(Duration::from_secs(60));
                     }
                     if online && (core_switch::meowz_autostart() || core_switch::mihomo_autostart()) {
                         // Give the system service time to complete its own network check.
