@@ -1,5 +1,5 @@
 diff --git a/crates/meowz-api/src/routes.rs b/crates/meowz-api/src/routes.rs
-index 241f66aee02ed65745814d2ed8b3a1d09faebc05..28eee3d488969bbed402941169c5cb37ffdbe6f8 100644
+index 241f66aee02ed65745814d2ed8b3a1d09faebc05..32e2bb7083a7b81ffe2e055a3726039da87c94ac 100644
 --- a/crates/meowz-api/src/routes.rs
 +++ b/crates/meowz-api/src/routes.rs
 @@ -3220,6 +3220,34 @@ async fn reconcile_dns_config_at(
@@ -90,29 +90,55 @@ index 241f66aee02ed65745814d2ed8b3a1d09faebc05..28eee3d488969bbed402941169c5cb37
          }
          // `profile.store-selected` committed above with the route
          // publish; lanes that reach here without one (the verbatim
-@@ -5580,6 +5601,21 @@ async fn put_configs(
+@@ -5483,6 +5504,36 @@ struct PutConfigsBody {
+     payload: Option<String>,
+ }
+ 
++// Keep the snapshot and reused providers on the same allocation. If a
++// changed list rejoins an unchanged one, move the whole shared slice at
++// once, regardless of which provider happens to be visited first.
++fn reuse_provider_payloads(next: &mut RawConfig, live: &RawConfig) {
++    let (Some(providers), Some(previous)) = (&mut next.proxy_providers, &live.proxy_providers)
++    else {
++        return;
++    };
++    let mut reuse = HashMap::new();
++    for (name, provider) in providers.iter() {
++        let Some(nodes) = &provider.payload else {
++            continue;
++        };
++        let key = Arc::as_ptr(nodes);
++        if reuse.contains_key(&key) {
++            continue;
++        }
++        if let Some(old) = previous.get(name).and_then(|p| p.payload.as_ref()) {
++            if nodes == old {
++                reuse.insert(key, old);
++            }
++        }
++    }
++    for nodes in providers.values_mut().filter_map(|p| p.payload.as_mut()) {
++        if let Some(old) = reuse.get(&Arc::as_ptr(nodes)) {
++            nodes.clone_from(old);
++        }
++    }
++}
++
+ async fn put_configs(
+     State(state): State<Arc<AppState>>,
+     Query(params): Query<HashMap<String, String>>,
+@@ -5580,6 +5631,10 @@ async fn put_configs(
          );
      }
  
-+    // A reused provider retains its original definition. Share equal inline
-+    // nodes before rebuilding so the new API snapshot uses the same allocation.
-+    if let Some(providers) = raw_config.proxy_providers.as_mut() {
-+        let live = state.raw_config.read();
-+        if let Some(previous) = &live.proxy_providers {
-+            for (name, provider) in providers {
-+                if let Some(old) = previous.get(name) {
-+                    if provider.payload.is_some() && provider.payload == old.payload {
-+                        provider.payload.clone_from(&old.payload);
-+                    }
-+                }
-+            }
-+        }
++    if raw_config.proxy_providers.is_some() {
++        reuse_provider_payloads(&mut raw_config, &state.raw_config.read());
 +    }
 +
      // Dropped on every rejection below, restoring the running listener's
      // binding; a TUN (re)spawn in the reconcile adopts it instead.
      if let Some(msg) = routing_mark_change_refused(&raw_config) {
-@@ -6455,19 +6491,17 @@ async fn put_configs(
+@@ -6455,19 +6510,17 @@ async fn put_configs(
          return reload_rejected(status, &msg);
      }
  
@@ -137,7 +163,7 @@ index 241f66aee02ed65745814d2ed8b3a1d09faebc05..28eee3d488969bbed402941169c5cb37
      )
      .await
      {
-@@ -6551,7 +6585,7 @@ async fn put_configs(
+@@ -6551,7 +6604,7 @@ async fn put_configs(
          }
      };
  
@@ -146,7 +172,7 @@ index 241f66aee02ed65745814d2ed8b3a1d09faebc05..28eee3d488969bbed402941169c5cb37
      // No old-policy setup can register after this cold reload completes.
      let mode = raw_config
          .mode
-@@ -6595,14 +6629,12 @@ async fn put_configs(
+@@ -6595,14 +6648,12 @@ async fn put_configs(
              store_selected: meowz_config::resolve_profile(&raw_config).store_selected,
              strict: raw_config.strict.unwrap_or(false),
              raw_proxy_providers: raw_config.proxy_providers.clone(),
@@ -164,7 +190,7 @@ index 241f66aee02ed65745814d2ed8b3a1d09faebc05..28eee3d488969bbed402941169c5cb37
      let (_lane, receipt) = run_owned_mutation(&state, mutation, |state| async move {
          swap_config_and_reconcile_tun(
              &state,
-@@ -6610,7 +6642,7 @@ async fn put_configs(
+@@ -6610,7 +6661,7 @@ async fn put_configs(
              publish,
              prior_resolver,
              preinstalled,
@@ -173,6 +199,34 @@ index 241f66aee02ed65745814d2ed8b3a1d09faebc05..28eee3d488969bbed402941169c5cb37
              None,
          )
          .await
+@@ -7481,6 +7532,27 @@ async fn get_listeners(State(state): State<Arc<AppState>>) -> Json<serde_json::V
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn reload_reunites_matching_payloads_without_modifying_live_nodes() {
++        let yaml = r#"
++proxy-providers:
++  left: {type: inline, payload: [{name: node, port: 1}]}
++  right: {type: inline, payload: [{name: node, port: 1}]}
++"#;
++        let live = meowz_config::parse_raw_yaml(&yaml.replacen("port: 1", "port: 2", 1)).unwrap();
++        let mut next = meowz_config::parse_raw_yaml(yaml).unwrap();
++        reuse_provider_payloads(&mut next, &live);
++        let old = live.proxy_providers.unwrap();
++        let new = next.proxy_providers.unwrap();
++        for name in ["left", "right"] {
++            assert!(Arc::ptr_eq(
++                new[name].payload.as_ref().unwrap(),
++                old["right"].payload.as_ref().unwrap(),
++            ));
++        }
++        assert_eq!(old["left"].payload.as_ref().unwrap()[0]["port"], 2);
++    }
++
+     #[test]
+     fn connections_interval_rejects_zero_and_garbage() {
+         // `0` and non-numeric input stay a 400 at the handler — the parser
 diff --git a/crates/meowz-api/tests/api_test.rs b/crates/meowz-api/tests/api_test.rs
 index d857d6bd4709d0403e281f608c7871d7f0cbda4f..62b58838226c1e7e207c91851232b7af6b4c02a0 100644
 --- a/crates/meowz-api/tests/api_test.rs
@@ -259,7 +313,7 @@ index d857d6bd4709d0403e281f608c7871d7f0cbda4f..62b58838226c1e7e207c91851232b7af
      let metadata = meowz_common::Metadata {
          dst_ip: Some("127.0.0.1".parse().unwrap()),
 diff --git a/crates/meowz-config/src/lib.rs b/crates/meowz-config/src/lib.rs
-index 705067363e02177f05a0f6bd99393dbea15ffd7f..cc367c91a2a9a18e84563e43c5195faed9df8cd8 100644
+index 705067363e02177f05a0f6bd99393dbea15ffd7f..9d1fea6a64f4753c513a319c0d220bd08dee2355 100644
 --- a/crates/meowz-config/src/lib.rs
 +++ b/crates/meowz-config/src/lib.rs
 @@ -1515,19 +1515,9 @@ pub fn parse_tun_config(
@@ -326,6 +380,41 @@ index 705067363e02177f05a0f6bd99393dbea15ffd7f..cc367c91a2a9a18e84563e43c5195fae
  const DNS_HIJACK_FORMS: &str = "(0.0.0.0:53, any:53, *:53, [::]:53)";
  
  /// Whether `entry` is one of [`DNS_HIJACK_FORMS`]' exact spellings.
+@@ -2501,7 +2517,12 @@ pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
+         |doc| -> Result<raw::RawConfig, anyhow::Error> {
+             let root: yaml_tree::SpannedNode =
+                 serde_saphyr::from_str_with_options(doc, yaml_options())?;
+-            yaml_tree::deserialize_config(&root, doc).map_err(Into::into)
++            let mut raw = yaml_tree::deserialize_config(&root, doc)?;
++            drop(root);
++            if let Some(providers) = &mut raw.proxy_providers {
++                proxy_provider::share_inline_payloads(providers);
++            }
++            Ok(raw)
+         },
+     )
+     .map_err(|e| anyhow::anyhow!("cannot spawn YAML parse thread: {e}"))??;
+@@ -4441,8 +4462,9 @@ fn materialize_proxy_providers(
+     let ipv6 = effective_ipv6(raw.ipv6);
+     let global_fp = raw.global_client_fingerprint.as_deref();
+     let mut out = HashMap::with_capacity(raw_map.len());
++    let mut texts = Default::default();
+     for (name, def) in raw_map {
+-        let mut inherited: Option<String> = None;
++        let mut inherited = None;
+         if let Some(provider) = live.get(name) {
+             if provider.matches_def(def, ipv6, global_fp) {
+                 out.insert(name.clone(), Arc::clone(provider));
+@@ -4470,7 +4492,8 @@ fn materialize_proxy_providers(
+             global_fp,
+             Some(Arc::clone(provider_dns_cell)),
+         ) {
+-            Ok(provider) => {
++            Ok(mut provider) => {
++                provider.share_inline_text(&mut texts);
+                 // A new file or inline provider's payload is local content —
+                 // validate it now so a strict candidate cannot commit a
+                 // payload the next boot would refuse (PUT /configs → 400
 diff --git a/crates/meowz-config/src/provider_payload.rs b/crates/meowz-config/src/provider_payload.rs
 index feeeb153a2acd28cbbdd0eb888aef267b0a78da1..8750e8425aee4b2e8c14857790006fca924ef26d 100644
 --- a/crates/meowz-config/src/provider_payload.rs
@@ -463,10 +552,216 @@ index 754fd7300bc4e4f4f9c2264af8e51f2ace3c12cc..81fdd4660b36cc5a515a50fed27b3a20
      /// declares the fingerprint only at the top level, so the node must
      /// inherit it — while the same node with neither a node nor a global
 diff --git a/crates/meowz-config/src/proxy_provider.rs b/crates/meowz-config/src/proxy_provider.rs
-index 721adf8c9f43abc0ed4ab83d719279329ec46993..d0d5991b36f1b7891f56e7747d690d0af172e196 100644
+index 721adf8c9f43abc0ed4ab83d719279329ec46993..d73fe1eb840680358a46f0027888189031c8b6a4 100644
 --- a/crates/meowz-config/src/proxy_provider.rs
 +++ b/crates/meowz-config/src/proxy_provider.rs
-@@ -2354,6 +2354,34 @@ mod tests {
+@@ -189,7 +189,7 @@ pub struct ProxyProvider {
+     /// `--config-string` run, or a cache the payload deadline never
+     /// wrote) that gap would make provider-backed selectors answer "no
+     /// proxy selected" (issue #974 review).
+-    last_payload: Mutex<Option<String>>,
++    last_payload: Mutex<Option<Arc<String>>>,
+     /// Plan usage reported with the payload this provider serves: the
+     /// `subscription-userinfo` header of the last fetch it accepted (`None`
+     /// when that fetch carried none), or, for a payload loaded from the
+@@ -273,7 +273,7 @@ fn split_exclude_types(raw: Option<&[String]>) -> Vec<String> {
+ 
+ enum Vehicle {
+     File(PathBuf),
+-    Inline(String),
++    Inline(Arc<String>),
+     Http {
+         url: String,
+         /// `None` = fetch to memory only (no containment root available for
+@@ -407,7 +407,55 @@ fn expect_string<'a>(
+         .ok_or_else(|| format!("proxy-provider '{provider}': override.{key} must be a string"))
+ }
+ 
++/// A subscription can repeat the entire node list under several filters.
++/// Share only immutable, equal lists within this document, never provider state.
++pub(crate) fn share_inline_payloads(providers: &mut HashMap<String, RawProxyProvider>) {
++    use std::collections::hash_map::Entry;
++    use std::hash::{BuildHasher, Hash, Hasher};
++
++    if providers.len() < 2 {
++        return;
++    }
++    let mut seen = HashMap::new();
++    for provider in providers
++        .values_mut()
++        .filter(|p| p.provider_type == "inline")
++    {
++        let Some(nodes) = &mut provider.payload else {
++            continue;
++        };
++        // A cheap bucket avoids hashing every field on each reload. A
++        // collision can only miss sharing: always compare the entire slice.
++        let mut key = seen.hasher().build_hasher();
++        key.write_usize(nodes.len());
++        for node in [nodes.first(), nodes.last()].into_iter().flatten() {
++            for field in ["name", "server", "port"] {
++                node.get(field).hash(&mut key);
++            }
++        }
++        match seen.entry(key.finish()) {
++            Entry::Vacant(slot) => {
++                slot.insert(Arc::clone(nodes));
++            }
++            Entry::Occupied(slot) if slot.get() == nodes => nodes.clone_from(slot.get()),
++            Entry::Occupied(_) => {}
++        }
++    }
++}
++
+ impl ProxyProvider {
++    /// Only immutable source bytes are shared, within one build. Each
++    /// provider still commits its own last-good payload after parsing.
++    pub(crate) fn share_inline_text(&mut self, pool: &mut std::collections::HashSet<Arc<String>>) {
++        if let Vehicle::Inline(text) = &mut self.vehicle {
++            if let Some(shared) = pool.get(text) {
++                text.clone_from(shared);
++            } else {
++                pool.insert(Arc::clone(text));
++            }
++        }
++    }
++
+     pub fn new(
+         name: &str,
+         raw: &RawProxyProvider,
+@@ -517,7 +565,7 @@ impl ProxyProvider {
+                 let payload = raw.payload.as_deref().unwrap_or_default();
+                 let text = serde_json::to_string(payload)
+                     .map_err(|e| format!("proxy-provider '{name}': invalid inline payload: {e}"))?;
+-                (Vehicle::Inline(text), "Inline")
++                (Vehicle::Inline(Arc::new(text)), "Inline")
+             }
+             t => return Err(format!("unknown proxy-provider type '{t}'")),
+         };
+@@ -715,7 +763,7 @@ impl ProxyProvider {
+     /// Bytes of the last committed payload — `None` until one parses
+     /// ([`Self::last_payload`]). A fingerprint-only rebuild hands them to
+     /// [`ProxyProvider::adopt_transferred_payload`] on the fresh provider.
+-    pub(crate) fn retained_payload(&self) -> Option<String> {
++    pub(crate) fn retained_payload(&self) -> Option<Arc<String>> {
+         self.last_payload.lock().clone()
+     }
+ 
+@@ -771,13 +819,13 @@ impl ProxyProvider {
+     ///
+     /// An HTTP fetch also returns the plan usage the response reported in
+     /// its `subscription-userinfo` header.
+-    async fn fetch_source(&self) -> Result<(String, Option<SubscriptionUserinfo>), String> {
++    async fn fetch_source(&self) -> Result<(Arc<String>, Option<SubscriptionUserinfo>), String> {
+         let registry = &self.dialer_registry;
+         match &self.vehicle {
+             Vehicle::Inline(text) => Ok((text.clone(), None)),
+             Vehicle::File(path) => tokio::fs::read_to_string(path)
+                 .await
+-                .map(|text| (text, None))
++                .map(|text| (Arc::new(text), None))
+                 .map_err(|e| {
+                     format!(
+                         "proxy-provider '{}': failed to read {:?}: {}",
+@@ -816,7 +864,7 @@ impl ProxyProvider {
+                     .and_then(SubscriptionUserinfo::parse);
+                 let text = String::from_utf8(response.body)
+                     .map_err(|e| format!("response body is not UTF-8: {e}"))?;
+-                Ok((text, userinfo))
++                Ok((Arc::new(text), userinfo))
+             }
+         }
+     }
+@@ -833,7 +881,7 @@ impl ProxyProvider {
+     /// may still be rejected (see [`Self::initial_load_blocking`]) — the
+     /// rejection itself is already reported, and the provider might never
+     /// be committed under this name.
+-    async fn fetch_content(&self, record_failure: bool) -> Result<(String, Source), String> {
++    async fn fetch_content(&self, record_failure: bool) -> Result<(Arc<String>, Source), String> {
+         let e = match self.fetch_source().await {
+             Ok((text, userinfo)) => return Ok((text, Source::Fetched(userinfo))),
+             Err(e) => e,
+@@ -848,20 +896,20 @@ impl ProxyProvider {
+                 warn!(provider = %self.name, error = %e, "HTTP provider fetch failed, trying cache");
+                 read_cache(cache_path.as_deref(), &self.name)
+                     .await
+-                    .map(|text| (text, Source::Cache))
++                    .map(|text| (Arc::new(text), Source::Cache))
+             }
+             Vehicle::File(_) | Vehicle::Inline(_) => Err(e),
+         }
+     }
+ 
+     /// Persist an accepted HTTP payload atomically for offline fallback.
+-    async fn write_cache(&self, text: String) {
++    async fn write_cache(&self, text: &str) {
+         if let Vehicle::Http {
+             cache_path: Some(cache_path),
+             ..
+         } = &self.vehicle
+         {
+-            crate::private_file::write_cache(cache_path, text.into_bytes()).await;
++            crate::private_file::write_cache(cache_path, text.as_bytes().to_vec()).await;
+         }
+     }
+ 
+@@ -933,7 +981,7 @@ impl ProxyProvider {
+     /// entry — the verdict belongs to the rebuild's return value.
+     async fn ingest(
+         &self,
+-        content: String,
++        content: Arc<String>,
+         source: Source,
+         ech: EchResolution,
+         record: bool,
+@@ -966,7 +1014,7 @@ impl ProxyProvider {
+         let (proxies, ech_resolved) = self.parse_proxies(&content, ech).await?;
+         match source {
+             Source::Fetched(userinfo) => {
+-                self.write_cache(content.clone()).await;
++                self.write_cache(&content).await;
+                 // Rewritten with the cache whether it changed or not, so
+                 // the two on disk always come from the same fetch.
+                 self.set_userinfo(userinfo);
+@@ -1065,7 +1113,7 @@ impl ProxyProvider {
+             return false;
+         }
+         let content = match tokio::fs::read_to_string(path).await {
+-            Ok(content) => content,
++            Ok(content) => Arc::new(content),
+             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+             Err(e) => {
+                 warn!(provider = %self.name, path = ?path, error = %e, "ignoring unreadable provider cache");
+@@ -1253,7 +1301,7 @@ impl ProxyProvider {
+     /// leaves the provider to the commit's detached fetch. Runs on a
+     /// scoped thread + `current_thread` runtime for the same reason
+     /// [`Self::initial_load_blocking`] does.
+-    pub(crate) fn adopt_transferred_payload(&self, content: String) -> anyhow::Result<()> {
++    pub(crate) fn adopt_transferred_payload(&self, content: Arc<String>) -> anyhow::Result<()> {
+         let name = self.name.clone();
+         let dispatch = tracing::dispatcher::get_default(Clone::clone);
+         std::thread::scope(|s| {
+@@ -1939,6 +1987,7 @@ pub async fn load_proxy_providers_within(
+ ) -> Result<HashMap<String, Arc<ProxyProvider>>, anyhow::Error> {
+     let mut result = HashMap::new();
+     let mut fetches = Vec::new();
++    let mut texts = Default::default();
+     for (name, raw) in raw_map {
+         let provider = match ProxyProvider::new_with_client_fingerprint(
+             name,
+@@ -1950,7 +1999,10 @@ pub async fn load_proxy_providers_within(
+             global_client_fingerprint,
+             dns_cell.cloned(),
+         ) {
+-            Ok(provider) => Arc::new(provider),
++            Ok(mut provider) => {
++                provider.share_inline_text(&mut texts);
++                Arc::new(provider)
++            }
+             Err(e) if strict => {
+                 return Err(anyhow::anyhow!(
+                     "proxy-provider '{name}' failed to load (strict mode): {e}"
+@@ -2354,6 +2406,100 @@ mod tests {
      use crate::raw::RawProxyProvider;
      use crate::test_support::{eventually, Origin, TestLogbook};
  
@@ -496,6 +791,72 @@ index 721adf8c9f43abc0ed4ab83d719279329ec46993..d0d5991b36f1b7891f56e7747d690d0a
 +        let changed: RawProxyProvider = serde_json::from_value(wire).unwrap();
 +        assert_ne!(identity, ProxyProvider::def_identity(&changed));
 +        assert_eq!(copy.payload.as_ref().unwrap()[0]["port"], 1080);
++    }
++
++    #[tokio::test]
++    async fn repeated_inline_lists_keep_independent_filters_and_overrides() {
++        let yaml = r#"
++proxy-providers:
++  left:
++    type: inline
++    filter: ^A
++    override: {additional-prefix: 'left-'}
++    payload:
++      - {name: A, type: socks5, server: 127.0.0.1, port: 1080}
++      - {name: B, type: socks5, server: 127.0.0.1, port: 1081}
++  right:
++    type: inline
++    filter: ^B
++    payload:
++      - {port: 1080, server: 127.0.0.1, type: socks5, name: A}
++      - {port: 1081, server: 127.0.0.1, type: socks5, name: B}
++"#;
++        let parse = |text: &str| {
++            crate::parse_raw_yaml(text)
++                .unwrap()
++                .proxy_providers
++                .unwrap()
++        };
++        let defs = parse(yaml);
++        let shared = |defs: &HashMap<String, RawProxyProvider>| {
++            Arc::ptr_eq(
++                defs["left"].payload.as_ref().unwrap(),
++                defs["right"].payload.as_ref().unwrap(),
++            )
++        };
++        assert!(shared(&defs));
++        let build = |name: &str| {
++            ProxyProvider::new(name, &defs[name], None, true, true, Default::default()).unwrap()
++        };
++        let mut texts = Default::default();
++        let mut left = build("left");
++        let mut right = build("right");
++        left.share_inline_text(&mut texts);
++        right.share_inline_text(&mut texts);
++        drop(texts);
++        left.refresh().await.unwrap();
++        assert!(right.proxies().is_empty());
++        assert!(right.retained_payload().is_none());
++        right.refresh().await.unwrap();
++        let accepted = left.retained_payload().unwrap();
++        assert!(Arc::ptr_eq(&accepted, &right.retained_payload().unwrap()));
++        let (source, _) = left.fetch_source().await.unwrap();
++        assert!(Arc::ptr_eq(&accepted, &source));
++        assert_eq!(slot_names(&left.slot), ["left-A"]);
++        assert_eq!(slot_names(&right.slot), ["B"]);
++
++        let changed = parse(&yaml.replacen("1080", "1082", 1));
++        // Same bucket, different transport settings must stay independent.
++        let other = parse(&yaml.replacen("port: 1080", "port: 1080, udp: true", 1));
++        assert!(!shared(&other));
++        assert!(!shared(&changed));
++        assert!(shared(&defs));
++        assert_eq!(defs["left"].payload.as_ref().unwrap()[0]["port"], 1080);
++        let mut reversed = defs.clone();
++        let payload = reversed.get_mut("left").unwrap().payload.as_mut().unwrap();
++        Arc::make_mut(payload).reverse();
++        share_inline_payloads(&mut reversed);
++        assert!(!shared(&reversed));
 +    }
 +
      fn raw_file_provider(path: &str) -> RawProxyProvider {

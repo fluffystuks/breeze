@@ -22,7 +22,7 @@ pub(crate) fn preview(
     let candidate = meowz::adapt_profile(paths, yaml)?;
     let binary = Core::MeowZ.binary(paths);
     if binary.is_file() {
-        prepare(paths, &candidate, &binary, pending_sub, timeout)?;
+        prepare(paths, candidate, &binary, pending_sub, timeout)?;
     }
     Ok(())
 }
@@ -31,14 +31,14 @@ pub(crate) fn preview(
 // API state, caches or the contents of arbitrary paths from a provider.
 pub(super) fn prepare(
     paths: &Paths,
-    yaml: &str,
+    candidate: meowz::AdaptedProfile,
     binary: &Path,
     pending_sub: Option<&str>,
     timeout: Duration,
-) -> Result<PrivateDir> {
+) -> Result<(PrivateDir, String)> {
     let deadline = Instant::now() + timeout;
+    let meowz::AdaptedProfile { yaml, document: cfg } = candidate;
     let dir = PrivateDir::new(&paths.cfg_dir).map_err(|e| e.to_string())?;
-    let cfg: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml).map_err(|_| "Ошибка YAML")?;
     let mut missing = Vec::new();
     // A warm profile needs neither bundled preset. Parse each at most once per preparation.
     let bundled = |yaml: &'static str, error: &'static str| {
@@ -122,14 +122,16 @@ pub(super) fn prepare(
             }
         }
     }
+    // The full provider payload is no longer needed during downloads or validation.
+    drop(cfg);
     download_rules(missing, deadline)?;
-    write_utf8_file(&dir.0.join("config.yaml"), yaml).map_err(|e| e.to_string())?;
+    write_utf8_file(&dir.0.join("config.yaml"), &yaml).map_err(|e| e.to_string())?;
     let remaining = deadline
         .checked_duration_since(Instant::now())
         .ok_or("Истекло время подготовки MeowZ")?;
     validate(binary, &dir.0, remaining)?;
     write_utf8_file(&dir.0.join(".managed-by-vpn"), "meowz\n").map_err(|e| e.to_string())?;
-    Ok(dir)
+    Ok((dir, yaml))
 }
 
 fn download_rules(missing: Vec<(std::path::PathBuf, String)>, deadline: Instant) -> Result<()> {

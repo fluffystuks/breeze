@@ -407,7 +407,7 @@ fn snapshot(paths: &Paths, account: &Account) -> Option<Subscription> {
     let (body, clash) = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
     Some(Subscription {
         body,
-        format: if clash { Format::Clash } else { Format::Uri },
+        format: if clash { Format::Clash(None) } else { Format::Uri },
         usage: account.usage.clone(),
         title: None,
     })
@@ -457,6 +457,8 @@ fn refresh_one(
     }
     // Avoid holding the update lock while downloading an inactive subscription.
     let Subscription { body, format, usage, title } = fetch(url, 20, false)?;
+    let clash = matches!(format, Format::Clash(_));
+    drop(format);
     let _lock = super::acquire_update_lock(paths, std::time::Duration::from_secs(10))?;
     let mut list = Accounts::load(paths)?;
     if !enabled(&list) || list.active.as_deref() == Some(url) {
@@ -466,7 +468,7 @@ fn refresh_one(
     let account = list.ensure(url);
     account.updated_at = now();
     let cache = account.cache(paths);
-    let data = serde_json::to_string(&(body, format == Format::Clash)).map_err(|e| e.to_string())?;
+    let data = serde_json::to_string(&(body, clash)).map_err(|e| e.to_string())?;
     super::save_config(paths, vec![(cache, data), list.file(paths)?])
 }
 
@@ -494,7 +496,7 @@ fn scheduled_selection_keeps_active_profile_untouched() {
     refresh_one(&paths, other, false, |_, _, _| {
         Ok(Subscription {
             body: "candidate".into(),
-            format: Format::Clash,
+            format: Format::Clash(None),
             usage: Usage::default(),
             title: Some("Test".into()),
         })
@@ -506,7 +508,7 @@ fn scheduled_selection_keeps_active_profile_untouched() {
     assert!(account.updated_at.is_some());
     let cached = snapshot(&paths, account).unwrap();
     assert_eq!(cached.body, "candidate");
-    assert_eq!(cached.format, Format::Clash);
+    assert!(matches!(cached.format, Format::Clash(None)));
     assert_eq!(fs::read_to_string(account.cache(&paths)).unwrap(), r#"["candidate",true]"#);
     account.scheduled = Some(false);
     assert!(snapshot(&paths, account).is_none());

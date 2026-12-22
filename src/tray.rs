@@ -528,11 +528,8 @@ mod native {
         Ok(cmd)
     }
 
-    fn subscription_result(result: Result<(), String>, count: Option<usize>) -> Toast {
-        let Err(text) = result else {
-            return Toast::subscription(count);
-        };
-        let reason = if text.starts_with("Не найден файл со ссылкой") {
+    fn subscription_error_reason(text: &str) -> Option<&'static str> {
+        Some(if text.starts_with("Не найден файл со ссылкой") {
             "Подписка не добавлена"
         } else if text.starts_with("Не удалось определить HWID") {
             "Не удалось определить HWID устройства"
@@ -543,6 +540,7 @@ mod native {
                 Some("Соединение оборвалось при согласовании TLS") => "Обрыв TLS при загрузке подписки",
                 Some("Ошибка согласования TLS") => "Ошибка TLS при загрузке подписки",
                 Some("Ошибка DNS") => "Ошибка DNS сервера подписки",
+                Some("Истекло время подключения") => "Истекло время подключения к серверу подписки",
                 _ => "Ошибка соединения с сервером подписки",
             }
         } else if text.starts_with("Ошибка: сервер не вернул ни Clash YAML") {
@@ -555,9 +553,17 @@ mod native {
         } else if text.starts_with("Не удалось применить") {
             "Ядро не приняло новый профиль"
         } else {
-            "Проверьте подключение и профиль подписки"
-        };
-        Toast::subscription_error(reason)
+            return None;
+        })
+    }
+
+    fn subscription_result(result: Result<(), String>, count: Option<usize>) -> Toast {
+        match result {
+            Ok(()) => Toast::subscription(count),
+            Err(error) => Toast::subscription_error(
+                subscription_error_reason(&error).unwrap_or("Проверьте подключение и профиль подписки"),
+            ),
+        }
     }
 
     fn select_core(paths: &Paths, id: &str) -> Result<(), String> {

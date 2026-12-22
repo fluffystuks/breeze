@@ -26,6 +26,10 @@ static void ignoreInput(int input) { (void)input; }
 static unsigned trayAppearanceChanges;
 static void trayAppearanceChangedForTest(void) { trayAppearanceChanges++; }
 
+static void settleAppearance(void) {
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+}
+
 static void checkTrayAppearance(void) {
     NSAppearance *original = NSApp.appearance;
     NSAppearance *light = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
@@ -38,12 +42,21 @@ static void checkTrayAppearance(void) {
     NSCAssert(!ml_tray_dark_appearance(), @"The light button must override the dark application");
     NSCAssert(trayAppearanceChanges == 1, @"Refresh the icon when observation starts");
 
+    for (int i = 0; i < 20; ++i) {
+        item.button.appearance = dark;
+        item.button.appearance = light;
+    }
+    settleAppearance();
+    NSCAssert(trayAppearanceChanges == 1, @"Ignore transient appearance changes during layout");
+
     item.button.appearance = dark;
+    settleAppearance();
     NSCAssert(ml_tray_dark_appearance(), @"Use the button's new appearance");
     NSCAssert(trayAppearanceChanges == 2, @"Refresh the icon after an appearance change");
 
-    ml_tray_stop_watching_appearance();
     item.button.appearance = light;
+    ml_tray_stop_watching_appearance();
+    settleAppearance();
     NSCAssert(trayAppearanceChanges == 2, @"Stop refreshing after removing the observer");
     [NSStatusBar.systemStatusBar removeStatusItem:item];
     NSApp.appearance = original;
@@ -66,7 +79,7 @@ int main(int argc, char **argv) {
         NSString *out = argc > 1 ? @(argv[1]) : nil;
         for (int i=0; out && i<3; i++) {
             NSApp.appearance = [NSAppearance appearanceNamed:i==0?NSAppearanceNameAqua:NSAppearanceNameDarkAqua];
-            ml_toast("Подключено","Нидерланды · 32 мс","ON",0x7cac65,0x9aba7a,1,0,i==2,ignoreInput);
+            ml_toast("Подключено","Нидерланды · 32 мс","ON",0x7cac65,0x9aba7a,1,0,i==2,false,ignoreInput);
             capture(toast.contentView,out,[NSString stringWithFormat:@"notify%d.png",i]);
             ml_hide_toast();
         }

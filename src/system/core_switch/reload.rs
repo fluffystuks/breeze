@@ -40,7 +40,7 @@ pub(crate) fn update_profile(
     let running = service.running()?;
     if running.is_none() || (changed_preset.is_some() && running == Some(Core::MeowZ)) {
         let candidate = meowz::adapt_profile(paths, yaml)?;
-        let staged = prepare(paths, &candidate, &Core::MeowZ.binary(paths), raw, timeout)?;
+        let (staged, _) = prepare(paths, candidate, &Core::MeowZ.binary(paths), raw, timeout)?;
         let restart = changed_preset.filter(|_| running.is_some());
         return install_profile(paths, &mut service, staged, files, restart);
     }
@@ -58,13 +58,7 @@ pub(crate) fn update_profile(
             "Для проверки выбора серверов при обновлении запустите управляемый MeowZ".into(),
         );
     }
-    let staged = prepare(
-        paths,
-        &candidate,
-        &Core::MeowZ.binary(paths),
-        raw,
-        timeout,
-    )?;
+    let (staged, candidate) = prepare(paths, candidate, &Core::MeowZ.binary(paths), raw, timeout)?;
     if action == Update::Restart {
         let preset = crate::presets::get_preset(paths);
         return install_profile(paths, &mut service, staged, files, Some(&preset));
@@ -202,7 +196,10 @@ fn migrate_dashboard(active: &str) -> Result<Option<String>> {
 fn migrate_only_dashboard() {
     let active = "external-ui: ui\nrules: [MATCH]\nmode: rule";
     let next = migrate_dashboard(active).unwrap().unwrap();
-    assert_eq!(profile_update(&next, &active.replace(": ui", ": ../ui"), None), Ok(Update::Unchanged));
+    let yaml = active.replace(": ui", ": ../ui");
+    let candidate = meowz::AdaptedProfile { document: serde_yaml_ng::from_str(&yaml).unwrap(), yaml };
+    let action = profile_update(&next, &candidate, None).unwrap();
+    assert_eq!(action, Update::Unchanged);
     assert!(migrate_dashboard(&next).unwrap().is_none());
 }
 
@@ -215,30 +212,31 @@ pub(super) enum Update {
 
 pub(super) fn profile_update(
     active: &str,
-    candidate: &str,
+    candidate: &meowz::AdaptedProfile,
     subscription: Option<(&Path, &str)>,
 ) -> Result<Update> {
-    let parse = |yaml: &str| {
-        serde_yaml_ng::from_str::<serde_yaml_ng::Mapping>(yaml)
-            .map_err(|_| "Некорректный профиль MeowZ".to_string())
-    };
-    let mut before = parse(active)?;
-    let mut after = parse(candidate)?;
-    let old_rules = before.remove("rules");
-    let new_rules = after.remove("rules");
-    if !new_rules.as_ref().is_some_and(serde_yaml_ng::Value::is_sequence) {
-        return Err("В профиле MeowZ отсутствует список rules".into());
-    }
-    if before != after {
-        return Ok(Update::Restart);
-    }
-    if old_rules != new_rules {
-        if let Some((source, new)) = subscription {
-            if fs::read_to_string(source).as_deref().ok() != Some(new) {
-                return Ok(Update::Restart);
-            }
+    let after = candidate.document.as_mapping().ok_or("Некорректный профиль MeowZ")?;
+    let new_rules = after
+        .get("rules")
+        .filter(|rules| rules.is_sequence())
+        .ok_or("В профиле MeowZ отсутствует список rules")?;
+    if active != candidate.yaml {
+        let mut before = serde_yaml_ng::from_str::<serde_yaml_ng::Mapping>(active)
+            .map_err(|_| "Некорректный профиль MeowZ")?;
+        let old_rules = before.remove("rules");
+        // Only the candidate still has its rules key. Compare all other fields by name.
+        if before.len() + 1 != after.len()
+            || before.iter().any(|(key, value)| after.get(key) != Some(value))
+        {
+            return Ok(Update::Restart);
         }
-        return Ok(Update::Rules);
+        if old_rules.as_ref() != Some(new_rules) {
+            let changed = subscription.is_some_and(|(source, new)| {
+                fs::read_to_string(source).as_deref().ok() != Some(new)
+            });
+            let action = if changed { Update::Restart } else { Update::Rules };
+            return Ok(action);
+        }
     }
     // Both mappings and rules match. Only a local file provider can refresh in place.
     if subscription.is_some() {

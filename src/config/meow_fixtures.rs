@@ -26,7 +26,7 @@ rules:
 fn fixture(preset: &str, clash: bool) -> Value {
     let custom = "DOMAIN,override.test,REJECT";
     let yaml = build_profile(
-        clash.then_some(NODE),
+        clash.then(|| profile::clash_document(NODE, None).unwrap()),
         "rule",
         "sample",
         preset,
@@ -210,7 +210,7 @@ fn adapter_shares_dashboard_and_preserves_return_to_mihomo() {
         for preset in ["smart-ru", "smart-ru-lite", "custom", "provider"] {
             let build = || {
                 build_profile(
-                    source,
+                    source.map(|s| profile::clash_document(s, None).unwrap()),
                     "rule",
                     "sample",
                     preset,

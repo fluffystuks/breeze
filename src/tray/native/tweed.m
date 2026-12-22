@@ -276,10 +276,6 @@ static bool darkAppearance(NSAppearance *appearance) {
     return [match isEqualToString:NSAppearanceNameDarkAqua];
 }
 
-bool ml_tray_dark_appearance(void) {
-    return darkAppearance(trayButton.effectiveAppearance ?: NSApp.effectiveAppearance);
-}
-
 @interface MLTrayAppearanceObserver : NSObject
 @end
 
@@ -287,10 +283,21 @@ static MLTrayAppearanceObserver *trayAppearanceObserver;
 static void (*trayAppearanceChanged)(void);
 static bool lastTrayDarkAppearance;
 
+// Status changes during layout must use the same settled theme as the observer.
+bool ml_tray_dark_appearance(void) {
+    return trayButton ? lastTrayDarkAppearance : darkAppearance(NSApp.effectiveAppearance);
+}
+
 @implementation MLTrayAppearanceObserver
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
                        change:(NSDictionary *)change context:(void *)context {
-    bool dark = ml_tray_dark_appearance();
+    // Setting the status image can transiently change effectiveAppearance
+    // during layout. Only publish the final appearance after layout settles.
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(refresh) object:nil];
+    [self performSelector:@selector(refresh) withObject:nil afterDelay:0.15];
+}
+- (void)refresh {
+    bool dark = darkAppearance(trayButton.effectiveAppearance);
     if (dark != lastTrayDarkAppearance) {
         lastTrayDarkAppearance = dark;
         trayAppearanceChanged();
@@ -302,7 +309,7 @@ void ml_tray_watch_appearance(const void *statusItem, void (*changed)(void)) {
     trayButton = ((__bridge NSStatusItem *)statusItem).button;
     if (!trayButton) return;
     trayAppearanceChanged = changed;
-    lastTrayDarkAppearance = ml_tray_dark_appearance();
+    lastTrayDarkAppearance = darkAppearance(trayButton.effectiveAppearance);
     trayAppearanceObserver = [MLTrayAppearanceObserver new];
     [trayButton addObserver:trayAppearanceObserver forKeyPath:@"effectiveAppearance" options:0 context:NULL];
     changed();
@@ -310,6 +317,7 @@ void ml_tray_watch_appearance(const void *statusItem, void (*changed)(void)) {
 
 void ml_tray_stop_watching_appearance(void) {
     if (!trayAppearanceObserver) return;
+    [NSObject cancelPreviousPerformRequestsWithTarget:trayAppearanceObserver];
     [trayButton removeObserver:trayAppearanceObserver forKeyPath:@"effectiveAppearance"];
     trayAppearanceObserver = nil;
     trayButton = nil;

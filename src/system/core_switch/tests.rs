@@ -1,7 +1,4 @@
-use super::reload::{
-    refresh_subscription, reload_rules, replace_subscription,
-    profile_update, Update,
-};
+use super::reload::{refresh_subscription, reload_rules, replace_subscription, Update};
 use super::*;
 use Core::{MeowZ, Mihomo};
 const LIMIT: Duration = Duration::from_secs(10);
@@ -167,6 +164,74 @@ fn repeat_handover_with_nonwritable_runtime_files() {
     }
 }
 
+// Some validation fixtures deliberately omit groups or contain malformed YAML.
+fn parsed(yaml: &str) -> Result<meowz::AdaptedProfile> {
+    Ok(meowz::AdaptedProfile {
+        yaml: yaml.to_owned(),
+        document: serde_yaml_ng::from_str(yaml).map_err(|_| "Ошибка YAML")?,
+    })
+}
+
+fn prepare(
+    paths: &Paths,
+    yaml: &str,
+    binary: &Path,
+    sub: Option<&str>,
+    timeout: Duration,
+) -> Result<PrivateDir> {
+    validation::prepare(paths, parsed(yaml)?, binary, sub, timeout).map(|(dir, _)| dir)
+}
+
+fn profile_update(active: &str, candidate: &str, sub: Option<(&Path, &str)>) -> Result<Update> {
+    let profile = parsed(candidate)?;
+    let action = reload::profile_update(active, &profile, sub)?;
+    assert_eq!(profile.document, serde_yaml_ng::from_str::<serde_yaml_ng::Value>(candidate).unwrap());
+    Ok(action)
+}
+
+#[test]
+fn identical_profile_still_requires_valid_rules() {
+    for yaml in ["rules: [", "mode: rule", "rules: invalid", "rules: []\nrules: []"] {
+        assert!(profile_update(yaml, yaml, None).is_err());
+    }
+}
+
+#[test]
+fn adapted_profile_checks_provider_paths_for_every_action() {
+    let (_dir, paths) = fixture();
+    let yaml = r#"
+external-ui: ui
+proxies: [{name: 'true', type: http, server: 127.0.0.1, port: 1}]
+proxy-providers: {sub: {type: file, path: ../sub.txt}}
+proxy-groups: [{name: choice, type: select, include-all: true}]
+rules: ['MATCH,choice']
+"#;
+    let active = meowz::adapt(yaml).unwrap();
+    for (before, expected) in [
+        (active.clone(), Update::Unchanged),
+        (active.replace("MATCH,choice", "MATCH,DIRECT"), Update::Rules),
+        (active.replace("../sub.txt", "./sub.txt"), Update::Restart),
+    ] {
+        let candidate = meowz::adapt_profile(&paths, yaml).unwrap();
+        assert_eq!(reload::profile_update(&before, &candidate, None).unwrap(), expected);
+        assert_eq!(candidate.document["external-ui"], "../ui");
+        assert_eq!(candidate.document["proxy-groups"][0]["proxies"][0], "true");
+        let result = validation::prepare(&paths, candidate, &paths.mihomo_bin, None, LIMIT);
+        assert!(result.err().unwrap().contains("за пределами"));
+    }
+}
+
+#[test]
+fn profile_comparison_ignores_formatting_but_detects_fields_on_either_side() {
+    let yaml = "mode: rule\nrules: [MATCH]\nproxies: []";
+    let reordered = "proxies: []\nrules:\n  - MATCH\nmode: rule\n";
+    assert_eq!(profile_update(yaml, reordered, None), Ok(Update::Unchanged));
+    for other in ["mode: rule\nrules: [MATCH]", "mode: rule\nrules: [MATCH]\ndns: {}"] {
+        assert_eq!(profile_update(yaml, other, None), Ok(Update::Restart));
+        assert_eq!(profile_update(other, yaml, None), Ok(Update::Restart));
+    }
+}
+
 #[test]
 fn choose_profile_update_for_running_meowz() {
     let config = "mode: rule\nrules: ['MATCH,choice']".to_owned();
@@ -284,13 +349,21 @@ fn validation_uses_private_profile_and_only_its_dependencies() {
     fs::write(p.sub_txt(), "test").unwrap();
     fs::create_dir(p.cfg_dir.join("rule-sets")).unwrap();
     fs::write(p.cfg_dir.join("rule-sets/list.yaml"), "payload: []").unwrap();
-    let yaml = "proxy-providers: {sub: {path: ./sub.txt}}\nrule-providers: {a: {path: ./rule-sets/list.yaml}}";
+    let yaml = "proxy-providers: {sub: {type: file, path: ./sub.txt}}\nrule-providers: {a: {path: ./rule-sets/list.yaml}}\nrules: []";
     let tmp = prepare(&p, yaml, Path::new("/usr/bin/true"), None, LIMIT).unwrap();
     assert_eq!(fs::read_to_string(tmp.0.join("sub.txt")).unwrap(), "test");
     assert!(tmp.0.join("rule-sets/list.yaml").exists());
     assert!(!tmp.0.join("core.txt").exists());
     drop(tmp);
-    let next = prepare(&p, yaml, Path::new("/usr/bin/true"), Some("updated"), LIMIT).unwrap();
+    let candidate = parsed(yaml).unwrap();
+    let action = reload::profile_update(yaml, &candidate, Some((&p.sub_txt(), "updated"))).unwrap();
+    assert_eq!(action, Update::Unchanged);
+    let (next, written) = validation::prepare(
+        &p, candidate, Path::new("/usr/bin/true"), Some("updated"), LIMIT,
+    ).unwrap();
+    assert_eq!(written, yaml);
+    assert_eq!(fs::read_to_string(next.0.join("config.yaml")).unwrap(), yaml);
+    assert!(next.0.join("rule-sets/list.yaml").is_file());
     assert_eq!(
         fs::read_to_string(next.0.join("sub.txt")).unwrap(),
         "updated"

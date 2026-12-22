@@ -269,7 +269,14 @@ fn update_locked(
 
     // The smoke fixture supplies a YAML file provider instead of URI links.
     let file_fixture = local_fixture && raw_body.starts_with("proxies:\n") && !raw_body.contains("proxy-groups:");
-    let is_clash = format == Format::Clash && !file_fixture;
+    let clash = match format {
+        Format::Clash(parsed) if !file_fixture => Some(profile::clash_document(&raw_body, parsed)?),
+        other => {
+            drop(other);
+            None
+        }
+    };
+    let is_clash = clash.is_some();
     if file_fixture {
         println!("Обновляю тестовый файловый провайдер sub");
     } else if !is_clash {
@@ -283,7 +290,7 @@ fn update_locked(
         saved_rules.as_deref()
     };
     let cfg_yaml = build_profile(
-        is_clash.then_some(raw_body.as_str()), &saved_mode, &api_secret, &preset, custom,
+        clash, &saved_mode, &api_secret, &preset, custom,
     )?;
     if let Some((_, after)) = rules_edit {
         let has_rules = after.lines().map(str::trim).any(|s| !s.is_empty() && !s.starts_with('#'));
@@ -505,7 +512,7 @@ mod tests {
             let update = |before, after| {
                 let cached = Subscription {
                     body: "proxies: []\nrules:\n  - MATCH,REJECT\n".into(),
-                    format: if clash { Format::Clash } else { Format::Uri },
+                    format: if clash { Format::Clash(None) } else { Format::Uri },
                     usage: Default::default(),
                     title: None,
                 };

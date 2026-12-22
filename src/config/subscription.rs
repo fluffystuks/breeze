@@ -1,6 +1,7 @@
 #[cfg(target_os = "linux")]
 use crate::paths::read_trimmed;
 use base64::Engine;
+use serde_yaml_ng::Value;
 #[cfg(windows)]
 use std::env;
 #[cfg(not(windows))]
@@ -9,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use super::accounts::Usage;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Format {
-    Clash,
+    // Disk snapshots store the original body and format only.
+    Clash(Option<Value>),
     Uri,
 }
 
@@ -27,8 +28,8 @@ impl Subscription {
         let title = super::title::read(&response);
         let usage = Usage::parse(response.header("Subscription-Userinfo"));
         let body = response.into_string().map_err(|e| format!("Ошибка чтения ответа: {e}"))?;
-        let format = if is_clash_yaml(&body, require_nodes) {
-            Format::Clash
+        let format = if let Some(doc) = parse_clash(&body, require_nodes) {
+            Format::Clash(Some(doc))
         } else if is_uri_subscription(&body) {
             Format::Uri
         } else {
@@ -57,12 +58,12 @@ const FALLBACK_UAS: &[&str] = &[
     "HiddifyNext/2.0.5",
 ];
 
-fn is_clash_yaml(text: &str, require_nodes: bool) -> bool {
+fn parse_clash(text: &str, require_nodes: bool) -> Option<Value> {
     if !text.contains("proxies") && !text.contains("proxy-providers") {
-        return false;
+        return None;
     }
     // An empty fallback must not displace a usable URI subscription.
-    serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).is_ok_and(|root| {
+    serde_yaml_ng::from_str::<Value>(text).ok().filter(|root| {
         root["proxies"].as_sequence().is_some_and(|v| !require_nodes || !v.is_empty())
             || root["proxy-providers"].as_mapping().is_some_and(|v| !require_nodes || !v.is_empty())
     })
@@ -163,7 +164,7 @@ pub(super) fn fetch_subscription(url: &str, timeout_secs: u64, local_fixture: bo
         let response = agent.get(url).timeout(remaining()?).call()
             .map_err(|e| format!("Локальная подписка: {e}"))?;
         if response.status() == 200 {
-            if let Some(data) = Subscription::read(response, false)?.filter(|s| s.format == Format::Clash) {
+            if let Some(data) = Subscription::read(response, false)?.filter(|s| matches!(s.format, Format::Clash(_))) {
                 return Ok(data);
             }
         }
@@ -182,6 +183,28 @@ fn dropped_handshake(t: &ureq::Transport) -> bool {
         && std::error::Error::source(t)
             .and_then(|e| e.downcast_ref::<std::io::Error>())
             .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof)
+}
+
+fn retryable_fetch(error: &ureq::Error) -> bool {
+    match error {
+        ureq::Error::Status(502 | 504, _) => true,
+        ureq::Error::Transport(t) => {
+            dropped_handshake(t)
+                || matches!(t.kind(), ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed)
+                || (t.kind() == ureq::ErrorKind::Io
+                    && std::error::Error::source(t)
+                        .and_then(|e| e.downcast_ref::<std::io::Error>())
+                        .is_some_and(|e| {
+                            matches!(
+                                e.kind(),
+                                std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::ConnectionAborted
+                                    | std::io::ErrorKind::UnexpectedEof
+                            )
+                        }))
+        }
+        _ => false,
+    }
 }
 
 // Transport's Display includes the complete subscription URL, including its token.
@@ -221,9 +244,11 @@ fn fetch_remote(
         dev_os.to_ascii_lowercase()
     );
     let mut first = request(&ua).timeout(remaining()?).call();
-    // Only retry a dropped handshake, before the HTTP request was sent.
-    if matches!(&first, Err(ureq::Error::Transport(t)) if dropped_handshake(t)) {
-        first = request(&ua).timeout(remaining()?).call();
+    // Retry a transient failure once within the existing download deadline.
+    if first.as_ref().is_err_and(retryable_fetch) {
+        if let Ok(timeout) = remaining() {
+            first = request(&ua).timeout(timeout).call();
+        }
     }
 
     // Keep the first URI response together with its own account metadata.
@@ -231,7 +256,7 @@ fn fetch_remote(
     match first {
         Ok(resp) => {
             candidate = Subscription::read(resp, false)?;
-            if let Some(data @ Subscription { format: Format::Clash, .. }) = candidate {
+            if let Some(data @ Subscription { format: Format::Clash(_), .. }) = candidate {
                 return Ok(data);
             }
         }
@@ -293,9 +318,50 @@ fn fallback_preserves_windows_device_headers() {
     let result = fetch_remote(&agent, &url, || Ok(Duration::from_secs(3)), device).unwrap();
     server.join().unwrap();
     assert_eq!(result.body, "proxies: []");
-    assert_eq!(result.format, Format::Clash);
+    assert!(matches!(result.format, Format::Clash(Some(_))));
     assert_eq!(result.title.as_deref(), Some("Home"));
     assert_eq!(result.usage, super::accounts::Usage::parse(Some("total=5; download=0; upload=0")));
+}
+
+#[test]
+fn temporary_gateway_failure_retries_the_same_subscription_request() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let mut user_agents = Vec::new();
+        for (status, body) in [("502 Bad Gateway", ""), ("200 OK", "proxies: []")] {
+            let (mut socket, _) = listener.accept().unwrap();
+            let agent = BufReader::new(&socket)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("user-agent: ")
+                        .map(str::to_owned)
+                })
+                .unwrap();
+            user_agents.push(agent);
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ).unwrap();
+        }
+        assert_eq!(user_agents[0], user_agents[1]);
+    });
+    let agent = ureq::AgentBuilder::new().try_proxy_from_env(false).build();
+    let result = fetch_remote(
+        &agent,
+        &url,
+        || Ok(Duration::from_secs(2)),
+        ("test".into(), "macOS", "15".into(), "MacBook"),
+    ).unwrap();
+    server.join().unwrap();
+    assert!(matches!(result.format, Format::Clash(Some(_))));
 }
 
 #[test]
@@ -359,14 +425,52 @@ fn fallback_keeps_uri_and_metadata_on_unsupported_response_or_deadline() {
         }, ("test".into(), "Windows", "10".into(), "PC")).unwrap();
         server.join().unwrap();
         assert_eq!(result.body, "vless://test@example.invalid:443");
-        assert_eq!(result.format, Format::Uri);
+        assert!(matches!(result.format, Format::Uri));
         assert_eq!(result.usage, super::accounts::Usage::parse(Some("total=10; download=0; upload=0")));
         assert_eq!(result.title.as_deref(), Some("First"));
     }
 }
 
 #[test]
+fn fresh_and_cached_clash_profiles_match_after_merge_and_filtering() {
+    use super::profile::{build_profile, clash_document};
+    let raw = "base: &base {type: http, server: 127.0.0.1, port: 1}
+proxies:
+  - {<<: *base, name: test}
+listeners: [{name: unwanted}]
+rules: ['MATCH,test']
+";
+    for body in [raw.to_string(), format!("---\r\n{}...\r\n", raw.replace('\n', "\r\n"))] {
+        let response = ureq::Response::new(200, "OK", &body).unwrap();
+        let fresh = Subscription::read(response, true).unwrap().unwrap();
+        let Format::Clash(Some(parsed)) = fresh.format else { panic!("expected Clash") };
+        let nodes = parsed["proxies"].as_sequence().unwrap().as_ptr();
+        let doc = clash_document(&fresh.body, Some(parsed)).unwrap();
+        if body == raw {
+            assert_eq!(doc["proxies"].as_sequence().unwrap().as_ptr(), nodes);
+        }
+        let build = |value| build_profile(Some(value), "rule", "test", "provider", None).unwrap();
+        let yaml = build(doc);
+        assert_eq!(yaml, build(clash_document(&body, None).unwrap()));
+        let result: Value = serde_yaml_ng::from_str(&yaml).unwrap();
+        assert_eq!(result["proxies"][0]["server"], "127.0.0.1");
+        assert!(result.get("base").is_none() && result.get("listeners").is_none());
+    }
+}
+
+#[test]
+fn clash_detection_does_not_bypass_document_checks() {
+    use super::profile::clash_document;
+    let raw = "--- {proxies: []}\n";
+    let parsed = parse_clash(raw, false).unwrap();
+    assert!(clash_document(raw, Some(parsed)).is_err());
+    assert!(parse_clash("proxies: []\n---\nproxies: []", false).is_none());
+    assert!(parse_clash("proxies: []\nproxies: []", false).is_none());
+}
+
+#[test]
 fn clash_detection_checks_root_keys() {
+    let is_clash_yaml = |s: &str, required| parse_clash(s, required).is_some();
     assert!(!is_clash_yaml("proxies: []", true));
     assert!(is_clash_yaml("proxies: [{name: A}]", true));
     assert!(is_clash_yaml("'proxies': []", false));
