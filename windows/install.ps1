@@ -17,7 +17,25 @@ if ($setupService) {
         throw 'Служба поддерживает только стандартный профиль Windows.'
     }
 }
+# An x64 setup process under ARM64 emulation can report AMD64 in both
+# environment variables. Ask Windows which machine runs the native system.
+if (-not ('MihomoLite.NativeMachine' -as [type])) {
+    Add-Type -Namespace MihomoLite -Name NativeMachine -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)]
+public static extern bool IsWow64Process2(System.IntPtr process, out ushort guest, out ushort nativeMachine);
+'@
+}
 $cpu = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+[uint16]$guest = 0
+[uint16]$machine = 0
+try {
+    if ([MihomoLite.NativeMachine]::IsWow64Process2([IntPtr](-1), [ref]$guest, [ref]$machine)) {
+        if ($machine -eq 0xAA64) { $cpu = 'ARM64' }
+        elseif ($machine -eq 0x8664) { $cpu = 'AMD64' }
+    }
+} catch [System.EntryPointNotFoundException] {
+    # Older Windows versions only expose the environment variables.
+}
 switch ($cpu) {
     "ARM64" {
         $arch = $coreArch = "arm64"

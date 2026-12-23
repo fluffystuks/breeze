@@ -77,7 +77,13 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPReq
         run("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
             "windows/build-setup.ps1", "-Script", script)
         setup = asset.parent / "mihomo-lite-windows-setup.exe"
-        run(setup, "/quiet")
+        # WinExe needs an explicit stderr handle for /quiet diagnostics.
+        with (asset.parent / "setup-error.log").open("wb") as errors:
+            try:
+                run(setup, "/quiet", stderr=errors)
+            except subprocess.SubprocessError:
+                print((asset.parent / "setup-error.log").read_text(errors="replace"), file=sys.stderr)
+                raise
         shortcut = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/mihomo-lite.lnk"
         assert shortcut.is_file()
         run("powershell.exe", "-NoProfile", "-Command",
