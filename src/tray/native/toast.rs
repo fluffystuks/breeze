@@ -18,6 +18,8 @@ pub(super) enum Kind {
     UpToDate,
     Inactive,
     Available,
+    #[cfg(any(windows, target_os = "macos"))]
+    Switch,
     Warning,
     Error,
     Pending,
@@ -27,7 +29,15 @@ pub(super) use platform::draw_lamp;
 use Kind::*;
 
 #[derive(PartialEq, Debug)]
+pub(super) enum Action {
+    Upgrade,
+    #[cfg(any(windows, target_os = "macos"))]
+    Switch(Box<super::tools::SwitchRequest>),
+}
+
+#[derive(PartialEq, Debug)]
 pub(super) struct Toast {
+    action: Option<Action>,
     kind: Kind,
     title: &'static str,
     detail: String,
@@ -42,6 +52,7 @@ impl Toast {
         status: &'static str,
     ) -> Self {
         Self {
+            action: None,
             kind,
             title,
             detail: detail.into(),
@@ -61,6 +72,8 @@ impl Toast {
         match self.kind {
             Success | UpToDate => (drift::GREEN, 0x9ABA7A),
             Inactive => (drift::OFF, 0xA19884),
+            #[cfg(any(windows, target_os = "macos"))]
+            Switch => (0xCC9547, 0xDBB276),
             Available | Warning | Pending => (0xCC9547, 0xDBB276),
             Error => (0xB44E39, 0xD47C66),
         }
@@ -73,6 +86,8 @@ impl Toast {
             Available => timing::UPDATE,
             Warning => timing::WARNING,
             Error => timing::ERROR,
+            #[cfg(any(windows, target_os = "macos"))]
+            Switch => return None,
             Pending => return None,
         })
     }
@@ -145,12 +160,25 @@ impl Toast {
         )
     }
     pub(super) fn available(version: &str) -> Self {
-        Self::new(
+        let mut toast = Self::new(
             Available,
             "Доступна новая версия",
             format!("{VERSION} → {version}"),
             "NEW",
-        )
+        );
+        toast.action = Some(Action::Upgrade);
+        toast
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) fn switch(request: super::tools::SwitchRequest) -> Self {
+        let (title, detail) = match request.target {
+            super::Core::MeowZ => ("Переключиться на MeowZ?", format!(
+                "Экспериментальное ядро · {}. Связь может прерваться. Если запуск недоступен, сохранится только выбор ядра.", request.preset)),
+            super::Core::Mihomo => ("Вернуться к mihomo?", "VPN может ненадолго отключиться.".into()),
+        };
+        let mut toast = Self::new(Switch, title, detail, "VPN");
+        toast.action = Some(Action::Switch(Box::new(request)));
+        toast
     }
     fn check_error() -> Self {
         Self::new(
@@ -162,6 +190,8 @@ impl Toast {
     }
     fn priority(&self) -> u8 {
         match (self.kind, self.status) {
+            #[cfg(any(windows, target_os = "macos"))]
+            (Switch, _) => 3,
             (Error, _) => 3,
             (_, "ERR") => 2,
             (Available | Warning, _) => 1,
@@ -176,6 +206,8 @@ pub(super) enum Input {
     Leave,
     Close,
     Upgrade,
+    #[cfg(any(windows, target_os = "macos"))]
+    Switch(super::Core),
 }
 
 thread_local! {
@@ -295,17 +327,21 @@ impl Center {
         self.close = None;
         self.paused = None;
     }
-    pub(super) fn handle(&mut self, input: Input) -> bool {
-        let Some(active) = &self.active else { return false };
+    pub(super) fn handle(&mut self, input: Input) -> Option<Action> {
+        let active = self.active.as_mut()?;
         let now = Instant::now();
+        let confirmed = match (&active.action, input) {
+            (Some(Action::Upgrade), Input::Upgrade) => true,
+            #[cfg(any(windows, target_os = "macos"))]
+            (Some(Action::Switch(request)), Input::Switch(target)) => request.target == target,
+            _ => false,
+        };
+        if confirmed && !self.animation.as_ref().is_some_and(|a| a.closing) {
+            let action = active.action.take();
+            self.hide();
+            return action;
+        }
         match input {
-            Input::Upgrade => {
-                if active.kind != Available || self.animation.as_ref().is_some_and(|a| a.closing) {
-                    return false;
-                }
-                self.hide();
-                return true;
-            }
             Input::Close => self.dismiss(now),
             Input::Enter => {
                 self.hovered = true;
@@ -319,8 +355,9 @@ impl Center {
                     self.close = Some(now + d.max(timing::RESUME_MIN))
                 }
             }
+            _ => {}
         }
-        false
+        None
     }
     fn advance(&mut self, now: Instant) {
         let Some(a) = self.animation.as_mut() else {
@@ -537,20 +574,48 @@ pub(crate) fn preview(example: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn switch_requires_matching_confirmation_and_unchanged_settings() {
+        use super::super::{tools::SwitchRequest, Core, Paths};
+        let dir = crate::paths::PrivateDir::new(&std::env::temp_dir()).unwrap();
+        let paths = Paths {
+            cfg_dir: dir.0.clone(),
+            mihomo_bin: dir.0.join("mihomo"),
+        };
+        let prompt = || Toast::switch(SwitchRequest::new(&paths, Core::MeowZ));
+        let mut c = Center::default();
+        c.show(prompt());
+        c.show(Toast::available("9.9.9"));
+        assert!(c.close.is_none());
+        assert!(c.handle(Input::Upgrade).is_none());
+        assert!(c.handle(Input::Switch(Core::Mihomo)).is_none());
+        assert!(c.handle(Input::Close).is_none());
+        assert!(c.handle(Input::Switch(Core::MeowZ)).is_none());
+
+        c.show(prompt());
+        let Some(Action::Switch(request)) = c.handle(Input::Switch(Core::MeowZ)) else {
+            panic!("expected confirmation");
+        };
+        assert!(c.handle(Input::Switch(Core::MeowZ)).is_none());
+        std::fs::write(paths.preset_txt(), "custom").unwrap();
+        assert_eq!(request.apply(&paths), Err("Ядро или пресет изменились. Повторите выбор"));
+    }
+
     #[test]
     fn update_actions_and_timeout() {
         let mut c = Center::default();
         c.show(Toast::available("9.9.9"));
-        assert!(!c.handle(Input::Enter));
+        assert!(c.handle(Input::Enter).is_none());
         assert_eq!(c.active.as_ref().unwrap().duration(), Some(Duration::from_secs(15)));
         assert!(c.close.is_none() && c.paused.is_some());
-        assert!(!c.handle(Input::Close));
+        assert!(c.handle(Input::Close).is_none());
         assert!(c.active.is_none());
         c.show(Toast::available("9.9.9"));
-        assert!(c.handle(Input::Upgrade));
-        assert!(!c.handle(Input::Upgrade));
+        assert_eq!(c.handle(Input::Upgrade), Some(Action::Upgrade));
+        assert!(c.handle(Input::Upgrade).is_none());
         c.show(Toast::check_error());
-        assert!(!c.handle(Input::Upgrade));
+        assert!(c.handle(Input::Upgrade).is_none());
         assert_eq!(c.active.unwrap().duration(), Some(timing::WARNING));
     }
 

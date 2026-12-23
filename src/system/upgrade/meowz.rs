@@ -47,10 +47,14 @@ pub(in crate::system) fn desktop_archive() -> Result<(Vec<u8>, &'static str), St
     ) else {
         return Err("Для этой сборки клиента не задан пакет MeowZ. Используйте vpn upgrade meowz <файл> <SHA256>".into());
     };
+    let file = if tag == "meowz-packages" {
+        format!("{archive}.zip")
+    } else {
+        format!("{}.meowz.zip", super::release_asset_name())
+    };
     let url = format!(
-        "https://github.com/{}/releases/download/{tag}/{}.meowz.zip",
-        crate::paths::GITHUB_REPO,
-        super::release_asset_name()
+        "https://github.com/{}/releases/download/{tag}/{file}",
+        crate::paths::GITHUB_REPO
     );
     println!("Скачиваем MeowZ…");
     let bytes = artifact(&url, archive)?;

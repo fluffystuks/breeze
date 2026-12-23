@@ -33,6 +33,8 @@ const TEXT: u32 = 0xBFE0EE;
 thread_local! {
     static HANDLE:Cell<HWND>=const{Cell::new(null_mut())};
     static ROWS:RefCell<Vec<Row>>=const{RefCell::new(Vec::new())};
+    static SORT:Cell<usize>=const{Cell::new(0)};
+    static HIDE_FAILED:Cell<bool>=const{Cell::new(true)};
     static FAVORITES:Cell<bool>=const{Cell::new(false)};
     static ONLINE:Cell<bool>=const{Cell::new(false)};
     static SMALL:Cell<HFONT>=const{Cell::new(null_mut())};
@@ -116,9 +118,21 @@ unsafe fn draw_control(id: usize, item: &DRAWITEMSTRUCT) {
     }
     let pressed = item.itemState & ODS_SELECTED != 0;
     let disabled = item.itemState & ODS_DISABLED != 0;
-    let tab = id >= 11;
+    let tab = matches!(id, 11 | 12);
+    let sort = matches!(id, 20..=22);
+    let chosen = sort && id == 20 + SORT.get();
     let active = (id == 12) == FAVORITES.get();
-    if tab {
+    if id == 3 {
+        let on = HIDE_FAILED.get();
+        let fill = if on { 0x88BCA6 } else { 0x293235 };
+        let track = RECT { left: px(3), top: px(8), right: px(31), bottom: px(24) };
+        rounded(dc, track, px(16), fill, fill);
+        let x = if on { 17 } else { 5 };
+        SetDCBrushColor(dc, if on { BACKGROUND } else { 0x90AAB6 });
+        SelectObject(dc, GetStockObject(NULL_PEN));
+        Ellipse(dc, px(x), px(10), px(x + 12), px(22));
+        r.left += px(33);
+    } else if tab {
         let line = RECT {
             top: r.bottom - px(if active { 2 } else { 1 }),
             ..r
@@ -127,6 +141,7 @@ unsafe fn draw_control(id: usize, item: &DRAWITEMSTRUCT) {
         FillRect(dc, &line, GetStockObject(DC_BRUSH) as HBRUSH);
     } else {
         let fill = match (id, disabled, pressed) {
+            (_, _, false) if chosen => 0x8BBED8,
             (5, true, _) => 0x5B7685,
             (5, _, true) => 0x98CCE5,
             (5, _, _) => 0x8BBED8,
@@ -135,7 +150,7 @@ unsafe fn draw_control(id: usize, item: &DRAWITEMSTRUCT) {
         };
         rounded(dc, r, px(14), fill, 0x394C54);
     }
-    let ink = if id == 5 {
+    let ink = if id == 5 || (chosen && !pressed) {
         0x202A30
     } else if disabled || (tab && !active) {
         0x809AA6
@@ -144,7 +159,7 @@ unsafe fn draw_control(id: usize, item: &DRAWITEMSTRUCT) {
     };
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, ink);
-    SelectObject(dc, FONT.get());
+    SelectObject(dc, if sort || id == 3 { SMALL.get() } else { FONT.get() });
     let mut title = vec![0; GetWindowTextLengthW(item.hwndItem) as usize + 1];
     GetWindowTextW(item.hwndItem, title.as_mut_ptr(), title.len() as i32);
     InflateRect(&mut r, -px(5), -px(4));
@@ -306,7 +321,7 @@ unsafe fn draw_row(item: &DRAWITEMSTRUCT, row: &Row) {
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_DRAWITEM if matches!(wp, 5..=7 | 11 | 12 | 16) && !PAPER.get().is_null() => {
+        WM_DRAWITEM if matches!(wp, 3 | 5..=7 | 11 | 12 | 16 | 20..=22) && !PAPER.get().is_null() => {
             draw_control(wp, &*(lp as *const DRAWITEMSTRUCT));
             return 1;
         }
@@ -341,7 +356,17 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_ERASEBKGND if !PAPER.get().is_null() => {
             let mut r = std::mem::zeroed();
             GetClientRect(hwnd, &mut r);
-            FillRect(wp as HDC, &r, PAPER.get());
+            let dc = wp as HDC;
+            FillRect(dc, &r, PAPER.get());
+            let saved = SaveDC(dc);
+            let px = |n: i32| n * GetDpiForWindow(hwnd) as i32 / 96;
+            let search = RECT { left: px(16), top: px(60), right: px(444), bottom: px(96) };
+            rounded(dc, search, px(16), SURFACE, 0x6C9DB9);
+            SetDCPenColor(dc, 0x90AAB6);
+            Ellipse(dc, px(27), px(71), px(38), px(82));
+            MoveToEx(dc, px(36), px(80), null_mut());
+            LineTo(dc, px(41), px(85));
+            RestoreDC(dc, saved);
             return 1;
         }
         WM_CTLCOLORLISTBOX if lp as HWND == GetDlgItem(hwnd, 8) && !PAPER.get().is_null() => {
@@ -378,6 +403,18 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
                 (2, CBN_SELCHANGE) => {
                     super::action(2, SendMessageW(from, CB_GETCURSEL, 0, 0) as i32, "")
+                }
+                (20..=22, 0) if !PAPER.get().is_null() => {
+                    SORT.set((id - 20) as usize);
+                    for button in 20..=22 {
+                        InvalidateRect(GetDlgItem(hwnd, button), null(), 0);
+                    }
+                    super::action(2, id - 20, "");
+                }
+                (3, 0) if !PAPER.get().is_null() => {
+                    HIDE_FAILED.set(!HIDE_FAILED.get());
+                    InvalidateRect(from, null(), 0);
+                    super::action(3, i32::from(HIDE_FAILED.get()), "");
                 }
                 (3, 0) => super::action(3, SendMessageW(from, BM_GETCHECK, 0, 0) as i32, ""),
                 (5..=7 | 11 | 12, 0) => super::action(id, selected(), ""),
@@ -486,7 +523,7 @@ pub(super) fn show(tweed: bool) {
         FAVORITES.set(false);
         let add = |id: usize, class, title: &str, flags: u32, x, y, width, height| {
             let flags = match (tweed, id) {
-                (true, 5..=7 | 11 | 12) => BS_OWNERDRAW as u32,
+                (true, 3 | 5..=7 | 11 | 12 | 20..=22) => BS_OWNERDRAW as u32,
                 (true, 16) => SS_OWNERDRAW,
                 (true, 8) => flags & !WS_BORDER,
                 _ => flags,
@@ -506,12 +543,7 @@ pub(super) fn show(tweed: bool) {
                 null(),
             );
             if tweed {
-                let theme = match id {
-                    2 => w!("DarkMode_CFD"),
-                    3 => w!(""), // Let WM_CTLCOLORSTATIC color the checkbox caption.
-                    _ => w!("DarkMode_Explorer"),
-                };
-                SetWindowTheme(child, theme, null());
+                SetWindowTheme(child, w!("DarkMode_Explorer"), null());
             }
             let face = if matches!(id, 9 | 14 | 15 | 17 | 18) {
                 SMALL.get()
@@ -544,11 +576,11 @@ pub(super) fn show(tweed: bool) {
             1,
             w!("EDIT"),
             "",
-            WS_BORDER | ES_AUTOHSCROLL as u32,
-            16,
-            63,
-            428,
-            28,
+            ES_AUTOHSCROLL as u32 | if tweed { 0 } else { WS_BORDER },
+            if tweed { 47 } else { 16 },
+            if tweed { 69 } else { 63 },
+            if tweed { 385 } else { 428 },
+            if tweed { 21 } else { 28 },
         );
         SendMessageW(
             edit,
@@ -556,32 +588,41 @@ pub(super) fn show(tweed: bool) {
             1,
             w!("Поиск сервера или страны") as isize,
         );
-        let sort = add(
-            2,
-            w!("COMBOBOX"),
-            "",
-            CBS_DROPDOWNLIST as u32,
-            16,
-            103,
-            204,
-            120,
-        );
-        for label in ["По задержке", "По названию", "Избранные сначала"]
-        {
-            SendMessageW(sort, CB_ADDSTRING, 0, wide(label).as_ptr() as isize);
+        if tweed {
+            SORT.set(0);
+            HIDE_FAILED.set(true);
+            add(20, w!("BUTTON"), "Задержка", 0, 16, 105, 80, 30);
+            add(21, w!("BUTTON"), "А–Я", 0, 99, 105, 47, 30);
+            add(22, w!("BUTTON"), "★ Сначала", 0, 149, 105, 89, 30);
+            add(3, w!("BUTTON"), "Скрыть недоступные", 0, 252, 104, 192, 32);
+        } else {
+            let sort = add(
+                2,
+                w!("COMBOBOX"),
+                "",
+                CBS_DROPDOWNLIST as u32,
+                16,
+                103,
+                204,
+                120,
+            );
+            for label in ["По задержке", "По названию", "Избранные сначала"]
+            {
+                SendMessageW(sort, CB_ADDSTRING, 0, wide(label).as_ptr() as isize);
+            }
+            SendMessageW(sort, CB_SETCURSEL, 0, 0);
+            add(
+                3,
+                w!("BUTTON"),
+                "Скрыть недоступные",
+                BS_AUTOCHECKBOX as u32,
+                239,
+                102,
+                205,
+                28,
+            );
+            SendMessageW(GetDlgItem(hwnd, 3), BM_SETCHECK, 1, 0);
         }
-        SendMessageW(sort, CB_SETCURSEL, 0, 0);
-        add(
-            3,
-            w!("BUTTON"),
-            "Скрыть недоступные",
-            BS_AUTOCHECKBOX as u32,
-            239,
-            102,
-            205,
-            28,
-        );
-        SendMessageW(GetDlgItem(hwnd, 3), BM_SETCHECK, 1, 0);
         let list = add(
             8,
             w!("LISTBOX"),

@@ -34,7 +34,7 @@ pub(super) struct RunningClient {
 impl RunningClient {
     pub(super) fn detect() -> Option<Self> {
         // On Linux current_exe can point to a deleted file after replacement.
-        let exe = std::env::current_exe().ok()?;
+        let exe = crate::paths::client_executable().ok()?;
         let id = executable_id(&exe).ok()?;
         Some(Self { exe, id })
     }

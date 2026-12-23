@@ -551,7 +551,8 @@ mod tests {
         release.join().unwrap();
         assert!(update_lock(&paths).is_err());
         drop(startup);
-        assert!(update_lock(&paths).is_ok());
+        // A concurrent fork can retain the descriptor briefly until exec.
+        acquire_update_lock(&paths, Duration::from_secs(1)).unwrap();
     }
 
     #[test]

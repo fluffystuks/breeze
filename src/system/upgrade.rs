@@ -103,6 +103,26 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
         .map_err(|e| format!("Не удалось открыть блокировку обновления: {e}"))?;
     lock.try_lock().map_err(|e| format!("Не удалось заблокировать обновление клиента: {e}"))?;
 
+    #[cfg(target_os = "macos")]
+    {
+        let exe = env::current_exe().map_err(|e| e.to_string())?;
+        if let Some(prefix) = crate::paths::brew_prefix(&exe) {
+            let client = prefix.join("opt/mihomo-lite/bin/vpn");
+            let brew = prefix.join("bin/brew");
+            for args in [&["update"][..], &["upgrade", "fluffystuks/tap/mihomo-lite"]] {
+                let status = Command::new(&brew).args(args).status()
+                    .map_err(|e| format!("Не удалось запустить Homebrew: {e}"))?;
+                if !status.success() {
+                    return Err("Не удалось обновить mihomo-lite через Homebrew".into());
+                }
+            }
+            check_client_version(&client, &remote)
+                .map_err(|_| format!("В Homebrew ещё нет v{remote}. Повторите brew upgrade mihomo-lite позже."))?;
+            // The running tray watches the opt symlink and reloads after the lock is released.
+            return finish_client_upgrade(paths, &client, remote, false);
+        }
+    }
+
     let asset = release_asset_name();
     let tag = format!("v{remote}");
     let base = format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}");
@@ -184,10 +204,16 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
         return Err(e);
     }
 
+    finish_client_upgrade(paths, &current_exe, remote, tray_was_running)
+}
+
+fn finish_client_upgrade(
+    paths: &Paths, current_exe: &Path, remote: String, tray_was_running: bool,
+) -> Result<bool, String> {
     #[cfg(windows)]
     {
         // Only the replacement binary contains the new launcher and migration code.
-        let sync = hidden(&current_exe).env("MIHOMO_SYNC_LAUNCHER", "1").status();
+        let sync = hidden(current_exe).env("MIHOMO_SYNC_LAUNCHER", "1").status();
         if !sync.is_ok_and(|status| status.success()) {
             eprintln!("Не удалось обновить лаунчер. Повторите настройку через vpn status.");
         }
@@ -196,9 +222,9 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
     #[cfg(any(windows, target_os = "macos"))]
     let kernel = {
         #[cfg(windows)]
-        let mut child = hidden(&current_exe);
+        let mut child = hidden(current_exe);
         #[cfg(target_os = "macos")]
-        let mut child = Command::new(&current_exe);
+        let mut child = Command::new(current_exe);
         child.args(["upgrade", "client"])
             .env("MIHOMO_SYNC_MEOWZ", meowz::BINARY_HASH.unwrap_or(""))
             .status()
@@ -215,12 +241,12 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
 
     println!("Клиент mihomo-lite обновлён: v{VERSION} -> v{remote}");
     if tray_was_running {
-        if let Err(e) = spawn_tray_at(&current_exe) {
+        if let Err(e) = spawn_tray_at(current_exe) {
             eprintln!("Не удалось вернуть значок трея: {e}");
         }
     }
     #[cfg(any(windows, target_os = "macos"))]
-    if !kernel.is_ok_and(|s| s.success()) && !tray_reloads_itself {
+    if !kernel.is_ok_and(|s| s.success()) && env::var("MIHOMO_TRAY_UPGRADE").as_deref() != Ok("1") {
         return Err("Клиент обновлён. Повторите обновление MeowZ через vpn upgrade client".into());
     }
     Ok(true)

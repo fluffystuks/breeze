@@ -61,9 +61,23 @@ jobs:
       asset: ${{ matrix.asset }}
       bin: ${{ matrix.bin }}
 
+  setup:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build universal Windows installer
+        shell: powershell
+        run: |
+          & ./windows/build-setup.ps1 -Preview:($env:GITHUB_REF -eq 'refs/heads/develop')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mihomo-lite-windows-setup.exe
+          path: dist/mihomo-lite-windows-setup.exe
+          if-no-files-found: error
+
   windows-preview:
     if: github.ref == 'refs/heads/develop'
-    needs: windows
+    needs: [windows, setup]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -81,7 +95,7 @@ jobs:
         run: |
           cp VERSION dist/
           cd dist
-          clients=(mihomo-lite-windows-{amd64,arm64}.exe{,.meowz.zip})
+          clients=(mihomo-lite-windows-setup.exe mihomo-lite-windows-{amd64,arm64}.exe{,.meowz.zip})
           for client in "${clients[@]}"; do test -s "$client"; done
           sha256sum "${clients[@]}" > SHA256SUMS.txt
 
@@ -102,7 +116,12 @@ jobs:
           overwrite_files: true
           make_latest: false
           fail_on_unmatched_files: true
-          body: Windows develop build from ${{ github.sha }}
+          body: |
+            [Установщик Windows (x64 и ARM64)](https://github.com/${{ github.repository }}/releases/download/develop-windows/mihomo-lite-windows-setup.exe)
+
+            Запустите EXE и нажмите «Установить». Архивы MeowZ клиент загрузит сам при выборе этого ядра.
+
+            Windows develop build from ${{ github.sha }}
           target_commitish: ${{ github.sha }}
           prerelease: true
 
@@ -118,7 +137,7 @@ jobs:
     permissions:
       contents: write
     name: Publish GitHub Release
-    needs: [build, windows]
+    needs: [build, windows, setup]
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     concurrency:
@@ -149,12 +168,17 @@ jobs:
           cp VERSION dist/
           cd dist
           clients=(
+            mihomo-lite-windows-setup.exe
             mihomo-lite-darwin-arm64{,.meowz.zip}
             mihomo-lite-linux-{amd64,arm64}{,-tray}
             mihomo-lite-windows-{amd64,arm64}.exe{,.meowz.zip}
           )
           for client in "${clients[@]}"; do test -s "$client"; done
-          sha256sum "${clients[@]}" > SHA256SUMS.txt
+          if [[ "$GITHUB_REF" == refs/heads/develop ]]; then
+            sha256sum "${clients[@]}" > SHA256SUMS.txt
+          else
+            sha256sum mihomo-lite-* | grep -v '[.]meowz[.]zip$' > SHA256SUMS.txt
+          fi
 
       - name: Publish complete release
         if: github.ref != 'refs/heads/develop'
@@ -177,7 +201,36 @@ jobs:
               exit 1
             fi
           fi
-          gh release create "$TAG" dist/* --target "$GITHUB_SHA" --generate-notes --latest
+          bash meowz/publish.sh
+          repo="https://github.com/$GITHUB_REPOSITORY"
+          cat > install.md <<EOF
+          ## Установка
+
+          **Windows** · [Скачать установщик EXE для x64 и ARM64]($repo/releases/download/$TAG/mihomo-lite-windows-setup.exe)
+
+          Запустите файл и нажмите «Установить». Программа сама выберет версию для вашего компьютера.
+
+          **macOS (Apple Silicon)** · \`brew install fluffystuks/tap/mihomo-lite\` · [Инструкция]($repo/blob/$TAG/README.md#macos-apple-silicon)
+
+          **Linux** · [Установка на x64 и ARM64]($repo/blob/$TAG/README.md#linux)
+
+          Для обычной установки скачивать другие файлы из раздела Assets не нужно.
+          EOF
+          # GitHub displays the label after # and keeps the original download URL.
+          assets=(
+            'dist/mihomo-lite-windows-setup.exe#Windows · Установщик EXE (x64 и ARM64)'
+            'dist/mihomo-lite-windows-amd64.exe#Windows x64 · Клиент для ручной установки'
+            'dist/mihomo-lite-windows-arm64.exe#Windows ARM64 · Клиент для ручной установки'
+            'dist/mihomo-lite-darwin-arm64#macOS Apple Silicon · Клиент для ручной установки'
+            'dist/mihomo-lite-linux-amd64#Linux x64 · Консольный клиент'
+            'dist/mihomo-lite-linux-amd64-tray#Linux x64 · Клиент с треем'
+            'dist/mihomo-lite-linux-arm64#Linux ARM64 · Консольный клиент'
+            'dist/mihomo-lite-linux-arm64-tray#Linux ARM64 · Клиент с треем'
+            'dist/SHA256SUMS.txt#SHA-256 · Контрольные суммы файлов'
+            'dist/VERSION#VERSION · Номер версии для автообновления'
+          )
+          gh release create "$TAG" "${assets[@]}" --target "$GITHUB_SHA" --generate-notes --latest \
+            --notes-file install.md
 
       - name: Check preview branch tip
         if: github.ref == 'refs/heads/develop'
@@ -197,7 +250,12 @@ jobs:
           overwrite_files: true
           make_latest: false
           fail_on_unmatched_files: true
-          body: Develop build from ${{ github.sha }}
+          body: |
+            [Установщик Windows (x64 и ARM64)](https://github.com/${{ github.repository }}/releases/download/develop-windows/mihomo-lite-windows-setup.exe)
+
+            [Установка предрелиза для macOS и Linux](https://github.com/${{ github.repository }}/blob/develop/README.md#предварительная-сборка-из-develop)
+
+            Develop build from ${{ github.sha }}
           target_commitish: ${{ github.sha }}
           prerelease: true
 

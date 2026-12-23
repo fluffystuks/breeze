@@ -143,7 +143,8 @@ pub(super) fn refresh() {
         if let Some(rows) = super::appearance::snapshot() {
             // Create the replacement before retiring the old menu to retain focus.
             let next = Popup::create(rows, anchor, null_mut(), old.proxy.clone());
-            if !next.is_null() {
+            if let Some(menu) = get(next) {
+                menu.restore_selection(&old);
                 DestroyWindow(old.hwnd);
             }
         }
@@ -376,6 +377,24 @@ impl Popup {
         }
         hwnd
     }
+    unsafe fn restore_selection(&self, old: &Self) {
+        let Some(index) = old.child_row.get().or(old.selected.get()) else { return };
+        let target = &old.rows[index];
+        let Some(i) = self.rows.iter().position(|row| {
+            if target.children.is_empty() {
+                row.id == target.id
+            } else {
+                !row.children.is_empty() && row.title == target.title
+            }
+        }) else { return };
+        self.select(Some(i));
+        if let Some(previous) = get(old.child.get()) {
+            self.activate(false, false);
+            if let Some(child) = get(self.child.get()) {
+                child.restore_selection(&previous);
+            }
+        }
+    }
     unsafe fn collapse(&self) {
         self.child_row.set(None);
         let child = self.child.replace(null_mut());
@@ -407,7 +426,7 @@ impl Popup {
         if row.children.is_empty() {
             if execute {
                 self.collapse();
-                if row.id != "vpn_on" {
+                if matches!(row.id.as_str(), "servers" | "ui" | "quit" | "upgrade_client") {
                     close();
                 }
                 let _ = self

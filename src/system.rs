@@ -673,6 +673,13 @@ pub fn cmd_uninstall(paths: &Paths) -> i32 {
                 if (Test-Path -LiteralPath $dir) {
                     Remove-Item -LiteralPath $dir -Recurse -Force
                 }
+                $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'mihomo-lite.lnk'
+                if (Test-Path -LiteralPath $link) {
+                    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
+                    if ($shortcut.TargetPath -eq (Join-Path $dir 'vpn-launcher.exe')) {
+                        Remove-Item -LiteralPath $link -Force
+                    }
+                }
                 $bin = Join-Path $dir 'bin'
                 $path = [Environment]::GetEnvironmentVariable('Path', 'User')
                 if ($path) {

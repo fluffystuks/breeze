@@ -107,7 +107,7 @@ impl Window {
                 let status = match result {
                     Ok(url) => {
                         self.url = Some(url);
-                        "Ссылка добавлена. Название получим от провайдера."
+                        "Ссылка добавлена. Сохраните профиль для проверки."
                     }
                     Err(e) => e,
                 };
@@ -116,7 +116,7 @@ impl Window {
             Event::Saved => {
                 self.saved = true;
                 self.url = None;
-                self.render("Профиль проверен. Подключаем VPN…");
+                self.render("Профиль проверен. Сохраняем настройки…");
             }
             Event::Done(result) => {
                 self.connecting = false;
@@ -128,7 +128,11 @@ impl Window {
                     self.saved = false;
                     self.url = None;
                     if let Err(e) = result {
-                        let _ = proxy.send_event(UserEvent::Notice(e, true));
+                        let _ = proxy.send_event(UserEvent::Toast(super::Toast::settings_error(e)));
+                    } else {
+                        let _ = proxy.send_event(UserEvent::Toast(super::Toast::completed(
+                            "Профиль сохранён. Подключите VPN в трее",
+                        )));
                     }
                 } else if let Err(e) = result {
                     self.render(e);
@@ -162,7 +166,7 @@ impl Window {
                 }
                 self.connecting = true;
                 self.render(if self.saved {
-                    "Подключаем VPN…"
+                    "Сохраняем настройки…"
                 } else {
                     "Загружаем подписку и проверяем профиль…"
                 });
@@ -175,14 +179,7 @@ impl Window {
                             accounts::setup(&paths, &url, preset.name())?;
                             let _ = reply.send_event(UserEvent::Setup(Event::Saved));
                         }
-                        configure(&paths, startup, connect)?;
-                        if system::cmd_on(&paths, true) != 0 {
-                            return Err("Не удалось запустить VPN. Проверьте права и службу.");
-                        }
-                        if !crate::api::wait_for_api(&paths) {
-                            return Err("Ядро не ответило. Проверьте статус VPN в трее.");
-                        }
-                        Ok(())
+                        configure(&paths, startup, connect)
                     })();
                     let _ = reply.send_event(UserEvent::Setup(Event::Done(result)));
                     let state = super::fetch_state(&paths, &super::cached_update(&paths));

@@ -229,6 +229,26 @@ pub(super) fn offer_meowz(paths: &Paths) {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) struct SwitchRequest {
+    pub target: super::Core,
+    pub preset: String,
+    info: CoreInfo,
+}
+
+impl SwitchRequest {
+    pub fn new(paths: &Paths, target: super::Core) -> Self {
+        Self { target, preset: presets::get_preset(paths), info: CoreInfo::read(paths) }
+    }
+
+    pub fn apply(self, paths: &Paths) -> Result<Option<&'static str>> {
+        if self != Self::new(paths, self.target) || self.info.managed.is_err() {
+            return Err("Ядро или пресет изменились. Повторите выбор");
+        }
+        apply_core(paths, self.target.name())
+    }
+}
+
 fn core(paths: &Paths, id: &str) -> Result<Option<&'static str>> {
     let info = CoreInfo::read(paths);
     let managed = info
@@ -242,8 +262,6 @@ fn core(paths: &Paths, id: &str) -> Result<Option<&'static str>> {
     let question = match id {
         "upgrade" => format!("Обновить ядро {managed}? VPN может ненадолго отключиться."),
         "core:install" => "Установить MeowZ из релиза mihomo-lite? Выбор ядра сохранится.".into(),
-        "core:meowz" => format!("Выбрать экспериментальное ядро MeowZ? Пресет: {}. Возможен краткий перерыв связи. Если запуск недоступен, может сохраниться только предпочтение.",presets::get_preset(paths)),
-        "core:mihomo" => "Вернуться к mihomo? VPN может ненадолго отключиться.".into(),
         _ => return Err("Неизвестное действие"),
     };
     if dialog("confirm", &question, "")?.is_none() {
@@ -260,7 +278,10 @@ fn core(paths: &Paths, id: &str) -> Result<Option<&'static str>> {
             Err("Не удалось обновить ядро. Проверьте права и подключение")
         };
     }
-    let target = id.trim_start_matches("core:");
+    apply_core(paths, "install")
+}
+
+fn apply_core(paths: &Paths, target: &str) -> Result<Option<&'static str>> {
     if let Err(e) = super::select_core(paths, target) {
         window(
             "Не удалось изменить ядро",

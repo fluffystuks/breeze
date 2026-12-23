@@ -393,11 +393,16 @@ enum Action {
     All { auto: bool },
 }
 
+fn probe_workers(windows_meowz: bool) -> usize {
+    if windows_meowz { 160 } else { 64 }
+}
+
 // Do not join stalled HTTP workers on the result path. Late replies go
 // only to this run's private channel, which is dropped at the deadline.
 fn probe(
     names: Vec<String>,
     timeout: Duration,
+    workers: usize,
     session: &Arc<()>,
     measure: impl Fn(&str) -> u64 + Send + Sync + 'static,
     mut progress: impl FnMut(usize),
@@ -406,7 +411,7 @@ fn probe(
     let total = names.len();
     let work = Arc::new((names, AtomicUsize::new(0), measure));
     let (tx, rx) = mpsc::channel();
-    for _ in 0..total.min(64) {
+    for _ in 0..total.min(workers) {
         let work = work.clone();
         let tx = tx.clone();
         let window = Arc::downgrade(session);
@@ -491,10 +496,15 @@ impl Picker {
                     _ => state.servers.clone(),
                 };
                 let total = names.len();
+                let windows_meowz = cfg!(windows)
+                    && state.cores.as_ref().is_some_and(|info| {
+                        info.managed == Ok(crate::core::Core::MeowZ)
+                    });
                 let map = probe(
                     names,
                     // The controller gets 3 seconds, plus one for local API overhead.
                     Duration::from_secs(4),
+                    probe_workers(windows_meowz),
                     &session,
                     move |name| api::measure_delay(&paths, name).unwrap_or(0),
                     |done| {
@@ -767,6 +777,26 @@ fn mixed_choices_keep_groups_selectable_but_never_probe_them() {
 }
 
 #[test]
+fn windows_meowz_large_probe_finishes_within_shared_deadline() {
+    let window = Arc::new(());
+    let session = window.clone();
+    let results = probe(
+        (0..457).map(|i| i.to_string()).collect(),
+        Duration::from_secs(4),
+        probe_workers(true),
+        &session,
+        |name| {
+            thread::sleep(Duration::from_millis(900));
+            if name.parse::<usize>().unwrap() < 7 { 0 } else { 50 }
+        },
+        |_| {},
+    );
+    assert_eq!(results.len(), 457);
+    assert_eq!(results.values().filter(|&&ms| ms > 0).count(), 450);
+    assert_eq!(results["456"], 50);
+}
+
+#[test]
 fn stalled_probe_keeps_completed_results() {
     let window = Arc::new(());
     let session = window.clone();
@@ -775,6 +805,7 @@ fn stalled_probe_keeps_completed_results() {
     let results = probe(
         vec!["slow".into(), "fast".into(), "offline".into()],
         Duration::from_millis(300),
+        probe_workers(false),
         &session,
         move |name| match name {
             "slow" => {
@@ -803,6 +834,7 @@ fn single_probe_only_updates_requested_server() {
     delays.extend(probe(
         vec!["B".into()],
         Duration::from_secs(1),
+        probe_workers(false),
         &session,
         |name| {
             assert_eq!(name, "B");

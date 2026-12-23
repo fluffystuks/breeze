@@ -7,6 +7,32 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASE_CHANNEL: &str = "latest/download";
 pub const GITHUB_REPO: &str = "fluffystuks/mihomo-lite";
 
+// Homebrew removes old Cellar versions. LaunchAgents and the tray must follow opt.
+#[cfg(target_os = "macos")]
+pub(crate) fn brew_prefix(exe: &Path) -> Option<PathBuf> {
+    // macOS may return the launch symlink (bin/vpn or opt/...) from current_exe.
+    let resolved = exe.canonicalize().ok()?;
+    keg_prefix(&resolved).map(Path::to_owned)
+}
+
+#[cfg(target_os = "macos")]
+fn keg_prefix(exe: &Path) -> Option<&Path> {
+    let formula = exe.parent()?.parent()?.parent()?;
+    if !exe.ends_with("bin/vpn") || !formula.ends_with("Cellar/mihomo-lite") {
+        return None;
+    }
+    formula.parent()?.parent()
+}
+
+pub(crate) fn client_executable() -> io::Result<PathBuf> {
+    let exe = env::current_exe()?;
+    #[cfg(target_os = "macos")]
+    if let Some(prefix) = brew_prefix(&exe) {
+        return Ok(prefix.join("opt/mihomo-lite/bin/vpn"));
+    }
+    Ok(exe)
+}
+
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub cfg_dir: PathBuf,
@@ -225,6 +251,29 @@ pub fn read_trimmed(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_mihomo_lite_kegs_use_brew() {
+        let path = Path::new("/opt/homebrew/Cellar/mihomo-lite/1.3.16_1/bin/vpn");
+        assert_eq!(keg_prefix(path), Some(Path::new("/opt/homebrew")));
+        for other in ["/Users/test/.local/bin/vpn", "/opt/homebrew/Cellar/other/1/bin/vpn",
+                      "/tmp/mihomo-lite/1/bin/vpn", "/opt/homebrew/Cellar/mihomo-lite/1/bin/tool"] {
+            assert_eq!(keg_prefix(Path::new(other)), None);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn brew_resolves_linked_client() {
+        let work = PrivateDir::new(&env::temp_dir()).unwrap();
+        let keg = work.0.join("Cellar/mihomo-lite/1.3.16/bin");
+        fs::create_dir_all(&keg).unwrap();
+        fs::write(keg.join("vpn"), b"").unwrap();
+        let link = work.0.join("vpn");
+        std::os::unix::fs::symlink(keg.join("vpn"), &link).unwrap();
+        assert_eq!(brew_prefix(&link), Some(work.0.canonicalize().unwrap()));
+    }
 
     #[test]
     fn private_files_and_cleanup() {

@@ -72,7 +72,23 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPReq
         install = ["bash", "-c", source, "install.sh"]
     if develop:
         install.append("-Develop" if windows else "--develop")
-    run(*install)
+    if windows:
+        # Exercise the GUI install path against this runner's local release mirror.
+        run("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+            "windows/build-setup.ps1", "-Script", script)
+        setup = asset.parent / "mihomo-lite-windows-setup.exe"
+        run(setup, "/quiet")
+        shortcut = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/mihomo-lite.lnk"
+        assert shortcut.is_file()
+        run("powershell.exe", "-NoProfile", "-Command",
+            "$link = (New-Object -ComObject WScript.Shell).CreateShortcut($env:APPDATA + "
+            r"'\Microsoft\Windows\Start Menu\Programs\mihomo-lite.lnk'); "
+            r"if ($link.TargetPath -ne ($env:LOCALAPPDATA + '\mihomo\vpn-launcher.exe')) { exit 1 }; "
+            """if (!(Get-CimInstance Win32_Process -Filter "Name='vpn.exe'" |
+                Where-Object { $_.CommandLine -like '*tray run*' })) { exit 1 }""")
+        run(vpn, "tray", "off")
+    else:
+        run(*install)
     assert hashlib.sha256(vpn.read_bytes()).hexdigest() == digest
     run(vpn, "version")
     (cfg / "subscription.url").write_text("https://127.0.0.1:1/")
@@ -138,3 +154,5 @@ for feature in ["autostart", "autoupdate"]:
     run(vpn, feature, "off")
 run(vpn, "uninstall", input=b"y\n")
 wait_for(lambda: not cfg.exists() and not vpn.exists())
+if windows:
+    wait_for(lambda: not shortcut.exists())

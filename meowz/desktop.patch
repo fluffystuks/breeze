@@ -1166,7 +1166,7 @@ index 9670b52f981bfe270080d54e39218b4e9ff9029d..8bc7d0a87c5770acef4c7a22876567ef
      pub path: Option<String>,
      pub interval: Option<u64>,
 diff --git a/crates/meowz-dns/src/resolver.rs b/crates/meowz-dns/src/resolver.rs
-index 61165a5c8c88f61f6464bc5347afebd568c44db3..6eb2e60dc8b150e839bf5c41f95c2af0cb4ac76d 100644
+index 61165a5c8c88f61f6464bc5347afebd568c44db3..7a83cdd849f30b66d720527b95c4b68b552dc90f 100644
 --- a/crates/meowz-dns/src/resolver.rs
 +++ b/crates/meowz-dns/src/resolver.rs
 @@ -476,10 +476,10 @@ pub const DEFAULT_FAKE_IP_TTL: Duration = Duration::from_secs(1);
@@ -1184,6 +1184,27 @@ index 61165a5c8c88f61f6464bc5347afebd568c44db3..6eb2e60dc8b150e839bf5c41f95c2af0
  }
  
  /// Read the platform's configured recursive resolvers, used as bootstrap
+@@ -528,13 +528,13 @@ impl FamilySet {
+     /// True when at least one queried family has a non-empty answer — the
+     /// signal that a pool/tier result is a positive resolution.
+     fn has_positive(&self) -> bool {
+-        self.v4
+-            .as_ref()
+-            .is_some_and(|a| matches!(a, FamilyAnswer::Answer { ips, .. } if !ips.is_empty()))
+-            || self
+-                .v6
+-                .as_ref()
+-                .is_some_and(|a| matches!(a, FamilyAnswer::Answer { ips, .. } if !ips.is_empty()))
++        self.has_matching_ip(|_| true)
++    }
++
++    fn has_matching_ip(&self, accept: impl Fn(IpAddr) -> bool) -> bool {
++        [&self.v4, &self.v6].into_iter().flatten().any(|answer| {
++            matches!(answer, FamilyAnswer::Answer { ips, .. } if ips.iter().copied().any(&accept))
++        })
+     }
+ 
+     /// Every IP carried by a positive (`Answer`) family — used by the
 @@ -575,16 +575,16 @@ impl FamilySet {
          !self.has_positive() && v4_ok && v6_ok
      }
@@ -1206,7 +1227,171 @@ index 61165a5c8c88f61f6464bc5347afebd568c44db3..6eb2e60dc8b150e839bf5c41f95c2af0
                  }
                  _ => {}
              }
-@@ -4391,7 +4391,27 @@ mod tests {
+@@ -682,6 +682,7 @@ async fn query_pool_set(
+     host: &str,
+     want: QueryFamilies,
+     ipv6_enabled: bool,
++    resolver: Option<&Resolver>,
+     routing: UpstreamRouting,
+ ) -> (Option<FamilySet>, Option<ClientError>) {
+     if clients.is_empty() {
+@@ -698,6 +699,7 @@ async fn query_pool_set(
+             (client, result)
+         });
+     }
++    let mut unusable = None;
+     let mut negative: Option<FamilySet> = None;
+     let mut upstream_err: Option<ClientError> = None;
+     let mut negative_deadline: Option<tokio::time::Instant> = None;
+@@ -743,6 +745,16 @@ async fn query_pool_set(
+             }
+         };
+         if set.has_positive() {
++            // A DNS interceptor can return our own fake-IP range before a
++            // sibling supplies a dialable address. Keep racing this pool
++            // before caching the winner. Preserve tier selection if every
++            // positive is unusable, including for exclusive policies.
++            if clients.len() > 1
++                && resolver.is_some_and(|r| !set.has_matching_ip(|ip| r.is_enabled_ip(ip)))
++            {
++                unusable.get_or_insert(set);
++                continue;
++            }
+             conn_note!(
+                 Dns,
+                 "{} answered {host} → {} in {} ms",
+@@ -781,7 +793,7 @@ async fn query_pool_set(
+             negative = Some(set);
+         }
+     }
+-    (negative, upstream_err)
++    (unusable.or(negative), upstream_err)
+ }
+ 
+ /// [`query_pool_set`] with an optional tier share. A timeout is just another
+@@ -791,11 +803,11 @@ async fn query_pool_maybe_bounded(
+     clients: &[Arc<DnsClient>],
+     host: &str,
+     want: QueryFamilies,
+-    ipv6_enabled: bool,
++    resolver: &Resolver,
+     routing: UpstreamRouting,
+     tier_budget: Option<Duration>,
+ ) -> (Option<FamilySet>, Option<ClientError>) {
+-    let query = query_pool_set(clients, host, want, ipv6_enabled, routing);
++    let query = query_pool_set(clients, host, want, resolver.ipv6, Some(resolver), routing);
+     let Some(budget) = tier_budget else {
+         return query.await;
+     };
+@@ -1268,6 +1280,7 @@ impl Resolver {
+                     host,
+                     QueryFamilies::BOTH,
+                     true,
++                    None,
+                     UpstreamRouting::All,
+                 )
+                 .await;
+@@ -2345,7 +2358,7 @@ impl Resolver {
+                 &entry.nameservers,
+                 host,
+                 want,
+-                self.ipv6,
++                self,
+                 routing,
+                 tier_budget,
+             )
+@@ -2376,7 +2389,7 @@ impl Resolver {
+                 &entry.nameservers,
+                 host,
+                 want,
+-                self.ipv6,
++                self,
+                 routing,
+                 tier_budget,
+             )
+@@ -2411,8 +2424,7 @@ impl Resolver {
+         // Global nameservers (parallel, first-positive / first-definitive-negative).
+         {
+             let (set, err) =
+-                query_pool_maybe_bounded(&self.main, host, want, self.ipv6, routing, tier_budget)
+-                    .await;
++                query_pool_maybe_bounded(&self.main, host, want, self, routing, tier_budget).await;
+             upstream_err = prefer_errno(upstream_err, err);
+             if let Some(set) = set {
+                 if set.has_positive() {
+@@ -2465,7 +2477,7 @@ impl Resolver {
+     ) -> (Option<FamilySet>, Option<ClientError>) {
+         match self.fallback.as_deref() {
+             Some(clients) => {
+-                query_pool_maybe_bounded(clients, host, want, self.ipv6, routing, tier_budget).await
++                query_pool_maybe_bounded(clients, host, want, self, routing, tier_budget).await
+             }
+             None => (None, None),
+         }
+@@ -3876,6 +3888,7 @@ mod tests {
+             "split-error.example",
+             QueryFamilies::IPV4,
+             true,
++            None,
+             UpstreamRouting::All,
+         )
+         .await;
+@@ -4313,6 +4326,54 @@ mod tests {
+         assert!(!resolver.in_fake_ip_range("fd00::1".parse().unwrap()));
+     }
+ 
++    #[tokio::test]
++    async fn fake_ip_reply_does_not_preempt_real_sibling() {
++        use crate::fakeip::MemoryStore;
++
++        async fn upstream(ip: Ipv4Addr, delay_ms: u64) -> SocketAddr {
++            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
++            let addr = socket.local_addr().unwrap();
++            tokio::spawn(async move {
++                let mut buf = [0u8; 512];
++                let (len, peer) = socket.recv_from(&mut buf).await.unwrap();
++                let request = Message::from_bytes(&buf[..len]).unwrap();
++                let query = request.queries[0].clone();
++                let mut response =
++                    Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
++                response.add_query(query.clone());
++                response.add_answer(Record::from_rdata(query.name, 60, RData::A(A(ip))));
++                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
++                socket
++                    .send_to(&response.to_bytes().unwrap(), peer)
++                    .await
++                    .unwrap();
++            });
++            addr
++        }
++
++        let real = Ipv4Addr::new(192, 0, 2, 99);
++        let fast = upstream(Ipv4Addr::new(198, 18, 0, 9), 0).await;
++        let slow = upstream(real, 50).await;
++        let mut resolver = Resolver::new(
++            vec![fast, slow],
++            vec![],
++            DnsMode::FakeIp,
++            DomainTrie::new(),
++            false,
++            false,
++        );
++        resolver.set_fakeip_v4(Arc::new(
++            Pool::new(
++                "198.18.0.0/16".parse().unwrap(),
++                Arc::new(MemoryStore::new(1024)),
++            )
++            .unwrap(),
++        ));
++        let expected = Some(vec![IpAddr::V4(real)]);
++        assert_eq!(resolver.resolve_ips("node.test").await.unwrap(), expected);
++        assert_eq!(resolver.resolve_ips_local("node.test"), expected);
++    }
++
+     /// An upstream answer inside a local fake-IP range is not a dialable
+     /// target — `resolve_ips`/`resolve_ips_local` filter it via
+     /// `filter_enabled_ips`, so a rescued or poisoned name can never
+@@ -4391,7 +4452,27 @@ mod tests {
      }
  
      #[test]
@@ -1235,7 +1420,7 @@ index 61165a5c8c88f61f6464bc5347afebd568c44db3..6eb2e60dc8b150e839bf5c41f95c2af0
          // (label, raw TTL, expected clamped TTL) — MIN_TTL 10s, MAX_TTL 3600s.
          let cases: [(&str, Duration, Duration); 4] = [
              ("zero returns min", Duration::ZERO, Duration::from_secs(10)),
-@@ -4416,16 +4436,16 @@ mod tests {
+@@ -4416,16 +4497,16 @@ mod tests {
          // mismatches are reported in one failure.
          let mut failures: Vec<String> = Vec::new();
          for (label, raw, expected) in cases {
@@ -1302,6 +1487,249 @@ index 1b289090a47f49191c3874a9937d709fa2ac108d..3ced1fb8471f5eebdddc3c4dea6400d5
          done = &mut reply_task => {
              let reason = match done {
                  Ok(()) => "reply reader exited".to_string(),
+diff --git a/crates/meowz-listener/src/tun/device.rs b/crates/meowz-listener/src/tun/device.rs
+index a95307fd64cc6c7140bda7193e5124afac18cf21..2e00a77e7a11fd41e41085195c5ac333d5de03bc 100644
+--- a/crates/meowz-listener/src/tun/device.rs
++++ b/crates/meowz-listener/src/tun/device.rs
+@@ -59,6 +59,7 @@ pub(super) fn spawn_pumps(
+     stack: NetStack,
+     nat: Option<Arc<Nat>>,
+     udp: Option<DirectUdp>,
++    pending: std::collections::VecDeque<Vec<u8>>,
+ ) -> (JoinHandle<io::Result<()>>, JoinHandle<io::Result<()>>) {
+     let vnet = vnet_framing(&device);
+     let (stack_sink, stack_stream) = stack.split();
+@@ -71,6 +72,7 @@ pub(super) fn spawn_pumps(
+         nat,
+         udp_in,
+         vnet,
++        pending,
+     ));
+     let outbound = tokio::spawn(stack_to_device(
+         PumpEnd {
+@@ -115,12 +117,18 @@ async fn device_to_stack(
+     nat: Option<Arc<Nat>>,
+     udp: Option<mpsc::Sender<UdpPkt>>,
+     vnet: bool,
++    mut pending: std::collections::VecDeque<Vec<u8>>,
+ ) -> io::Result<()> {
+     let hdr_len = if vnet { vnet::HDR_LEN } else { 0 };
+     // A virtio frame is the header plus up to 64 KiB.
+     let mut buf = vec![0u8; hdr_len + PACKET_BUF + usize::from(vnet)];
+     loop {
+-        let n = end.device.device.recv(&mut buf).await?;
++        let n = if let Some(packet) = pending.pop_front() {
++            buf[..packet.len()].copy_from_slice(&packet);
++            packet.len()
++        } else {
++            end.device.device.recv(&mut buf).await?
++        };
+         if n <= hdr_len {
+             continue;
+         }
+diff --git a/crates/meowz-listener/src/tun/mod.rs b/crates/meowz-listener/src/tun/mod.rs
+index 39af32b0aa28b0ef8d15d8abff36224a5013816f..921b9c6e9d8a6f61bec554b815eea14f157bdfea 100644
+--- a/crates/meowz-listener/src/tun/mod.rs
++++ b/crates/meowz-listener/src/tun/mod.rs
+@@ -7,7 +7,7 @@
+ //! ([`lwip`](https://github.com/madeye/lwip))
+ //! terminates them and hands us ordinary `AsyncRead + AsyncWrite` streams
+ //! (TCP) and a packet-level UDP socket, which are dispatched into the
+-//! tunnel exactly like every other inbound. On Linux `tun.stack: system`
++//! tunnel exactly like every other inbound. On Linux and Windows `tun.stack: system`
+ //! instead hands TCP to the host kernel through an in-pump NAT and parses
+ //! UDP off the device directly (`system.rs`); lwIP still terminates
+ //! whatever those two leave (fragments, extension headers, ICMP).
+@@ -306,7 +306,7 @@ pub enum TunStack {
+     /// TCP goes to the host kernel's stack through an address rewrite in
+     /// the packet pump (`system.rs`), as mihomo's system stack does; UDP
+     /// is parsed and built in the pump, with fragments and IPv6 extension
+-    /// headers (and ICMP) left to lwIP. Linux only — elsewhere it falls back to
++    /// headers (and ICMP) left to lwIP. Linux and IPv4-only Windows; elsewhere it falls back to
+     /// [`TunStack::Lwip`].
+     System,
+ }
+@@ -746,8 +746,7 @@ impl TunListener {
+             );
+ 
+             // Only Linux opens the device with offload (the system
+-            // stack's virtio framing): elsewhere `stack: system` falls
+-            // back to lwIP, so the flag must not turn a plain
++            // stack's virtio framing). The flag must not turn a plain
+             // device-create failure into a bogus "offload unavailable"
+             // warn-and-retry.
+             let offload = cfg!(target_os = "linux") && cfg.stack == TunStack::System;
+@@ -1164,22 +1163,34 @@ impl TunListener {
+         }
+         // `tun.stack: system`: TCP to the kernel through the pump's NAT.
+         // Built before the pumps so the first SYN is already translated.
+-        let system = if cfg.stack == TunStack::System {
+-            if cfg!(target_os = "linux") {
+-                match system::SystemStack::bind(tun_net, used_addr, used_addr6, self.tcp_dns_hijack)
++        let mut pending = std::collections::VecDeque::new();
++        let supported = cfg!(target_os = "linux") || (cfg!(windows) && used_addr6.is_none());
++        let system = if cfg.stack == TunStack::System && supported {
++            let start = async {
++                let sys =
++                    system::SystemStack::bind(tun_net, used_addr, used_addr6, self.tcp_dns_hijack)
++                        .await?;
++                if cfg!(windows) {
++                    timeout(
++                        Duration::from_millis(500),
++                        sys.probe(&device.device, &mut pending),
++                    )
+                     .await
+-                {
+-                    Ok(sys) => Some(sys),
+-                    Err(e) => {
+-                        warn!("tun.stack system unavailable ({e}); TCP stays on lwIP");
+-                        None
+-                    }
++                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TUN TCP probe"))??;
++                }
++                Ok::<_, io::Error>(sys)
++            };
++            match start.await {
++                Ok(sys) => Some(sys),
++                Err(e) => {
++                    warn!("tun.stack system unavailable ({e}); falling back to lwIP");
++                    None
+                 }
+-            } else {
+-                warn!("tun.stack system is implemented on Linux only; TCP stays on lwIP");
+-                None
+             }
+         } else {
++            if cfg.stack == TunStack::System {
++                warn!("tun.stack system unavailable on this platform/address family; using lwIP");
++            }
+             None
+         };
+         let stack_name = if system.is_some() { "system" } else { "lwip" };
+@@ -1224,6 +1235,7 @@ impl TunListener {
+             stack,
+             system.as_ref().map(|s| Arc::clone(&s.nat)),
+             direct_udp,
++            pending,
+         );
+         tasks.push(&pump_in);
+         tasks.push(&pump_out);
+diff --git a/crates/meowz-listener/src/tun/system.rs b/crates/meowz-listener/src/tun/system.rs
+index 21ccb24e216adac4bddd74ade6461d5e416fde58..8448abc6d4ef4d531eea9d2625db1c7a696a3a86 100644
+--- a/crates/meowz-listener/src/tun/system.rs
++++ b/crates/meowz-listener/src/tun/system.rs
+@@ -526,6 +526,49 @@ impl SystemStack {
+         })
+     }
+ 
++    /// Verify that the host accepts TCP arriving through this TUN before
++    /// switching any application flow to kernel TCP. No firewall changes.
++    pub(super) async fn probe(
++        &self,
++        device: &tun_rs::AsyncDevice,
++        pending: &mut std::collections::VecDeque<Vec<u8>>,
++    ) -> io::Result<()> {
++        let a = self.nat.addrs;
++        let socket = tokio::net::TcpSocket::new_v4()?;
++        socket.bind(SocketAddr::from((a.a4, 0)))?;
++        let port = socket.local_addr()?.port();
++        let handshake = async {
++            let (_client, (_server, peer)) = tokio::try_join!(
++                socket.connect(SocketAddr::from((a.b4, a.port4))),
++                self.v4.accept(),
++            )?;
++            if peer != SocketAddr::from((a.b4, port)) {
++                return Err(io::Error::other("unexpected TUN probe peer"));
++            }
++            Ok(())
++        };
++        tokio::pin!(handshake);
++        let mut buf = vec![0; 65535];
++        loop {
++            tokio::select! {
++                biased;
++                result = &mut handshake => return result,
++                n = device.recv(&mut buf) => {
++                    let packet = &mut buf[..n?];
++                    if reflect_probe(packet, a, port) {
++                        device.send(packet).await?;
++                    } else {
++                        // Replay unrelated packets in order even on timeout.
++                        pending.push_back(packet.to_vec());
++                        if pending.len() >= 64 {
++                            return Err(io::Error::other("TUN probe queue full"));
++                        }
++                    }
++                }
++            }
++        }
++    }
++
+     /// Accept the next kernel connection: (stream, client, original
+     /// destination, its NAT guard). Connections no NAT entry knows are
+     /// dropped here.
+@@ -554,6 +597,28 @@ impl SystemStack {
+     }
+ }
+ 
++/// Reflect only the two directions of our local TCP handshake. Swapping
++/// IPv4 addresses preserves both IP and TCP pseudo-header checksums.
++fn reflect_probe(pkt: &mut [u8], a: NatAddrs, port: u16) -> bool {
++    if pkt.len() < 40 || pkt[0] >> 4 != 4 || pkt[9] != 6 || read16(pkt, 6) & 0x3fff != 0 {
++        return false;
++    }
++    let ihl = usize::from(pkt[0] & 15) * 4;
++    if ihl < 20
++        || pkt.len() < ihl + 20
++        || pkt[12..16] != a.a4.octets()
++        || pkt[16..20] != a.b4.octets()
++    {
++        return false;
++    }
++    let pair = (read16(pkt, ihl), read16(pkt, ihl + 2));
++    if pair != (port, a.port4) && pair != (a.port4, port) {
++        return false;
++    }
++    pkt[12..20].rotate_left(4);
++    true
++}
++
+ /// Whether an IPv6 packet is a TCP fragment: its extension-header chain
+ /// holds a Fragment header whose next-header is TCP. Only the
+ /// unfragmentable part (headers before the Fragment) is walked — the
+@@ -732,6 +797,32 @@ mod tests {
+         p
+     }
+ 
++    #[test]
++    fn probe_is_scoped_to_its_socket_pair() {
++        let a = nat().addrs;
++        let make = |src, dst| v4_packet(a.a4.octets(), src, a.b4.octets(), dst, TCP_SYN);
++        for mut p in [make(50123, a.port4), make(a.port4, 50123)] {
++            assert!(reflect_probe(&mut p, a, 50123));
++            assert_eq!(p[12..16], a.b4.octets());
++            assert_eq!(p[16..20], a.a4.octets());
++            assert_eq!(read16(&p, 10), ip_check(&p));
++            assert_eq!(read16(&p, 36), tcp_check(&p));
++            assert!(!reflect_probe(&mut p, a, 50123));
++        }
++        let mut p = make(50123, a.port4);
++        for len in 0..40 {
++            assert!(!reflect_probe(&mut p[..len], a, 50123));
++        }
++        assert!(!reflect_probe(&mut p, a, 50124));
++        for (index, value) in [(0, 0x4f), (6, 0x20), (9, 17), (12, 1), (16, 1)] {
++            let mut other = p.clone();
++            other[index] = value;
++            let original = other.clone();
++            assert!(!reflect_probe(&mut other, a, 50123));
++            assert_eq!(other, original);
++        }
++    }
++
+     fn v6_packet(src: Ipv6Addr, sport: u16, dst: Ipv6Addr, dport: u16, flags: u8) -> Vec<u8> {
+         let payload = b"abc";
+         let mut p = vec![0u8; 40 + 20 + payload.len()];
 diff --git a/crates/meowz-listener/src/tun/udp.rs b/crates/meowz-listener/src/tun/udp.rs
 index ae2e24b5dd43b5c19fdcc23fabbe6e96e6668690..5882afb082475cff82c8a97966489bea20ece302 100644
 --- a/crates/meowz-listener/src/tun/udp.rs
@@ -1315,6 +1743,93 @@ index ae2e24b5dd43b5c19fdcc23fabbe6e96e6668690..5882afb082475cff82c8a97966489bea
      };
      let (conn, dst_addr) = match dialed {
          Ok((conn, dst_addr)) => (
+diff --git a/crates/meowz-listener/src/tun/windows_device.rs b/crates/meowz-listener/src/tun/windows_device.rs
+index 7ae477dd57a75c799289774452fc6f02170d8bdd..fbc7850104dcd26fa8fffd10316332f55cb3bb08 100644
+--- a/crates/meowz-listener/src/tun/windows_device.rs
++++ b/crates/meowz-listener/src/tun/windows_device.rs
+@@ -661,6 +661,82 @@ mod tests {
+             .expect("create a Wintun adapter the way the listener does")
+     }
+ 
++    #[tokio::test]
++    #[ignore = "requires an isolated Windows host, Administrator and wintun.dll"]
++    async fn kernel_tcp_round_trip() {
++        use crate::tun::{system, udp::TunNets};
++        use std::{collections::VecDeque, net::SocketAddr, time::Duration};
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++
++        let dll = crate::tun::wintun::resolve_wintun_dll().unwrap();
++        let name = adapter_name("tcp");
++        assert!(!adapter_exists(&name).unwrap());
++        let adapter = listener_adapter(&dll.to_string_lossy(), &name);
++        let v4: Ipv4Net = "198.18.250.9/30".parse().unwrap();
++        configure_addresses(adapter.if_index().unwrap(), v4, None).unwrap();
++        let dev = tun_rs::AsyncDevice::new(adapter).unwrap();
++        let nets = TunNets {
++            v4,
++            v6: None,
++            nat: None,
++        };
++        let sys = system::SystemStack::bind(nets, v4.addr(), None, true)
++            .await
++            .unwrap();
++        tokio::time::timeout(
++            Duration::from_millis(500),
++            sys.probe(&dev, &mut VecDeque::new()),
++        )
++        .await
++        .unwrap()
++        .unwrap();
++
++        // Port 53 is the allowed in-subnet TCP destination with DNS capture.
++        // No public address or default route is needed for either direction.
++        let dst = SocketAddr::from((sys.nat.addrs.b4, 53));
++        let client = async {
++            let socket = tokio::net::TcpSocket::new_v4().unwrap();
++            socket.bind(SocketAddr::from((v4.addr(), 0))).unwrap();
++            let local = socket.local_addr().unwrap();
++            let mut stream = socket.connect(dst).await.unwrap();
++            stream.write_all(b"ping").await.unwrap();
++            let mut data = [0; 4];
++            stream.read_exact(&mut data).await.unwrap();
++            assert_eq!(&data, b"pong");
++            local
++        };
++        let server = async {
++            let (mut stream, source, target, _guard) = sys.accept().await.unwrap();
++            assert_eq!(target, dst);
++            let mut data = [0; 4];
++            stream.read_exact(&mut data).await.unwrap();
++            assert_eq!(&data, b"ping");
++            stream.write_all(b"pong").await.unwrap();
++            source
++        };
++        let exchange = async {
++            let (client, source) = tokio::join!(client, server);
++            assert_eq!(client, source);
++        };
++        let pump = async {
++            let mut buf = vec![0; 65535];
++            loop {
++                let n = dev.recv(&mut buf).await.unwrap();
++                if matches!(
++                    sys.nat.translate(&mut buf[..n], false),
++                    system::Verdict::Write
++                ) {
++                    dev.send(&buf[..n]).await.unwrap();
++                }
++            }
++        };
++        tokio::select! {
++            _ = exchange => {}
++            _ = pump => unreachable!(),
++            _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("kernel TCP timed out"),
++        }
++    }
++
+     #[test]
+     #[ignore = "creates a real Wintun adapter: needs Administrator, the wintun.dll sidecar (or the copy embedded in the binary), and the Wintun driver; the windows CI job runs it"]
+     fn addresses_are_preferred_and_replace_stale_ones() {
 diff --git a/crates/meowz-listener/src/udp_route.rs b/crates/meowz-listener/src/udp_route.rs
 index 103ad2312bf6c1c86aafa50e5fa01bb1ee4b7ee2..6cf57b6022fcc3fbb80bb5a4b7a23b76f5f176a8 100644
 --- a/crates/meowz-listener/src/udp_route.rs

@@ -184,7 +184,7 @@ static void label(NSAttributedString *s, CGFloat x, CGFloat y, CGFloat width) {
     NSArray *children=row.entry[@"children"];
     if (!children.count) {
         NSString *key=row.entry[@"id"];
-        if (![key isEqual:@"vpn_on"]) ml_close_tweed();
+        if ([@[@"servers",@"ui",@"quit",@"upgrade_client"] containsObject:key]) ml_close_tweed();
         invoke(key.UTF8String); return;
     }
     [self select:row];
@@ -253,8 +253,24 @@ void ml_refresh_tweed(const char *json) {
     NSRect anchor=NSMakeRect(NSMidX(frame),NSMaxY(frame)+3,0,0);
     MLMenu *old=rootMenu;
     rootMenu=[[MLMenu alloc] initRows:rows anchor:anchor work:old.work submenu:NO];
-    [old discardChild];
     [rootMenu makeKeyAndOrderFront:nil];
+    // Items may move as the connection changes. Match open sections by title.
+    MLMenu *next=rootMenu;
+    for (MLMenu *prior=old; prior && next; prior=prior.child) {
+        MLRow *target=prior.childRow ?: prior.selection;
+        if (!target) break;
+        for (MLRow *row in next.list.subviews) {
+            BOOL branch=[target.entry[@"children"] count]>0;
+            if (branch ? (![row.entry[@"children"] count] || ![row.title isEqual:target.title])
+                       : ![row.entry[@"id"] isEqual:target.entry[@"id"]]) continue;
+            [next select:row];
+            [row scrollRectToVisible:row.bounds];
+            if (prior.child && branch) [next open:row];
+            break;
+        }
+        next=next.child;
+    }
+    [old discardChild];
     [old close];
 }
 

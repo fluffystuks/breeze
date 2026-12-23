@@ -31,7 +31,7 @@ def package(target, client):
     if os.environ["GITHUB_REF"] == "refs/heads/develop":
         tag = "develop-windows" if windows else "develop"
     else:
-        tag = "v" + Path("VERSION").read_text().strip()
+        tag = "meowz-packages"
     with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
         print("MEOWZ_RELEASE_TAG=" + tag, file=env)
         print("MEOWZ_ARCHIVE_SHA256=" + digest(asset), file=env)

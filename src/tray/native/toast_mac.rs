@@ -10,7 +10,7 @@ extern "C" {
         opacity: f64,
         y: f64,
         tweed: bool,
-        available: bool,
+        action: i32,
         event: extern "C" fn(i32),
     );
     fn ml_hide_toast();
@@ -23,6 +23,8 @@ extern "C" fn callback(code: i32) {
         1 => Input::Enter,
         2 => Input::Leave,
         3 => Input::Upgrade,
+        4 => Input::Switch(crate::core::Core::Mihomo),
+        5 => Input::Switch(crate::core::Core::MeowZ),
         _ => Input::Close,
     });
 }
@@ -47,7 +49,14 @@ pub(super) fn show(t: &Toast, frame: Frame) {
             frame.opacity,
             frame.y,
             super::super::appearance::tweed(),
-            t.kind == super::Available,
+            match &t.action {
+                Some(super::Action::Upgrade) => 3,
+                Some(super::Action::Switch(request)) => match request.target {
+                    crate::core::Core::Mihomo => 4,
+                    crate::core::Core::MeowZ => 5,
+                },
+                None => 0,
+            },
             callback,
         )
     }

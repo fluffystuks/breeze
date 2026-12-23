@@ -2,7 +2,7 @@
 use std::process::Command;
 use std::process::Stdio;
 use std::path::Path;
-use std::{env, io};
+use std::io;
 #[cfg(target_os = "macos")]
 use std::fs;
 #[cfg(not(target_os = "linux"))]
@@ -69,7 +69,7 @@ pub fn stop_tray() {
 }
 
 pub fn spawn_tray_detached() -> io::Result<()> {
-    spawn_tray_at(&env::current_exe()?)
+    spawn_tray_at(&crate::paths::client_executable()?)
 }
 
 pub(super) fn spawn_tray_at(exe: &Path) -> io::Result<()> {
@@ -92,7 +92,7 @@ pub(crate) fn tray_mode(paths: &Paths) -> io::Result<&'static str> {
         Ok(value) if value.trim() == "tweed" => Ok("tweed"),
         Ok(_) => Ok("native"),
         Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok("native"),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok("native"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok("tweed"),
         Err(e) => Err(e),
     }
 }
@@ -180,7 +180,7 @@ pub fn cmd_tray(paths: &Paths, args: &[String]) -> i32 {
             #[cfg(not(target_os = "linux"))]
             let as_sub = args.get(1).map(|s| s.as_str()).unwrap_or("status");
             #[cfg(not(target_os = "linux"))]
-            let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("vpn"));
+            let exe = crate::paths::client_executable().unwrap_or_else(|_| PathBuf::from("vpn"));
             #[cfg(target_os = "macos")]
             {
                 let plist = macos_launch_agent_path("com.mihomo-lite.tray.plist");
@@ -289,7 +289,7 @@ mod tests {
 
     #[test]
     fn embedded_launcher_uses_gui_subsystem() {
-        let temp = crate::paths::PrivateDir::new(&env::temp_dir()).unwrap();
+        let temp = crate::paths::PrivateDir::new(&std::env::temp_dir()).unwrap();
         let paths = Paths { cfg_dir: temp.0.clone(), mihomo_bin: PathBuf::new() };
         let launcher = install_launcher(&paths).unwrap();
         let pe = std::fs::read(&launcher).unwrap();
@@ -301,7 +301,7 @@ mod tests {
 
 #[cfg(all(target_os = "linux", feature = "linux-tray"))]
 fn linux_autostart(action: &str) -> io::Result<()> {
-    use std::{fs, path::PathBuf};
+    use std::{env, fs, path::PathBuf};
     let config = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| env::home_dir().map(|p| p.join(".config")))
@@ -310,7 +310,7 @@ fn linux_autostart(action: &str) -> io::Result<()> {
     let file = dir.join("mihomo-lite.desktop");
     match action {
         "on" => {
-            let exe = env::current_exe()?.into_os_string().into_string()
+            let exe = crate::paths::client_executable()?.into_os_string().into_string()
                 .map_err(|_| io::Error::other("Путь к vpn должен быть в UTF-8"))?;
             if exe.contains(['\n', '\r']) {
                 return Err(io::Error::other("Перенос строки в пути к vpn"));

@@ -127,7 +127,7 @@ mod native {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[cfg(test)]
     use serde_json::json;
@@ -517,7 +517,7 @@ mod native {
     }
 
     fn tray_command() -> std::io::Result<std::process::Command> {
-        let exe = std::env::current_exe()?;
+        let exe = crate::paths::client_executable()?;
         #[cfg(unix)]
         let mut cmd = std::process::Command::new(exe);
         #[cfg(windows)]
@@ -692,6 +692,52 @@ mod native {
     }
 
     const STARTUP_WINDOW: Duration = Duration::from_secs(30);
+    const RECONNECT_WINDOW: Duration = Duration::from_secs(10);
+
+    // A restarted core can appear before its controller and TUN are ready.
+    // Only a new transition can start the timer, never a repeated failed poll.
+    fn reconnecting(
+        previous: &TrayState,
+        next: &TrayState,
+        since: &mut Option<Instant>,
+        now: Instant,
+    ) -> bool {
+        if !matches!(next.status(), Indicator::ApiUnavailable | Indicator::TunDisabled) {
+            *since = None;
+            return false;
+        }
+        if matches!(previous.status(), Indicator::Active | Indicator::Direct | Indicator::Off) {
+            *since = Some(now);
+        }
+        since.is_some_and(|start| now.duration_since(start) < RECONNECT_WINDOW)
+    }
+
+    #[test]
+    fn restart_retries_until_ready_or_timeout() {
+        let now = Instant::now();
+        let mut since = None;
+        let active = TrayState { running: true, api_ok: true, ..Default::default() };
+        let offline = TrayState { running: true, ..Default::default() };
+        let mut waiting = offline.clone();
+        waiting.connecting = reconnecting(&active, &offline, &mut since, now);
+        assert_eq!(waiting.light(), "WAIT");
+        assert_eq!(menu::status_label(&waiting), "Подключение…");
+        let tun = TrayState { tun_enabled: Some(false), ..active.clone() };
+        assert!(reconnecting(&waiting, &tun, &mut since, now + Duration::from_secs(1)));
+        assert!(reconnecting(&waiting, &offline, &mut since, now + Duration::from_secs(8)));
+        assert!(!reconnecting(&waiting, &active, &mut since, now + Duration::from_secs(9)));
+        assert!(since.is_none());
+        assert_eq!(active.light(), "ON");
+
+        assert!(reconnecting(&active, &offline, &mut since, now));
+        let deadline = now + RECONNECT_WINDOW;
+        assert!(!reconnecting(&waiting, &offline, &mut since, deadline));
+        assert!(!reconnecting(&offline, &offline, &mut since, deadline + Duration::from_secs(1)));
+        assert_eq!(offline.light(), "ERR");
+        assert!(!reconnecting(&active, &TrayState::default(), &mut since, now));
+        let failed = TrayState { core_error: Some("failed".into()), ..offline };
+        assert!(!reconnecting(&active, &failed, &mut since, now));
+    }
 
     fn startup_retry(elapsed: Duration, api_ok: bool) -> bool {
         !api_ok && elapsed < STARTUP_WINDOW
@@ -732,6 +778,23 @@ mod native {
         return !paths.cfg_dir.join(preferences::MUTED).exists();
         #[cfg(target_os = "linux")]
         { let _ = paths; true }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn run_tool(
+        paths: Paths,
+        reply: tao::event_loop::EventLoopProxy<UserEvent>,
+        change: impl FnOnce(&Paths) -> Result<Option<&'static str>, &'static str> + Send + 'static,
+    ) {
+        thread::spawn(move || {
+            let result = change(&paths);
+            if let Ok(Some(message)) = result {
+                let _ = reply.send_event(UserEvent::Toast(Toast::completed(message)));
+            }
+            let fresh = fetch_state(&paths, &cached_update(&paths));
+            let _ = reply.send_event(UserEvent::StateUpdated(fresh));
+            let _ = reply.send_event(UserEvent::PreferencesReady(result.err()));
+        });
     }
 
     pub fn run(paths: Paths) -> i32 {
@@ -941,6 +1004,7 @@ mod native {
         let mut dialog_open = false;
         let mut starting = false;
         let mut awaiting_connection = None;
+        let mut reconnect_since = None;
         let mut last_state = initial_state;
         event_loop.run(move |event, _, control_flow| {
             if matches!(event, Event::LoopDestroyed) {
@@ -985,8 +1049,20 @@ mod native {
                         tray_icon.set_menu(appearance::present(&paths, &last_state, false, &notice, light));
                     }
                     UserEvent::ToastInput(input) => {
-                        if center.handle(input) {
-                            let _ = proxy.send_event(UserEvent::MenuClicked(MenuId::new("upgrade_client")));
+                        match center.handle(input) {
+                            Some(toast::Action::Upgrade) => {
+                                let _ = proxy.send_event(UserEvent::MenuClicked(MenuId::new("upgrade_client")));
+                            }
+                            #[cfg(any(windows, target_os = "macos"))]
+                            Some(toast::Action::Switch(request)) => {
+                                if saving || starting || welcome.connecting() {
+                                    center.show(Toast::settings_error("Дождитесь завершения текущего действия"));
+                                } else {
+                                    saving = true;
+                                    run_tool(paths.clone(), proxy.clone(), move |paths| request.apply(paths));
+                                }
+                            }
+                            None => {}
                         }
                     }
                     UserEvent::CheckDone(id,found) => {
@@ -1026,6 +1102,10 @@ mod native {
                         if !st.connection_ready() && (starting || awaiting_connection.is_some_and(|t| t.elapsed() < STARTUP_WINDOW)) {
                             st.connecting = true;
                         }
+                        if reconnecting(&last_state, &st, &mut reconnect_since, Instant::now()) {
+                            st.connecting = true;
+                        }
+                        let entered_wait = st.connecting && !last_state.connecting;
                         let (next, text) = st.indicator();
                         if let Some(started) = awaiting_connection {
                             let expired = started.elapsed() >= STARTUP_WINDOW;
@@ -1053,7 +1133,7 @@ mod native {
                         servers::sync(&state);
                         last_state = state;
                         *shared_state.lock().unwrap() = last_state.clone();
-                        if !polled && awaiting_connection.is_some() {
+                        if entered_wait || (!polled && awaiting_connection.is_some()) {
                             poller.thread().unpark();
                         }
                     }
@@ -1160,16 +1240,12 @@ mod native {
                                         center.show(Toast::settings_error("Дождитесь завершения текущего действия"));
                                         return;
                                     }
+                                    if let Some(target) = action.strip_prefix("core:").and_then(Core::parse) {
+                                        center.show(Toast::switch(tools::SwitchRequest::new(&paths, target)));
+                                        return;
+                                    }
                                     saving = true;
-                                    thread::spawn(move || {
-                                        let result = tools::change(&paths, &action);
-                                        if let Ok(Some(message)) = result {
-                                            let _ = reply.send_event(UserEvent::Toast(Toast::completed(message)));
-                                        }
-                                        let fresh = fetch_state(&paths, &cached_update(&paths));
-                                        let _ = reply.send_event(UserEvent::StateUpdated(fresh));
-                                        let _ = reply.send_event(UserEvent::PreferencesReady(result.err()));
-                                    });
+                                    run_tool(paths, reply, move |paths| tools::change(paths, &action));
                                 } else {
                                     thread::spawn(move || {
                                         if let Err(message) = tools::report(&paths, &action) {

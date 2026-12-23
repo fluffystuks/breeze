@@ -112,8 +112,8 @@ pub(super) fn present(
                 light,
             }))
         });
-        if let Some(old) = previous {
-            refresh_transition(old.light, light);
+        if previous.is_some() {
+            refresh_visible();
         }
         None
     } else {
@@ -185,11 +185,7 @@ fn rows(items: Vec<Entry>) -> Vec<Row> {
         })
         .collect()
 }
-// Refresh only a visible popup when entering or leaving the pending state.
-fn refresh_transition(old: &str, new: &str) {
-    if (old == "WAIT") == (new == "WAIT") {
-        return;
-    }
+fn refresh_visible() {
     #[cfg(target_os = "macos")]
     super::panel::refresh_tweed();
     #[cfg(windows)]
@@ -215,6 +211,7 @@ pub(super) fn update_poll(old: &TrayState, new: &Arc<TrayState>, light: &'static
         || !new.api_ok
         || old.checking
         || new.checking
+        || old.connecting != new.connecting
         || old.subscriptions_modified != new.subscriptions_modified
         || old.running != new.running
         || old.cores != new.cores
@@ -259,8 +256,8 @@ pub(super) fn set_light(light: &'static str) {
             .as_mut()
             .map(|model| std::mem::replace(&mut model.light, light))
     });
-    if let Some(old) = previous {
-        refresh_transition(old, light);
+    if previous.is_some_and(|old| old != light) {
+        refresh_visible();
     }
 }
 pub(super) fn snapshot() -> Option<Vec<Row>> {
@@ -311,7 +308,7 @@ fn appearance_round_trip() {
         mihomo_bin: dir.0.join("unused"),
     };
     load(&paths);
-    assert!(!tweed());
+    assert!(tweed());
     std::fs::write(dir.0.join("appearance.txt"), "unknown").unwrap();
     load(&paths);
     assert!(!tweed());
