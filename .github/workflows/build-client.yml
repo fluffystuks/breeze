@@ -53,7 +53,7 @@ jobs:
     needs: reuse
     if: ${{ !cancelled() && needs.reuse.result != 'failure' && needs.reuse.outputs.uploaded != 'true' }}
     # MACOS_RUNNER must be a disposable Apple Silicon machine with passwordless sudo.
-    runs-on: ${{ inputs.target == 'aarch64-apple-darwin' && (vars.MACOS_RUNNER || (github.run_attempt == '2' && 'macos-26') || inputs.os) || inputs.os }}
+    runs-on: ${{ inputs.target == 'aarch64-apple-darwin' && (vars.MACOS_RUNNER || (github.run_attempt == '2' && 'macos-15') || inputs.os) || inputs.os }}
     concurrency:
       group: client-${{ inputs.target }}-${{ github.ref == 'refs/heads/develop' && inputs.target == 'aarch64-apple-darwin' && 'develop' || github.run_id }}
       cancel-in-progress: ${{ github.ref == 'refs/heads/develop' && inputs.target == 'aarch64-apple-darwin' }}
