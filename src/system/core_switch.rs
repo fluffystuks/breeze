@@ -645,6 +645,22 @@ pub(crate) fn observed(paths: &Paths) -> Result<Option<Core>> {
     PlatformService(paths).running()
 }
 
+#[cfg(windows)]
+pub(crate) fn observed_process() -> Result<(Option<Core>, u32)> {
+    windows_process::snapshot()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn observed_process() -> Result<(Option<Core>, u32)> {
+    let mut pid = 0;
+    let core = snapshot_core(core_mask(&mut pid), || {
+        let mihomo = pgrep(Core::Mihomo)?;
+        let meowz = pgrep(Core::MeowZ)?;
+        Ok(i32::from(mihomo) | (i32::from(meowz) << 1))
+    })?;
+    Ok((core, pid as u32))
+}
+
 #[cfg(target_os = "macos")]
 fn snapshot_core(mask: i32, fallback: impl FnOnce() -> Result<i32>) -> Result<Option<Core>> {
     match if mask < 0 { fallback()? } else { mask } {
@@ -657,17 +673,17 @@ fn snapshot_core(mask: i32, fallback: impl FnOnce() -> Result<i32>) -> Result<Op
 }
 
 #[cfg(target_os = "macos")]
-fn core_mask() -> i32 {
+fn core_mask(pid: &mut i32) -> i32 {
     extern "C" {
-        fn ml_core_mask() -> std::ffi::c_int;
+        fn ml_core_mask(pid: *mut i32) -> std::ffi::c_int;
     }
     // SAFETY: the C helper owns and frees the snapshot.
-    unsafe { ml_core_mask() }
+    unsafe { ml_core_mask(pid) }
 }
 
 #[cfg(target_os = "macos")]
 pub(super) fn process(core: Core) -> Result<bool> {
-    let mask = core_mask();
+    let mask = core_mask(&mut 0);
     if mask < 0 {
         return pgrep(core);
     }
@@ -755,11 +771,7 @@ fn bootstrap_meowz(
 #[cfg(target_os = "macos")]
 impl PlatformService<'_> {
     fn platform_running(&self) -> Result<Option<Core>> {
-        snapshot_core(core_mask(), || {
-            let mihomo = pgrep(Core::Mihomo)?;
-            let meowz = pgrep(Core::MeowZ)?;
-            Ok(i32::from(mihomo) | (i32::from(meowz) << 1))
-        })
+        observed_process().map(|(core, _)| core)
     }
 
     fn platform_stop(&mut self, core: Core) -> Result<()> {

@@ -52,7 +52,7 @@ done:
 
 // Read both names from one snapshot. A failed or truncated read falls back
 // to pgrep in Rust, never to an "offline" indication.
-int ml_core_mask(void) {
+int ml_core_mask(pid_t *pid) {
     int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
     size_t bytes = 0;
     if (sysctl(mib, 4, NULL, &bytes, NULL, 0) != 0 || !bytes)
@@ -68,8 +68,10 @@ int ml_core_mask(void) {
         for (size_t i = 0; i < bytes / sizeof(*list); ++i) {
             const char *name = list[i].kp_proc.p_comm;
             int bit = !strcmp(name, "mihomo") ? 1 : !strcmp(name, "meowz") ? 2 : 0;
-            if (bit && !(mask & bit) && !ml_core_check(list[i].kp_proc.p_pid))
+            if (bit && !(mask & bit) && !ml_core_check(list[i].kp_proc.p_pid)) {
                 mask |= bit;
+                *pid = list[i].kp_proc.p_pid;
+            }
         }
     }
     free(list);
