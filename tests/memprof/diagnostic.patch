@@ -1,0 +1,71 @@
+--- a/crates/meowz-transport/src/tls/boring_backend.rs
++++ b/crates/meowz-transport/src/tls/boring_backend.rs
+@@ -329,6 +329,11 @@
+     if include_system_roots {
+         add_native_roots(&mut builder);
+     }
++    // Only for the disposable loopback benchmark binary.
++    if let Some(path) = std::env::var_os("MEMPROF_CA") {
++        let cert = boring::x509::X509::from_pem(&std::fs::read(path).unwrap()).unwrap();
++        builder.add_cert(cert).unwrap();
++    }
+     for der in additional_roots {
+         let x509 = boring::x509::X509::from_der(der).map_err(|e| {
+             TransportError::Config(format!("additional_roots: invalid CA cert (boring): {e}"))
+@@ -475,6 +480,12 @@
+     sessions: SessionCache,
+ }
+ 
++impl Drop for SharedConnector {
++    fn drop(&mut self) {
++        eprintln!("MEMPROF dropped");
++    }
++}
++
+ /// Process-wide cache of BoringSSL `SslConnector`s.
+ ///
+ /// `Ssl` ex_data flag marking a connection whose certificate check runs
+@@ -512,6 +523,7 @@
+         && config.client_cert.is_none()
+         && config.fingerprint.as_deref() != Some("random");
+     if !cacheable {
++        eprintln!("MEMPROF bypass");
+         return BoringInner::build_connector(config, include_system_roots).map(Arc::new);
+     }
+ 
+@@ -526,14 +538,19 @@
+     {
+         let map = cache.lock().expect("boring connector cache poisoned");
+         if let Some(shared) = map.get(&key) {
++            eprintln!("MEMPROF hit");
+             return Ok(Arc::clone(shared));
+         }
+     }
+     // Build outside the lock (SSL_CTX setup parses cipher/curve lists and
+     // seeds the verify store); a racing builder for the same key just wins
+     // or loses harmlessly.
++    eprintln!("MEMPROF miss");
+     let built = Arc::new(BoringInner::build_connector(config, include_system_roots)?);
+     let mut map = cache.lock().expect("boring connector cache poisoned");
++    if map.contains_key(&key) {
++        eprintln!("MEMPROF discarded");
++    }
+     Ok(Arc::clone(map.entry(key).or_insert(built)))
+ }
+ 
+@@ -642,6 +659,7 @@
+             || config.client_cert.is_some()
+             || config.curves.is_some()
+         {
++            eprintln!("MEMPROF validation");
+             Self::build_connector(config, false)?;
+         }
+         Ok(())
+@@ -818,6 +836,7 @@
+             q.push_back((name.to_owned(), session));
+         });
+ 
++        eprintln!("MEMPROF created");
+         Ok(SharedConnector {
+             connector: b.build(),
+             sessions,
