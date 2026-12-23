@@ -1,5 +1,5 @@
 diff --git a/crates/meowz-api/src/routes.rs b/crates/meowz-api/src/routes.rs
-index 241f66aee02ed65745814d2ed8b3a1d09faebc05..28eee3d488969bbed402941169c5cb37ffdbe6f8 100644
+index 241f66aee02ed65745814d2ed8b3a1d09faebc05..32e2bb7083a7b81ffe2e055a3726039da87c94ac 100644
 --- a/crates/meowz-api/src/routes.rs
 +++ b/crates/meowz-api/src/routes.rs
 @@ -3220,6 +3220,34 @@ async fn reconcile_dns_config_at(
@@ -90,29 +90,55 @@ index 241f66aee02ed65745814d2ed8b3a1d09faebc05..28eee3d488969bbed402941169c5cb37
          }
          // `profile.store-selected` committed above with the route
          // publish; lanes that reach here without one (the verbatim
-@@ -5580,6 +5601,21 @@ async fn put_configs(
+@@ -5483,6 +5504,36 @@ struct PutConfigsBody {
+     payload: Option<String>,
+ }
+ 
++// Keep the snapshot and reused providers on the same allocation. If a
++// changed list rejoins an unchanged one, move the whole shared slice at
++// once, regardless of which provider happens to be visited first.
++fn reuse_provider_payloads(next: &mut RawConfig, live: &RawConfig) {
++    let (Some(providers), Some(previous)) = (&mut next.proxy_providers, &live.proxy_providers)
++    else {
++        return;
++    };
++    let mut reuse = HashMap::new();
++    for (name, provider) in providers.iter() {
++        let Some(nodes) = &provider.payload else {
++            continue;
++        };
++        let key = Arc::as_ptr(nodes);
++        if reuse.contains_key(&key) {
++            continue;
++        }
++        if let Some(old) = previous.get(name).and_then(|p| p.payload.as_ref()) {
++            if nodes == old {
++                reuse.insert(key, old);
++            }
++        }
++    }
++    for nodes in providers.values_mut().filter_map(|p| p.payload.as_mut()) {
++        if let Some(old) = reuse.get(&Arc::as_ptr(nodes)) {
++            nodes.clone_from(old);
++        }
++    }
++}
++
+ async fn put_configs(
+     State(state): State<Arc<AppState>>,
+     Query(params): Query<HashMap<String, String>>,
+@@ -5580,6 +5631,10 @@ async fn put_configs(
          );
      }
  
-+    // A reused provider retains its original definition. Share equal inline
-+    // nodes before rebuilding so the new API snapshot uses the same allocation.
-+    if let Some(providers) = raw_config.proxy_providers.as_mut() {
-+        let live = state.raw_config.read();
-+        if let Some(previous) = &live.proxy_providers {
-+            for (name, provider) in providers {
-+                if let Some(old) = previous.get(name) {
-+                    if provider.payload.is_some() && provider.payload == old.payload {
-+                        provider.payload.clone_from(&old.payload);
-+                    }
-+                }
-+            }
-+        }
++    if raw_config.proxy_providers.is_some() {
++        reuse_provider_payloads(&mut raw_config, &state.raw_config.read());
 +    }
 +
      // Dropped on every rejection below, restoring the running listener's
      // binding; a TUN (re)spawn in the reconcile adopts it instead.
      if let Some(msg) = routing_mark_change_refused(&raw_config) {
-@@ -6455,19 +6491,17 @@ async fn put_configs(
+@@ -6455,19 +6510,17 @@ async fn put_configs(
          return reload_rejected(status, &msg);
      }
  
@@ -137,7 +163,7 @@ index 241f66aee02ed65745814d2ed8b3a1d09faebc05..28eee3d488969bbed402941169c5cb37
      )
      .await
      {
-@@ -6551,7 +6585,7 @@ async fn put_configs(
+@@ -6551,7 +6604,7 @@ async fn put_configs(
          }
      };
  
@@ -146,7 +172,7 @@ index 241f66aee02ed65745814d2ed8b3a1d09faebc05..28eee3d488969bbed402941169c5cb37
      // No old-policy setup can register after this cold reload completes.
      let mode = raw_config
          .mode
-@@ -6595,14 +6629,12 @@ async fn put_configs(
+@@ -6595,14 +6648,12 @@ async fn put_configs(
              store_selected: meowz_config::resolve_profile(&raw_config).store_selected,
              strict: raw_config.strict.unwrap_or(false),
              raw_proxy_providers: raw_config.proxy_providers.clone(),
@@ -164,7 +190,7 @@ index 241f66aee02ed65745814d2ed8b3a1d09faebc05..28eee3d488969bbed402941169c5cb37
      let (_lane, receipt) = run_owned_mutation(&state, mutation, |state| async move {
          swap_config_and_reconcile_tun(
              &state,
-@@ -6610,7 +6642,7 @@ async fn put_configs(
+@@ -6610,7 +6661,7 @@ async fn put_configs(
              publish,
              prior_resolver,
              preinstalled,
@@ -173,6 +199,34 @@ index 241f66aee02ed65745814d2ed8b3a1d09faebc05..28eee3d488969bbed402941169c5cb37
              None,
          )
          .await
+@@ -7481,6 +7532,27 @@ async fn get_listeners(State(state): State<Arc<AppState>>) -> Json<serde_json::V
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn reload_reunites_matching_payloads_without_modifying_live_nodes() {
++        let yaml = r#"
++proxy-providers:
++  left: {type: inline, payload: [{name: node, port: 1}]}
++  right: {type: inline, payload: [{name: node, port: 1}]}
++"#;
++        let live = meowz_config::parse_raw_yaml(&yaml.replacen("port: 1", "port: 2", 1)).unwrap();
++        let mut next = meowz_config::parse_raw_yaml(yaml).unwrap();
++        reuse_provider_payloads(&mut next, &live);
++        let old = live.proxy_providers.unwrap();
++        let new = next.proxy_providers.unwrap();
++        for name in ["left", "right"] {
++            assert!(Arc::ptr_eq(
++                new[name].payload.as_ref().unwrap(),
++                old["right"].payload.as_ref().unwrap(),
++            ));
++        }
++        assert_eq!(old["left"].payload.as_ref().unwrap()[0]["port"], 2);
++    }
++
+     #[test]
+     fn connections_interval_rejects_zero_and_garbage() {
+         // `0` and non-numeric input stay a 400 at the handler — the parser
 diff --git a/crates/meowz-api/tests/api_test.rs b/crates/meowz-api/tests/api_test.rs
 index d857d6bd4709d0403e281f608c7871d7f0cbda4f..62b58838226c1e7e207c91851232b7af6b4c02a0 100644
 --- a/crates/meowz-api/tests/api_test.rs
@@ -259,7 +313,7 @@ index d857d6bd4709d0403e281f608c7871d7f0cbda4f..62b58838226c1e7e207c91851232b7af
      let metadata = meowz_common::Metadata {
          dst_ip: Some("127.0.0.1".parse().unwrap()),
 diff --git a/crates/meowz-config/src/lib.rs b/crates/meowz-config/src/lib.rs
-index 705067363e02177f05a0f6bd99393dbea15ffd7f..cc367c91a2a9a18e84563e43c5195faed9df8cd8 100644
+index 705067363e02177f05a0f6bd99393dbea15ffd7f..9d1fea6a64f4753c513a319c0d220bd08dee2355 100644
 --- a/crates/meowz-config/src/lib.rs
 +++ b/crates/meowz-config/src/lib.rs
 @@ -1515,19 +1515,9 @@ pub fn parse_tun_config(
@@ -326,6 +380,41 @@ index 705067363e02177f05a0f6bd99393dbea15ffd7f..cc367c91a2a9a18e84563e43c5195fae
  const DNS_HIJACK_FORMS: &str = "(0.0.0.0:53, any:53, *:53, [::]:53)";
  
  /// Whether `entry` is one of [`DNS_HIJACK_FORMS`]' exact spellings.
+@@ -2501,7 +2517,12 @@ pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
+         |doc| -> Result<raw::RawConfig, anyhow::Error> {
+             let root: yaml_tree::SpannedNode =
+                 serde_saphyr::from_str_with_options(doc, yaml_options())?;
+-            yaml_tree::deserialize_config(&root, doc).map_err(Into::into)
++            let mut raw = yaml_tree::deserialize_config(&root, doc)?;
++            drop(root);
++            if let Some(providers) = &mut raw.proxy_providers {
++                proxy_provider::share_inline_payloads(providers);
++            }
++            Ok(raw)
+         },
+     )
+     .map_err(|e| anyhow::anyhow!("cannot spawn YAML parse thread: {e}"))??;
+@@ -4441,8 +4462,9 @@ fn materialize_proxy_providers(
+     let ipv6 = effective_ipv6(raw.ipv6);
+     let global_fp = raw.global_client_fingerprint.as_deref();
+     let mut out = HashMap::with_capacity(raw_map.len());
++    let mut texts = Default::default();
+     for (name, def) in raw_map {
+-        let mut inherited: Option<String> = None;
++        let mut inherited = None;
+         if let Some(provider) = live.get(name) {
+             if provider.matches_def(def, ipv6, global_fp) {
+                 out.insert(name.clone(), Arc::clone(provider));
+@@ -4470,7 +4492,8 @@ fn materialize_proxy_providers(
+             global_fp,
+             Some(Arc::clone(provider_dns_cell)),
+         ) {
+-            Ok(provider) => {
++            Ok(mut provider) => {
++                provider.share_inline_text(&mut texts);
+                 // A new file or inline provider's payload is local content —
+                 // validate it now so a strict candidate cannot commit a
+                 // payload the next boot would refuse (PUT /configs → 400
 diff --git a/crates/meowz-config/src/provider_payload.rs b/crates/meowz-config/src/provider_payload.rs
 index feeeb153a2acd28cbbdd0eb888aef267b0a78da1..8750e8425aee4b2e8c14857790006fca924ef26d 100644
 --- a/crates/meowz-config/src/provider_payload.rs
@@ -400,10 +489,96 @@ index feeeb153a2acd28cbbdd0eb888aef267b0a78da1..8750e8425aee4b2e8c14857790006fca
      fn parses_vless_reality() {
          let link = "vless://22222222-3333-4444-5555-666666666666@1.2.3.4:443\
 diff --git a/crates/meowz-config/src/proxy_parser.rs b/crates/meowz-config/src/proxy_parser.rs
-index 754fd7300bc4e4f4f9c2264af8e51f2ace3c12cc..81fdd4660b36cc5a515a50fed27b3a20473306f1 100644
+index 754fd7300bc4e4f4f9c2264af8e51f2ace3c12cc..eaac0cf3bdd8a00d5b2dfbefdf91dd3344a71a03 100644
 --- a/crates/meowz-config/src/proxy_parser.rs
 +++ b/crates/meowz-config/src/proxy_parser.rs
-@@ -4261,9 +4261,7 @@ fn parse_vless(
+@@ -317,11 +317,31 @@ impl Proxy for WrappedProxy {
+ /// sliding to a later rule the way a plain `udp: false` node does.
+ pub struct ChainedProxy {
+     inner: Arc<dyn Proxy>,
++    // Some wraps a provider member transparently, without marking a dialer hop.
++    usage: Option<Arc<std::sync::atomic::AtomicBool>>,
+ }
+ 
+ impl ChainedProxy {
+     pub fn new(inner: Arc<dyn Proxy>) -> Self {
+-        Self { inner }
++        Self { inner, usage: None }
++    }
++
++    pub(crate) fn tracked(
++        inner: Arc<dyn Proxy>,
++        usage: Arc<std::sync::atomic::AtomicBool>,
++    ) -> Self {
++        Self {
++            inner,
++            usage: Some(usage),
++        }
++    }
++
++    fn touch(&self, metadata: &Metadata) {
++        if let Some(used) = &self.usage {
++            if !metadata.is_internal() {
++                used.store(true, std::sync::atomic::Ordering::Relaxed);
++            }
++        }
+     }
+ }
+ 
+@@ -339,10 +359,34 @@ impl ProxyAdapter for ChainedProxy {
+     fn support_udp(&self) -> bool {
+         self.inner.support_udp()
+     }
++    fn uses_default_outbound_path(&self) -> bool {
++        self.usage.is_some() && self.inner.uses_default_outbound_path()
++    }
++    fn balances_adaptively(&self) -> bool {
++        self.usage.is_some() && self.inner.balances_adaptively()
++    }
++    fn terminal_is_local_resolution(&self, metadata: &Metadata) -> bool {
++        if self.usage.is_some() {
++            return self.inner.terminal_is_local_resolution(metadata);
++        }
++        matches!(
++            self.adapter_type(),
++            AdapterType::Direct
++                | AdapterType::Compatible
++                | AdapterType::WireGuard
++                | AdapterType::Masque
++        )
++    }
++    fn transparent_dialer_front(&self) -> Option<Arc<dyn Proxy>> {
++        self.usage.as_ref()?;
++        self.inner.transparent_dialer_front()
++    }
+     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
++        self.touch(metadata);
+         self.inner.dial_tcp(metadata).await
+     }
+     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
++        self.touch(metadata);
+         self.inner.dial_udp(metadata).await
+     }
+     async fn connect_over(
+@@ -350,6 +394,7 @@ impl ProxyAdapter for ChainedProxy {
+         stream: Box<dyn ProxyConn>,
+         metadata: &Metadata,
+     ) -> Result<Box<dyn ProxyConn>> {
++        self.touch(metadata);
+         self.inner.connect_over(stream, metadata).await
+     }
+ 
+@@ -430,6 +475,9 @@ impl Proxy for ChainedProxy {
+     /// `udp: true`) answers `false` so a group pick forwarding this
+     /// verdict stays truthful.
+     fn is_dialer_proxy_non_transparent(&self) -> bool {
++        if self.usage.is_some() {
++            return self.inner.is_dialer_proxy_non_transparent();
++        }
+         !self.inner.support_udp()
+     }
+ 
+@@ -4261,9 +4309,7 @@ fn parse_vless(
      // Validate server domain length (Class A — wrong destination with no diagnostic).
      if server.len() > 255 {
          return Err(format!(
@@ -414,7 +589,7 @@ index 754fd7300bc4e4f4f9c2264af8e51f2ace3c12cc..81fdd4660b36cc5a515a50fed27b3a20
              server.len()
          )
          .into());
-@@ -4658,12 +4656,7 @@ fn parse_vless(
+@@ -4658,12 +4704,7 @@ fn parse_vless(
          // and Xray servers: the mux session dials the reserved mux
          // destination and the server tears the Vision-wrapped connection
          // down with no diagnostic — hard error at config time rather than a
@@ -428,7 +603,7 @@ index 754fd7300bc4e4f4f9c2264af8e51f2ace3c12cc..81fdd4660b36cc5a515a50fed27b3a20
          #[cfg(feature = "vless-vision")]
          if flow == Some(VlessFlow::XtlsRprxVision)
              && mux_options.protocol != meowz_proxy::mux::Protocol::MuxCool
-@@ -4675,6 +4668,10 @@ fn parse_vless(
+@@ -4675,6 +4716,10 @@ fn parse_vless(
                      .into(),
              );
          }
@@ -439,7 +614,7 @@ index 754fd7300bc4e4f4f9c2264af8e51f2ace3c12cc..81fdd4660b36cc5a515a50fed27b3a20
          adapter = adapter.with_mux(mux_options);
      }
      #[cfg(not(feature = "mux"))]
-@@ -7010,6 +7007,22 @@ mod tests {
+@@ -7010,6 +7055,22 @@ mod tests {
          );
      }
  
@@ -463,10 +638,306 @@ index 754fd7300bc4e4f4f9c2264af8e51f2ace3c12cc..81fdd4660b36cc5a515a50fed27b3a20
      /// declares the fingerprint only at the top level, so the node must
      /// inherit it — while the same node with neither a node nor a global
 diff --git a/crates/meowz-config/src/proxy_provider.rs b/crates/meowz-config/src/proxy_provider.rs
-index 721adf8c9f43abc0ed4ab83d719279329ec46993..d0d5991b36f1b7891f56e7747d690d0af172e196 100644
+index 721adf8c9f43abc0ed4ab83d719279329ec46993..75ef084cf084d5114e356213997ef10e2f9c17f6 100644
 --- a/crates/meowz-config/src/proxy_provider.rs
 +++ b/crates/meowz-config/src/proxy_provider.rs
-@@ -2354,6 +2354,34 @@ mod tests {
+@@ -53,11 +53,7 @@ pub struct HealthCheckConfig {
+     pub interval: u64,
+     pub timeout: u64,
+     pub expected_status: String,
+-    /// Upstream `Lazy` skips a tick when the provider saw no traffic in
+-    /// the last interval. Parsed for config compatibility only, never
+-    /// read: meowz tracks no per-provider last-touch, so ticks are never
+-    /// skipped (same precedent as group `lazy` — #555, ADR-0002; an
+-    /// explicit `lazy: true` warns at build).
++    /// Skip periodic sweeps after intervals without user dials.
+     pub lazy: bool,
+ }
+ 
+@@ -126,6 +122,7 @@ pub struct ProxyProvider {
+     /// at least once — lets a queued background attempt skip the fetch a
+     /// straggling startup fetch just completed.
+     fetched_remote: AtomicBool,
++    usage: Option<Arc<AtomicBool>>,
+     /// Signalled by [`Self::commit`] whenever the member set is replaced —
+     /// the health-check sweep sleeps on it between interval ticks so a
+     /// payload landing mid-interval is probed on arrival, the way
+@@ -189,7 +186,7 @@ pub struct ProxyProvider {
+     /// `--config-string` run, or a cache the payload deadline never
+     /// wrote) that gap would make provider-backed selectors answer "no
+     /// proxy selected" (issue #974 review).
+-    last_payload: Mutex<Option<String>>,
++    last_payload: Mutex<Option<Arc<String>>>,
+     /// Plan usage reported with the payload this provider serves: the
+     /// `subscription-userinfo` header of the last fetch it accepted (`None`
+     /// when that fetch carried none), or, for a payload loaded from the
+@@ -273,7 +270,7 @@ fn split_exclude_types(raw: Option<&[String]>) -> Vec<String> {
+ 
+ enum Vehicle {
+     File(PathBuf),
+-    Inline(String),
++    Inline(Arc<String>),
+     Http {
+         url: String,
+         /// `None` = fetch to memory only (no containment root available for
+@@ -407,7 +404,55 @@ fn expect_string<'a>(
+         .ok_or_else(|| format!("proxy-provider '{provider}': override.{key} must be a string"))
+ }
+ 
++/// A subscription can repeat the entire node list under several filters.
++/// Share only immutable, equal lists within this document, never provider state.
++pub(crate) fn share_inline_payloads(providers: &mut HashMap<String, RawProxyProvider>) {
++    use std::collections::hash_map::Entry;
++    use std::hash::{BuildHasher, Hash, Hasher};
++
++    if providers.len() < 2 {
++        return;
++    }
++    let mut seen = HashMap::new();
++    for provider in providers
++        .values_mut()
++        .filter(|p| p.provider_type == "inline")
++    {
++        let Some(nodes) = &mut provider.payload else {
++            continue;
++        };
++        // A cheap bucket avoids hashing every field on each reload. A
++        // collision can only miss sharing: always compare the entire slice.
++        let mut key = seen.hasher().build_hasher();
++        key.write_usize(nodes.len());
++        for node in [nodes.first(), nodes.last()].into_iter().flatten() {
++            for field in ["name", "server", "port"] {
++                node.get(field).hash(&mut key);
++            }
++        }
++        match seen.entry(key.finish()) {
++            Entry::Vacant(slot) => {
++                slot.insert(Arc::clone(nodes));
++            }
++            Entry::Occupied(slot) if slot.get() == nodes => nodes.clone_from(slot.get()),
++            Entry::Occupied(_) => {}
++        }
++    }
++}
++
+ impl ProxyProvider {
++    /// Only immutable source bytes are shared, within one build. Each
++    /// provider still commits its own last-good payload after parsing.
++    pub(crate) fn share_inline_text(&mut self, pool: &mut std::collections::HashSet<Arc<String>>) {
++        if let Vehicle::Inline(text) = &mut self.vehicle {
++            if let Some(shared) = pool.get(text) {
++                text.clone_from(shared);
++            } else {
++                pool.insert(Arc::clone(text));
++            }
++        }
++    }
++
+     pub fn new(
+         name: &str,
+         raw: &RawProxyProvider,
+@@ -517,7 +562,7 @@ impl ProxyProvider {
+                 let payload = raw.payload.as_deref().unwrap_or_default();
+                 let text = serde_json::to_string(payload)
+                     .map_err(|e| format!("proxy-provider '{name}': invalid inline payload: {e}"))?;
+-                (Vehicle::Inline(text), "Inline")
++                (Vehicle::Inline(Arc::new(text)), "Inline")
+             }
+             t => return Err(format!("unknown proxy-provider type '{t}'")),
+         };
+@@ -629,6 +674,10 @@ impl ProxyProvider {
+             filter,
+             exclude_filter,
+             exclude_type,
++            usage: health_check
++                .as_ref()
++                .filter(|hc| hc.enable && hc.lazy && !hc.url.is_empty())
++                .map(|_| Arc::new(AtomicBool::new(false))),
+             health_check,
+             updated_at: AtomicU::new(0),
+             header,
+@@ -715,7 +764,7 @@ impl ProxyProvider {
+     /// Bytes of the last committed payload — `None` until one parses
+     /// ([`Self::last_payload`]). A fingerprint-only rebuild hands them to
+     /// [`ProxyProvider::adopt_transferred_payload`] on the fresh provider.
+-    pub(crate) fn retained_payload(&self) -> Option<String> {
++    pub(crate) fn retained_payload(&self) -> Option<Arc<String>> {
+         self.last_payload.lock().clone()
+     }
+ 
+@@ -771,13 +820,13 @@ impl ProxyProvider {
+     ///
+     /// An HTTP fetch also returns the plan usage the response reported in
+     /// its `subscription-userinfo` header.
+-    async fn fetch_source(&self) -> Result<(String, Option<SubscriptionUserinfo>), String> {
++    async fn fetch_source(&self) -> Result<(Arc<String>, Option<SubscriptionUserinfo>), String> {
+         let registry = &self.dialer_registry;
+         match &self.vehicle {
+             Vehicle::Inline(text) => Ok((text.clone(), None)),
+             Vehicle::File(path) => tokio::fs::read_to_string(path)
+                 .await
+-                .map(|text| (text, None))
++                .map(|text| (Arc::new(text), None))
+                 .map_err(|e| {
+                     format!(
+                         "proxy-provider '{}': failed to read {:?}: {}",
+@@ -816,7 +865,7 @@ impl ProxyProvider {
+                     .and_then(SubscriptionUserinfo::parse);
+                 let text = String::from_utf8(response.body)
+                     .map_err(|e| format!("response body is not UTF-8: {e}"))?;
+-                Ok((text, userinfo))
++                Ok((Arc::new(text), userinfo))
+             }
+         }
+     }
+@@ -833,7 +882,7 @@ impl ProxyProvider {
+     /// may still be rejected (see [`Self::initial_load_blocking`]) — the
+     /// rejection itself is already reported, and the provider might never
+     /// be committed under this name.
+-    async fn fetch_content(&self, record_failure: bool) -> Result<(String, Source), String> {
++    async fn fetch_content(&self, record_failure: bool) -> Result<(Arc<String>, Source), String> {
+         let e = match self.fetch_source().await {
+             Ok((text, userinfo)) => return Ok((text, Source::Fetched(userinfo))),
+             Err(e) => e,
+@@ -848,20 +897,20 @@ impl ProxyProvider {
+                 warn!(provider = %self.name, error = %e, "HTTP provider fetch failed, trying cache");
+                 read_cache(cache_path.as_deref(), &self.name)
+                     .await
+-                    .map(|text| (text, Source::Cache))
++                    .map(|text| (Arc::new(text), Source::Cache))
+             }
+             Vehicle::File(_) | Vehicle::Inline(_) => Err(e),
+         }
+     }
+ 
+     /// Persist an accepted HTTP payload atomically for offline fallback.
+-    async fn write_cache(&self, text: String) {
++    async fn write_cache(&self, text: &str) {
+         if let Vehicle::Http {
+             cache_path: Some(cache_path),
+             ..
+         } = &self.vehicle
+         {
+-            crate::private_file::write_cache(cache_path, text.into_bytes()).await;
++            crate::private_file::write_cache(cache_path, text.as_bytes().to_vec()).await;
+         }
+     }
+ 
+@@ -933,7 +982,7 @@ impl ProxyProvider {
+     /// entry — the verdict belongs to the rebuild's return value.
+     async fn ingest(
+         &self,
+-        content: String,
++        content: Arc<String>,
+         source: Source,
+         ech: EchResolution,
+         record: bool,
+@@ -966,7 +1015,7 @@ impl ProxyProvider {
+         let (proxies, ech_resolved) = self.parse_proxies(&content, ech).await?;
+         match source {
+             Source::Fetched(userinfo) => {
+-                self.write_cache(content.clone()).await;
++                self.write_cache(&content).await;
+                 // Rewritten with the cache whether it changed or not, so
+                 // the two on disk always come from the same fetch.
+                 self.set_userinfo(userinfo);
+@@ -1065,7 +1114,7 @@ impl ProxyProvider {
+             return false;
+         }
+         let content = match tokio::fs::read_to_string(path).await {
+-            Ok(content) => content,
++            Ok(content) => Arc::new(content),
+             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+             Err(e) => {
+                 warn!(provider = %self.name, path = ?path, error = %e, "ignoring unreadable provider cache");
+@@ -1253,7 +1302,7 @@ impl ProxyProvider {
+     /// leaves the provider to the commit's detached fetch. Runs on a
+     /// scoped thread + `current_thread` runtime for the same reason
+     /// [`Self::initial_load_blocking`] does.
+-    pub(crate) fn adopt_transferred_payload(&self, content: String) -> anyhow::Result<()> {
++    pub(crate) fn adopt_transferred_payload(&self, content: Arc<String>) -> anyhow::Result<()> {
+         let name = self.name.clone();
+         let dispatch = tracing::dispatcher::get_default(Clone::clone);
+         std::thread::scope(|s| {
+@@ -1483,7 +1532,15 @@ impl ProxyProvider {
+ 
+     /// Publish a freshly parsed node set — shared by `refresh` and the
+     /// strict-gated initial load in [`load_proxy_providers`].
+-    fn commit(&self, proxies: Vec<Arc<dyn Proxy>>) {
++    fn commit(&self, mut proxies: Vec<Arc<dyn Proxy>>) {
++        if let Some(usage) = &self.usage {
++            for member in &mut proxies {
++                *member = Arc::new(proxy_parser::ChainedProxy::tracked(
++                    member.clone(),
++                    usage.clone(),
++                ));
++            }
++        }
+         info!(provider = %self.name, count = proxies.len(), "proxy-provider refreshed");
+         let _publication = meowz_common::route_check::publishing();
+         // Main slot first, then the derived views — readers can never
+@@ -1506,6 +1563,12 @@ impl ProxyProvider {
+         self.members_changed.notify_one();
+     }
+ 
++    pub(crate) fn sweep_due(&self, initial_or_changed: bool) -> bool {
++        self.usage
++            .as_ref()
++            .is_none_or(|used| used.swap(false, Ordering::Relaxed) || initial_or_changed)
++    }
++
+     /// Waitable signalled on every [`commit`](Self::commit) — the
+     /// health-check sweep uses it to probe a landed payload without
+     /// waiting out the rest of the current interval.
+@@ -1939,6 +2002,7 @@ pub async fn load_proxy_providers_within(
+ ) -> Result<HashMap<String, Arc<ProxyProvider>>, anyhow::Error> {
+     let mut result = HashMap::new();
+     let mut fetches = Vec::new();
++    let mut texts = Default::default();
+     for (name, raw) in raw_map {
+         let provider = match ProxyProvider::new_with_client_fingerprint(
+             name,
+@@ -1950,7 +2014,10 @@ pub async fn load_proxy_providers_within(
+             global_client_fingerprint,
+             dns_cell.cloned(),
+         ) {
+-            Ok(provider) => Arc::new(provider),
++            Ok(mut provider) => {
++                provider.share_inline_text(&mut texts);
++                Arc::new(provider)
++            }
+             Err(e) if strict => {
+                 return Err(anyhow::anyhow!(
+                     "proxy-provider '{name}' failed to load (strict mode): {e}"
+@@ -2312,14 +2379,6 @@ fn build_health_check_config(
+              members will not be probed"
+         );
+     }
+-    if hc.lazy == Some(true) {
+-        // Per provider per build — a process-global `Once` would hide
+-        // every offender's name but the first's.
+-        warn!(
+-            provider = %name,
+-            "proxy-provider health-check `lazy` is not honoured: members are probed every interval"
+-        );
+-    }
+     Ok(Some(HealthCheckConfig {
+         url,
+         enable,
+@@ -2339,11 +2398,7 @@ fn build_health_check_config(
+             Some(v) => v.min(meowz_common::MAX_DURATION_SECS.saturating_mul(1000)),
+         },
+         expected_status: hc.expected_status.clone().unwrap_or_default(),
+-        // Upstream defaults `lazy: true` (`healthCheckSchema{Lazy: true}`,
+-        // parser.go) and skips ticks the provider saw no traffic during.
+-        // We keep `false`: meowz tracks no per-provider last-touch, so
+-        // `lazy` could only ever mean "never probe" — parsed for compat,
+-        // not honoured (same precedent as group `lazy` — #555, ADR-0002).
++        // Preserve the existing default for profiles without explicit lazy mode.
+         lazy: hc.lazy.unwrap_or(false),
+     }))
+ }
+@@ -2354,6 +2409,100 @@ mod tests {
      use crate::raw::RawProxyProvider;
      use crate::test_support::{eventually, Origin, TestLogbook};
  
@@ -498,9 +969,177 @@ index 721adf8c9f43abc0ed4ab83d719279329ec46993..d0d5991b36f1b7891f56e7747d690d0a
 +        assert_eq!(copy.payload.as_ref().unwrap()[0]["port"], 1080);
 +    }
 +
++    #[tokio::test]
++    async fn repeated_inline_lists_keep_independent_filters_and_overrides() {
++        let yaml = r#"
++proxy-providers:
++  left:
++    type: inline
++    filter: ^A
++    override: {additional-prefix: 'left-'}
++    payload:
++      - {name: A, type: socks5, server: 127.0.0.1, port: 1080}
++      - {name: B, type: socks5, server: 127.0.0.1, port: 1081}
++  right:
++    type: inline
++    filter: ^B
++    payload:
++      - {port: 1080, server: 127.0.0.1, type: socks5, name: A}
++      - {port: 1081, server: 127.0.0.1, type: socks5, name: B}
++"#;
++        let parse = |text: &str| {
++            crate::parse_raw_yaml(text)
++                .unwrap()
++                .proxy_providers
++                .unwrap()
++        };
++        let defs = parse(yaml);
++        let shared = |defs: &HashMap<String, RawProxyProvider>| {
++            Arc::ptr_eq(
++                defs["left"].payload.as_ref().unwrap(),
++                defs["right"].payload.as_ref().unwrap(),
++            )
++        };
++        assert!(shared(&defs));
++        let build = |name: &str| {
++            ProxyProvider::new(name, &defs[name], None, true, true, Default::default()).unwrap()
++        };
++        let mut texts = Default::default();
++        let mut left = build("left");
++        let mut right = build("right");
++        left.share_inline_text(&mut texts);
++        right.share_inline_text(&mut texts);
++        drop(texts);
++        left.refresh().await.unwrap();
++        assert!(right.proxies().is_empty());
++        assert!(right.retained_payload().is_none());
++        right.refresh().await.unwrap();
++        let accepted = left.retained_payload().unwrap();
++        assert!(Arc::ptr_eq(&accepted, &right.retained_payload().unwrap()));
++        let (source, _) = left.fetch_source().await.unwrap();
++        assert!(Arc::ptr_eq(&accepted, &source));
++        assert_eq!(slot_names(&left.slot), ["left-A"]);
++        assert_eq!(slot_names(&right.slot), ["B"]);
++
++        let changed = parse(&yaml.replacen("1080", "1082", 1));
++        // Same bucket, different transport settings must stay independent.
++        let other = parse(&yaml.replacen("port: 1080", "port: 1080, udp: true", 1));
++        assert!(!shared(&other));
++        assert!(!shared(&changed));
++        assert!(shared(&defs));
++        assert_eq!(defs["left"].payload.as_ref().unwrap()[0]["port"], 1080);
++        let mut reversed = defs.clone();
++        let payload = reversed.get_mut("left").unwrap().payload.as_mut().unwrap();
++        Arc::make_mut(payload).reverse();
++        share_inline_payloads(&mut reversed);
++        assert!(!shared(&reversed));
++    }
++
      fn raw_file_provider(path: &str) -> RawProxyProvider {
          RawProxyProvider {
              provider_type: "file".to_string(),
+@@ -2650,6 +2799,60 @@ mod tests {
+         }
+     }
+ 
++    #[tokio::test]
++    async fn lazy_sweeps_only_follow_user_dials_or_member_changes() {
++        use meowz_common::{AdapterType, ConnType, Metadata};
++        let dir = tempfile::tempdir().unwrap();
++        for lazy in [Some(true), Some(false), None] {
++            let mut raw = raw_file_provider("proxies.yaml");
++            raw.health_check = Some(hc(
++                Some(true),
++                Some("https://example.test"),
++                None,
++                None,
++                None,
++                lazy,
++            ));
++            let provider = ProxyProvider::new(
++                "test",
++                &raw,
++                Some(dir.path()),
++                true,
++                false,
++                Default::default(),
++            )
++            .unwrap();
++            let member = crate::unavailable_placeholder(
++                "offline",
++                "test",
++                AdapterType::Http,
++                proxy_parser::StaticFailureClass::InvalidConfiguration,
++            );
++            let marker = member.is_dialer_proxy_non_transparent();
++            provider.commit(vec![member]);
++            let node = provider.proxies().pop().unwrap();
++            assert_eq!(node.is_dialer_proxy_non_transparent(), marker);
++            assert!(provider.sweep_due(true));
++            let eager = lazy != Some(true);
++            assert_eq!(provider.sweep_due(false), eager);
++            let mut metadata = Metadata::default();
++            metadata.internal = true;
++            let _ = node.dial_tcp(&metadata).await;
++            metadata.internal = false;
++            metadata.conn_type = ConnType::Tunnel;
++            let _ = node.dial_udp(&metadata).await;
++            assert_eq!(provider.sweep_due(false), eager);
++            metadata.conn_type = ConnType::Http;
++            let _ = node.dial_tcp(&metadata).await;
++            assert!(provider.sweep_due(false));
++            assert_eq!(provider.sweep_due(false), eager);
++            let _ = node.dial_udp(&metadata).await;
++            assert!(provider.sweep_due(false));
++            assert_eq!(provider.sweep_due(false), eager);
++            assert!(provider.sweep_due(true));
++        }
++    }
++
+     /// No `health-check:` block at all → no config (the `None` early
+     /// return the rest of the build depends on).
+     #[test]
+diff --git a/crates/meowz-config/src/proxy_provider_refresh.rs b/crates/meowz-config/src/proxy_provider_refresh.rs
+index dc5090b8a121f13416b8a8f8df36790c73dfc038..1dbc99a1e9b139ae82cc13af6148a7899dfe9a51 100644
+--- a/crates/meowz-config/src/proxy_provider_refresh.rs
++++ b/crates/meowz-config/src/proxy_provider_refresh.rs
+@@ -21,8 +21,7 @@
+ //! only for `enable: true` plus a non-empty `url` — upstream's `auto()`
+ //! (`NewHealthCheck` zeroes the interval when either is missing) —
+ //! and between ticks the loop also wakes on member commits, like
+-//! upstream's `setProxies` → `hc.check()`. meowz tracks no per-provider
+-//! traffic, so `lazy` does not skip ticks here.
++//! upstream's `setProxies` → `hc.check()`. Lazy providers skip idle ticks.
+ 
+ use std::collections::HashMap;
+ use std::sync::{Arc, Weak};
+@@ -298,6 +297,7 @@ async fn health_check_loop(
+ ) {
+     let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
++    let mut first = true;
+     loop {
+         // Resolve this iteration's generation *before* the wait: the
+         // sleep listens on that provider's member-commit Notify, so a
+@@ -329,9 +329,15 @@ async fn health_check_loop(
+         // permit and fires the first `notified()` immediately). The
+         // generation parked on may swap out mid-sleep; the probe below
+         // still runs on it — harmless — and the next iteration rebinds.
+-        tokio::select! {
+-            _ = ticker.tick() => {}
+-            _ = provider.members_changed().notified() => {}
++        let changed = tokio::select! {
++            biased;
++            _ = provider.members_changed().notified() => true,
++            _ = ticker.tick() => false,
++        };
++        let due = provider.sweep_due(first || changed);
++        first = false;
++        if !due {
++            continue;
+         }
+         let members: Vec<_> = provider
+             .proxies()
 diff --git a/crates/meowz-config/src/raw.rs b/crates/meowz-config/src/raw.rs
 index 9670b52f981bfe270080d54e39218b4e9ff9029d..8bc7d0a87c5770acef4c7a22876567effd5e68e6 100644
 --- a/crates/meowz-config/src/raw.rs
@@ -527,7 +1166,7 @@ index 9670b52f981bfe270080d54e39218b4e9ff9029d..8bc7d0a87c5770acef4c7a22876567ef
      pub path: Option<String>,
      pub interval: Option<u64>,
 diff --git a/crates/meowz-dns/src/resolver.rs b/crates/meowz-dns/src/resolver.rs
-index 61165a5c8c88f61f6464bc5347afebd568c44db3..6eb2e60dc8b150e839bf5c41f95c2af0cb4ac76d 100644
+index 61165a5c8c88f61f6464bc5347afebd568c44db3..7a83cdd849f30b66d720527b95c4b68b552dc90f 100644
 --- a/crates/meowz-dns/src/resolver.rs
 +++ b/crates/meowz-dns/src/resolver.rs
 @@ -476,10 +476,10 @@ pub const DEFAULT_FAKE_IP_TTL: Duration = Duration::from_secs(1);
@@ -545,6 +1184,27 @@ index 61165a5c8c88f61f6464bc5347afebd568c44db3..6eb2e60dc8b150e839bf5c41f95c2af0
  }
  
  /// Read the platform's configured recursive resolvers, used as bootstrap
+@@ -528,13 +528,13 @@ impl FamilySet {
+     /// True when at least one queried family has a non-empty answer — the
+     /// signal that a pool/tier result is a positive resolution.
+     fn has_positive(&self) -> bool {
+-        self.v4
+-            .as_ref()
+-            .is_some_and(|a| matches!(a, FamilyAnswer::Answer { ips, .. } if !ips.is_empty()))
+-            || self
+-                .v6
+-                .as_ref()
+-                .is_some_and(|a| matches!(a, FamilyAnswer::Answer { ips, .. } if !ips.is_empty()))
++        self.has_matching_ip(|_| true)
++    }
++
++    fn has_matching_ip(&self, accept: impl Fn(IpAddr) -> bool) -> bool {
++        [&self.v4, &self.v6].into_iter().flatten().any(|answer| {
++            matches!(answer, FamilyAnswer::Answer { ips, .. } if ips.iter().copied().any(&accept))
++        })
+     }
+ 
+     /// Every IP carried by a positive (`Answer`) family — used by the
 @@ -575,16 +575,16 @@ impl FamilySet {
          !self.has_positive() && v4_ok && v6_ok
      }
@@ -567,7 +1227,171 @@ index 61165a5c8c88f61f6464bc5347afebd568c44db3..6eb2e60dc8b150e839bf5c41f95c2af0
                  }
                  _ => {}
              }
-@@ -4391,7 +4391,27 @@ mod tests {
+@@ -682,6 +682,7 @@ async fn query_pool_set(
+     host: &str,
+     want: QueryFamilies,
+     ipv6_enabled: bool,
++    resolver: Option<&Resolver>,
+     routing: UpstreamRouting,
+ ) -> (Option<FamilySet>, Option<ClientError>) {
+     if clients.is_empty() {
+@@ -698,6 +699,7 @@ async fn query_pool_set(
+             (client, result)
+         });
+     }
++    let mut unusable = None;
+     let mut negative: Option<FamilySet> = None;
+     let mut upstream_err: Option<ClientError> = None;
+     let mut negative_deadline: Option<tokio::time::Instant> = None;
+@@ -743,6 +745,16 @@ async fn query_pool_set(
+             }
+         };
+         if set.has_positive() {
++            // A DNS interceptor can return our own fake-IP range before a
++            // sibling supplies a dialable address. Keep racing this pool
++            // before caching the winner. Preserve tier selection if every
++            // positive is unusable, including for exclusive policies.
++            if clients.len() > 1
++                && resolver.is_some_and(|r| !set.has_matching_ip(|ip| r.is_enabled_ip(ip)))
++            {
++                unusable.get_or_insert(set);
++                continue;
++            }
+             conn_note!(
+                 Dns,
+                 "{} answered {host} → {} in {} ms",
+@@ -781,7 +793,7 @@ async fn query_pool_set(
+             negative = Some(set);
+         }
+     }
+-    (negative, upstream_err)
++    (unusable.or(negative), upstream_err)
+ }
+ 
+ /// [`query_pool_set`] with an optional tier share. A timeout is just another
+@@ -791,11 +803,11 @@ async fn query_pool_maybe_bounded(
+     clients: &[Arc<DnsClient>],
+     host: &str,
+     want: QueryFamilies,
+-    ipv6_enabled: bool,
++    resolver: &Resolver,
+     routing: UpstreamRouting,
+     tier_budget: Option<Duration>,
+ ) -> (Option<FamilySet>, Option<ClientError>) {
+-    let query = query_pool_set(clients, host, want, ipv6_enabled, routing);
++    let query = query_pool_set(clients, host, want, resolver.ipv6, Some(resolver), routing);
+     let Some(budget) = tier_budget else {
+         return query.await;
+     };
+@@ -1268,6 +1280,7 @@ impl Resolver {
+                     host,
+                     QueryFamilies::BOTH,
+                     true,
++                    None,
+                     UpstreamRouting::All,
+                 )
+                 .await;
+@@ -2345,7 +2358,7 @@ impl Resolver {
+                 &entry.nameservers,
+                 host,
+                 want,
+-                self.ipv6,
++                self,
+                 routing,
+                 tier_budget,
+             )
+@@ -2376,7 +2389,7 @@ impl Resolver {
+                 &entry.nameservers,
+                 host,
+                 want,
+-                self.ipv6,
++                self,
+                 routing,
+                 tier_budget,
+             )
+@@ -2411,8 +2424,7 @@ impl Resolver {
+         // Global nameservers (parallel, first-positive / first-definitive-negative).
+         {
+             let (set, err) =
+-                query_pool_maybe_bounded(&self.main, host, want, self.ipv6, routing, tier_budget)
+-                    .await;
++                query_pool_maybe_bounded(&self.main, host, want, self, routing, tier_budget).await;
+             upstream_err = prefer_errno(upstream_err, err);
+             if let Some(set) = set {
+                 if set.has_positive() {
+@@ -2465,7 +2477,7 @@ impl Resolver {
+     ) -> (Option<FamilySet>, Option<ClientError>) {
+         match self.fallback.as_deref() {
+             Some(clients) => {
+-                query_pool_maybe_bounded(clients, host, want, self.ipv6, routing, tier_budget).await
++                query_pool_maybe_bounded(clients, host, want, self, routing, tier_budget).await
+             }
+             None => (None, None),
+         }
+@@ -3876,6 +3888,7 @@ mod tests {
+             "split-error.example",
+             QueryFamilies::IPV4,
+             true,
++            None,
+             UpstreamRouting::All,
+         )
+         .await;
+@@ -4313,6 +4326,54 @@ mod tests {
+         assert!(!resolver.in_fake_ip_range("fd00::1".parse().unwrap()));
+     }
+ 
++    #[tokio::test]
++    async fn fake_ip_reply_does_not_preempt_real_sibling() {
++        use crate::fakeip::MemoryStore;
++
++        async fn upstream(ip: Ipv4Addr, delay_ms: u64) -> SocketAddr {
++            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
++            let addr = socket.local_addr().unwrap();
++            tokio::spawn(async move {
++                let mut buf = [0u8; 512];
++                let (len, peer) = socket.recv_from(&mut buf).await.unwrap();
++                let request = Message::from_bytes(&buf[..len]).unwrap();
++                let query = request.queries[0].clone();
++                let mut response =
++                    Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
++                response.add_query(query.clone());
++                response.add_answer(Record::from_rdata(query.name, 60, RData::A(A(ip))));
++                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
++                socket
++                    .send_to(&response.to_bytes().unwrap(), peer)
++                    .await
++                    .unwrap();
++            });
++            addr
++        }
++
++        let real = Ipv4Addr::new(192, 0, 2, 99);
++        let fast = upstream(Ipv4Addr::new(198, 18, 0, 9), 0).await;
++        let slow = upstream(real, 50).await;
++        let mut resolver = Resolver::new(
++            vec![fast, slow],
++            vec![],
++            DnsMode::FakeIp,
++            DomainTrie::new(),
++            false,
++            false,
++        );
++        resolver.set_fakeip_v4(Arc::new(
++            Pool::new(
++                "198.18.0.0/16".parse().unwrap(),
++                Arc::new(MemoryStore::new(1024)),
++            )
++            .unwrap(),
++        ));
++        let expected = Some(vec![IpAddr::V4(real)]);
++        assert_eq!(resolver.resolve_ips("node.test").await.unwrap(), expected);
++        assert_eq!(resolver.resolve_ips_local("node.test"), expected);
++    }
++
+     /// An upstream answer inside a local fake-IP range is not a dialable
+     /// target — `resolve_ips`/`resolve_ips_local` filter it via
+     /// `filter_enabled_ips`, so a rescued or poisoned name can never
+@@ -4391,7 +4452,27 @@ mod tests {
      }
  
      #[test]
@@ -596,7 +1420,7 @@ index 61165a5c8c88f61f6464bc5347afebd568c44db3..6eb2e60dc8b150e839bf5c41f95c2af0
          // (label, raw TTL, expected clamped TTL) — MIN_TTL 10s, MAX_TTL 3600s.
          let cases: [(&str, Duration, Duration); 4] = [
              ("zero returns min", Duration::ZERO, Duration::from_secs(10)),
-@@ -4416,16 +4436,16 @@ mod tests {
+@@ -4416,16 +4497,16 @@ mod tests {
          // mismatches are reported in one failure.
          let mut failures: Vec<String> = Vec::new();
          for (label, raw, expected) in cases {
@@ -663,6 +1487,249 @@ index 1b289090a47f49191c3874a9937d709fa2ac108d..3ced1fb8471f5eebdddc3c4dea6400d5
          done = &mut reply_task => {
              let reason = match done {
                  Ok(()) => "reply reader exited".to_string(),
+diff --git a/crates/meowz-listener/src/tun/device.rs b/crates/meowz-listener/src/tun/device.rs
+index a95307fd64cc6c7140bda7193e5124afac18cf21..2e00a77e7a11fd41e41085195c5ac333d5de03bc 100644
+--- a/crates/meowz-listener/src/tun/device.rs
++++ b/crates/meowz-listener/src/tun/device.rs
+@@ -59,6 +59,7 @@ pub(super) fn spawn_pumps(
+     stack: NetStack,
+     nat: Option<Arc<Nat>>,
+     udp: Option<DirectUdp>,
++    pending: std::collections::VecDeque<Vec<u8>>,
+ ) -> (JoinHandle<io::Result<()>>, JoinHandle<io::Result<()>>) {
+     let vnet = vnet_framing(&device);
+     let (stack_sink, stack_stream) = stack.split();
+@@ -71,6 +72,7 @@ pub(super) fn spawn_pumps(
+         nat,
+         udp_in,
+         vnet,
++        pending,
+     ));
+     let outbound = tokio::spawn(stack_to_device(
+         PumpEnd {
+@@ -115,12 +117,18 @@ async fn device_to_stack(
+     nat: Option<Arc<Nat>>,
+     udp: Option<mpsc::Sender<UdpPkt>>,
+     vnet: bool,
++    mut pending: std::collections::VecDeque<Vec<u8>>,
+ ) -> io::Result<()> {
+     let hdr_len = if vnet { vnet::HDR_LEN } else { 0 };
+     // A virtio frame is the header plus up to 64 KiB.
+     let mut buf = vec![0u8; hdr_len + PACKET_BUF + usize::from(vnet)];
+     loop {
+-        let n = end.device.device.recv(&mut buf).await?;
++        let n = if let Some(packet) = pending.pop_front() {
++            buf[..packet.len()].copy_from_slice(&packet);
++            packet.len()
++        } else {
++            end.device.device.recv(&mut buf).await?
++        };
+         if n <= hdr_len {
+             continue;
+         }
+diff --git a/crates/meowz-listener/src/tun/mod.rs b/crates/meowz-listener/src/tun/mod.rs
+index 39af32b0aa28b0ef8d15d8abff36224a5013816f..921b9c6e9d8a6f61bec554b815eea14f157bdfea 100644
+--- a/crates/meowz-listener/src/tun/mod.rs
++++ b/crates/meowz-listener/src/tun/mod.rs
+@@ -7,7 +7,7 @@
+ //! ([`lwip`](https://github.com/madeye/lwip))
+ //! terminates them and hands us ordinary `AsyncRead + AsyncWrite` streams
+ //! (TCP) and a packet-level UDP socket, which are dispatched into the
+-//! tunnel exactly like every other inbound. On Linux `tun.stack: system`
++//! tunnel exactly like every other inbound. On Linux and Windows `tun.stack: system`
+ //! instead hands TCP to the host kernel through an in-pump NAT and parses
+ //! UDP off the device directly (`system.rs`); lwIP still terminates
+ //! whatever those two leave (fragments, extension headers, ICMP).
+@@ -306,7 +306,7 @@ pub enum TunStack {
+     /// TCP goes to the host kernel's stack through an address rewrite in
+     /// the packet pump (`system.rs`), as mihomo's system stack does; UDP
+     /// is parsed and built in the pump, with fragments and IPv6 extension
+-    /// headers (and ICMP) left to lwIP. Linux only — elsewhere it falls back to
++    /// headers (and ICMP) left to lwIP. Linux and IPv4-only Windows; elsewhere it falls back to
+     /// [`TunStack::Lwip`].
+     System,
+ }
+@@ -746,8 +746,7 @@ impl TunListener {
+             );
+ 
+             // Only Linux opens the device with offload (the system
+-            // stack's virtio framing): elsewhere `stack: system` falls
+-            // back to lwIP, so the flag must not turn a plain
++            // stack's virtio framing). The flag must not turn a plain
+             // device-create failure into a bogus "offload unavailable"
+             // warn-and-retry.
+             let offload = cfg!(target_os = "linux") && cfg.stack == TunStack::System;
+@@ -1164,22 +1163,34 @@ impl TunListener {
+         }
+         // `tun.stack: system`: TCP to the kernel through the pump's NAT.
+         // Built before the pumps so the first SYN is already translated.
+-        let system = if cfg.stack == TunStack::System {
+-            if cfg!(target_os = "linux") {
+-                match system::SystemStack::bind(tun_net, used_addr, used_addr6, self.tcp_dns_hijack)
++        let mut pending = std::collections::VecDeque::new();
++        let supported = cfg!(target_os = "linux") || (cfg!(windows) && used_addr6.is_none());
++        let system = if cfg.stack == TunStack::System && supported {
++            let start = async {
++                let sys =
++                    system::SystemStack::bind(tun_net, used_addr, used_addr6, self.tcp_dns_hijack)
++                        .await?;
++                if cfg!(windows) {
++                    timeout(
++                        Duration::from_millis(500),
++                        sys.probe(&device.device, &mut pending),
++                    )
+                     .await
+-                {
+-                    Ok(sys) => Some(sys),
+-                    Err(e) => {
+-                        warn!("tun.stack system unavailable ({e}); TCP stays on lwIP");
+-                        None
+-                    }
++                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TUN TCP probe"))??;
++                }
++                Ok::<_, io::Error>(sys)
++            };
++            match start.await {
++                Ok(sys) => Some(sys),
++                Err(e) => {
++                    warn!("tun.stack system unavailable ({e}); falling back to lwIP");
++                    None
+                 }
+-            } else {
+-                warn!("tun.stack system is implemented on Linux only; TCP stays on lwIP");
+-                None
+             }
+         } else {
++            if cfg.stack == TunStack::System {
++                warn!("tun.stack system unavailable on this platform/address family; using lwIP");
++            }
+             None
+         };
+         let stack_name = if system.is_some() { "system" } else { "lwip" };
+@@ -1224,6 +1235,7 @@ impl TunListener {
+             stack,
+             system.as_ref().map(|s| Arc::clone(&s.nat)),
+             direct_udp,
++            pending,
+         );
+         tasks.push(&pump_in);
+         tasks.push(&pump_out);
+diff --git a/crates/meowz-listener/src/tun/system.rs b/crates/meowz-listener/src/tun/system.rs
+index 21ccb24e216adac4bddd74ade6461d5e416fde58..8448abc6d4ef4d531eea9d2625db1c7a696a3a86 100644
+--- a/crates/meowz-listener/src/tun/system.rs
++++ b/crates/meowz-listener/src/tun/system.rs
+@@ -526,6 +526,49 @@ impl SystemStack {
+         })
+     }
+ 
++    /// Verify that the host accepts TCP arriving through this TUN before
++    /// switching any application flow to kernel TCP. No firewall changes.
++    pub(super) async fn probe(
++        &self,
++        device: &tun_rs::AsyncDevice,
++        pending: &mut std::collections::VecDeque<Vec<u8>>,
++    ) -> io::Result<()> {
++        let a = self.nat.addrs;
++        let socket = tokio::net::TcpSocket::new_v4()?;
++        socket.bind(SocketAddr::from((a.a4, 0)))?;
++        let port = socket.local_addr()?.port();
++        let handshake = async {
++            let (_client, (_server, peer)) = tokio::try_join!(
++                socket.connect(SocketAddr::from((a.b4, a.port4))),
++                self.v4.accept(),
++            )?;
++            if peer != SocketAddr::from((a.b4, port)) {
++                return Err(io::Error::other("unexpected TUN probe peer"));
++            }
++            Ok(())
++        };
++        tokio::pin!(handshake);
++        let mut buf = vec![0; 65535];
++        loop {
++            tokio::select! {
++                biased;
++                result = &mut handshake => return result,
++                n = device.recv(&mut buf) => {
++                    let packet = &mut buf[..n?];
++                    if reflect_probe(packet, a, port) {
++                        device.send(packet).await?;
++                    } else {
++                        // Replay unrelated packets in order even on timeout.
++                        pending.push_back(packet.to_vec());
++                        if pending.len() >= 64 {
++                            return Err(io::Error::other("TUN probe queue full"));
++                        }
++                    }
++                }
++            }
++        }
++    }
++
+     /// Accept the next kernel connection: (stream, client, original
+     /// destination, its NAT guard). Connections no NAT entry knows are
+     /// dropped here.
+@@ -554,6 +597,28 @@ impl SystemStack {
+     }
+ }
+ 
++/// Reflect only the two directions of our local TCP handshake. Swapping
++/// IPv4 addresses preserves both IP and TCP pseudo-header checksums.
++fn reflect_probe(pkt: &mut [u8], a: NatAddrs, port: u16) -> bool {
++    if pkt.len() < 40 || pkt[0] >> 4 != 4 || pkt[9] != 6 || read16(pkt, 6) & 0x3fff != 0 {
++        return false;
++    }
++    let ihl = usize::from(pkt[0] & 15) * 4;
++    if ihl < 20
++        || pkt.len() < ihl + 20
++        || pkt[12..16] != a.a4.octets()
++        || pkt[16..20] != a.b4.octets()
++    {
++        return false;
++    }
++    let pair = (read16(pkt, ihl), read16(pkt, ihl + 2));
++    if pair != (port, a.port4) && pair != (a.port4, port) {
++        return false;
++    }
++    pkt[12..20].rotate_left(4);
++    true
++}
++
+ /// Whether an IPv6 packet is a TCP fragment: its extension-header chain
+ /// holds a Fragment header whose next-header is TCP. Only the
+ /// unfragmentable part (headers before the Fragment) is walked — the
+@@ -732,6 +797,32 @@ mod tests {
+         p
+     }
+ 
++    #[test]
++    fn probe_is_scoped_to_its_socket_pair() {
++        let a = nat().addrs;
++        let make = |src, dst| v4_packet(a.a4.octets(), src, a.b4.octets(), dst, TCP_SYN);
++        for mut p in [make(50123, a.port4), make(a.port4, 50123)] {
++            assert!(reflect_probe(&mut p, a, 50123));
++            assert_eq!(p[12..16], a.b4.octets());
++            assert_eq!(p[16..20], a.a4.octets());
++            assert_eq!(read16(&p, 10), ip_check(&p));
++            assert_eq!(read16(&p, 36), tcp_check(&p));
++            assert!(!reflect_probe(&mut p, a, 50123));
++        }
++        let mut p = make(50123, a.port4);
++        for len in 0..40 {
++            assert!(!reflect_probe(&mut p[..len], a, 50123));
++        }
++        assert!(!reflect_probe(&mut p, a, 50124));
++        for (index, value) in [(0, 0x4f), (6, 0x20), (9, 17), (12, 1), (16, 1)] {
++            let mut other = p.clone();
++            other[index] = value;
++            let original = other.clone();
++            assert!(!reflect_probe(&mut other, a, 50123));
++            assert_eq!(other, original);
++        }
++    }
++
+     fn v6_packet(src: Ipv6Addr, sport: u16, dst: Ipv6Addr, dport: u16, flags: u8) -> Vec<u8> {
+         let payload = b"abc";
+         let mut p = vec![0u8; 40 + 20 + payload.len()];
 diff --git a/crates/meowz-listener/src/tun/udp.rs b/crates/meowz-listener/src/tun/udp.rs
 index ae2e24b5dd43b5c19fdcc23fabbe6e96e6668690..5882afb082475cff82c8a97966489bea20ece302 100644
 --- a/crates/meowz-listener/src/tun/udp.rs
@@ -676,6 +1743,93 @@ index ae2e24b5dd43b5c19fdcc23fabbe6e96e6668690..5882afb082475cff82c8a97966489bea
      };
      let (conn, dst_addr) = match dialed {
          Ok((conn, dst_addr)) => (
+diff --git a/crates/meowz-listener/src/tun/windows_device.rs b/crates/meowz-listener/src/tun/windows_device.rs
+index 7ae477dd57a75c799289774452fc6f02170d8bdd..fbc7850104dcd26fa8fffd10316332f55cb3bb08 100644
+--- a/crates/meowz-listener/src/tun/windows_device.rs
++++ b/crates/meowz-listener/src/tun/windows_device.rs
+@@ -661,6 +661,82 @@ mod tests {
+             .expect("create a Wintun adapter the way the listener does")
+     }
+ 
++    #[tokio::test]
++    #[ignore = "requires an isolated Windows host, Administrator and wintun.dll"]
++    async fn kernel_tcp_round_trip() {
++        use crate::tun::{system, udp::TunNets};
++        use std::{collections::VecDeque, net::SocketAddr, time::Duration};
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++
++        let dll = crate::tun::wintun::resolve_wintun_dll().unwrap();
++        let name = adapter_name("tcp");
++        assert!(!adapter_exists(&name).unwrap());
++        let adapter = listener_adapter(&dll.to_string_lossy(), &name);
++        let v4: Ipv4Net = "198.18.250.9/30".parse().unwrap();
++        configure_addresses(adapter.if_index().unwrap(), v4, None).unwrap();
++        let dev = tun_rs::AsyncDevice::new(adapter).unwrap();
++        let nets = TunNets {
++            v4,
++            v6: None,
++            nat: None,
++        };
++        let sys = system::SystemStack::bind(nets, v4.addr(), None, true)
++            .await
++            .unwrap();
++        tokio::time::timeout(
++            Duration::from_millis(500),
++            sys.probe(&dev, &mut VecDeque::new()),
++        )
++        .await
++        .unwrap()
++        .unwrap();
++
++        // Port 53 is the allowed in-subnet TCP destination with DNS capture.
++        // No public address or default route is needed for either direction.
++        let dst = SocketAddr::from((sys.nat.addrs.b4, 53));
++        let client = async {
++            let socket = tokio::net::TcpSocket::new_v4().unwrap();
++            socket.bind(SocketAddr::from((v4.addr(), 0))).unwrap();
++            let local = socket.local_addr().unwrap();
++            let mut stream = socket.connect(dst).await.unwrap();
++            stream.write_all(b"ping").await.unwrap();
++            let mut data = [0; 4];
++            stream.read_exact(&mut data).await.unwrap();
++            assert_eq!(&data, b"pong");
++            local
++        };
++        let server = async {
++            let (mut stream, source, target, _guard) = sys.accept().await.unwrap();
++            assert_eq!(target, dst);
++            let mut data = [0; 4];
++            stream.read_exact(&mut data).await.unwrap();
++            assert_eq!(&data, b"ping");
++            stream.write_all(b"pong").await.unwrap();
++            source
++        };
++        let exchange = async {
++            let (client, source) = tokio::join!(client, server);
++            assert_eq!(client, source);
++        };
++        let pump = async {
++            let mut buf = vec![0; 65535];
++            loop {
++                let n = dev.recv(&mut buf).await.unwrap();
++                if matches!(
++                    sys.nat.translate(&mut buf[..n], false),
++                    system::Verdict::Write
++                ) {
++                    dev.send(&buf[..n]).await.unwrap();
++                }
++            }
++        };
++        tokio::select! {
++            _ = exchange => {}
++            _ = pump => unreachable!(),
++            _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("kernel TCP timed out"),
++        }
++    }
++
+     #[test]
+     #[ignore = "creates a real Wintun adapter: needs Administrator, the wintun.dll sidecar (or the copy embedded in the binary), and the Wintun driver; the windows CI job runs it"]
+     fn addresses_are_preferred_and_replace_stale_ones() {
 diff --git a/crates/meowz-listener/src/udp_route.rs b/crates/meowz-listener/src/udp_route.rs
 index 103ad2312bf6c1c86aafa50e5fa01bb1ee4b7ee2..6cf57b6022fcc3fbb80bb5a4b7a23b76f5f176a8 100644
 --- a/crates/meowz-listener/src/udp_route.rs
@@ -833,6 +1987,80 @@ index ae00c0608772a2578e4b9150de8309aa649fb4c4..42654883368f65f6fc0ac53c46e089d7
      // A vision node whose configured mux pool is `only-tcp` has no
      // accepted wire shape — the pool declines UDP, the transient
      // session is skipped (a configured pool wins), and strict servers
+diff --git a/crates/meowz-tunnel/src/rule_ir.rs b/crates/meowz-tunnel/src/rule_ir.rs
+index a983957b07a9e75e177f752fdaddcc2b5819735c..3ee87ae9d692566d4e2b6de97f2f8916e8119eac 100644
+--- a/crates/meowz-tunnel/src/rule_ir.rs
++++ b/crates/meowz-tunnel/src/rule_ir.rs
+@@ -808,6 +808,18 @@ impl CompiledRuleSet {
+         rules: &'a [Box<dyn Rule>],
+         probe: &dyn TargetProbe,
+         gate: DemandGate,
++    ) -> LazyMatchOutcome<'a> {
++        self.match_rules_lazy_from(metadata, rules, probe, gate, None)
++    }
++
++    /// With a cursor, the caller commits each scanned prefix exactly once.
++    pub(crate) fn match_rules_lazy_from<'a>(
++        &'a self,
++        metadata: &Metadata,
++        rules: &'a [Box<dyn Rule>],
++        probe: &dyn TargetProbe,
++        gate: DemandGate,
++        resume: Option<usize>,
+     ) -> LazyMatchOutcome<'a> {
+         debug_assert_eq!(
+             self.source_rule_count,
+@@ -815,6 +827,13 @@ impl CompiledRuleSet {
+             "CompiledRuleSet must be evaluated with the rule slice it was built from",
+         );
+ 
++        // The standalone API may replay the whole table. A tunnel scan
++        // resumes at the demanding rule and never revisits skipped targets.
++        let start = match resume {
++            None | Some(0) => 0,
++            Some(index) => self.slots.partition_point(|slot| slot.rule_index() < index),
++        };
++
+         // Dead-target matches are buffered, not warned: a `NeedsEnrichment`
+         // outcome means the caller re-runs `match_rules`, which re-fires the
+         // same skips deterministically — emitting here too would warn twice
+@@ -829,7 +848,7 @@ impl CompiledRuleSet {
+             'scan: {
+                 if self.execution_plan == ExecutionPlan::LinearScan {
+                     break 'scan match self.scan_range_ctl::<true, true>(
+-                        0..self.slots.len(),
++                        start..self.slots.len(),
+                         &input,
+                         rules,
+                         &helper,
+@@ -852,6 +871,9 @@ impl CompiledRuleSet {
+                     self.domain_index.search(input.host)
+                 };
+                 let (scan_end, hit_slot) = match trie_hit {
++                    // An earlier trie hit already passed or had no target.
++                    // Evaluate later domain slots individually in the tail.
++                    Some(rule_idx) if rule_idx < resume.unwrap_or(0) => (start, None),
+                     Some(rule_idx) => {
+                         let pos = self.slots.partition_point(|s| s.rule_index() < rule_idx);
+                         let slot = self
+@@ -864,7 +886,7 @@ impl CompiledRuleSet {
+                 };
+ 
+                 match self.scan_range_ctl::<true, false>(
+-                    0..scan_end,
++                    start..scan_end,
+                     &input,
+                     rules,
+                     &helper,
+@@ -923,7 +945,7 @@ impl CompiledRuleSet {
+             }
+         };
+ 
+-        if !matches!(outcome, LazyMatchOutcome::NeedsEnrichment { .. }) {
++        if resume.is_some() || !matches!(outcome, LazyMatchOutcome::NeedsEnrichment { .. }) {
+             for m in &skipped {
+                 warn_missing_target(m);
+             }
 diff --git a/crates/meowz-tunnel/src/statistics.rs b/crates/meowz-tunnel/src/statistics.rs
 index 5013d2349477e693a8a877a9e5a9dbd04b4f17d0..02719265971c7858878739f5204f73e35ac29ca8 100644
 --- a/crates/meowz-tunnel/src/statistics.rs
@@ -863,7 +2091,7 @@ index a5d8175c4a62f5a59dc52d09d5c15ef47c18c16b..1a3233d9908a159e82cc030571d4c842
      let mut next = if adapter.balances_adaptively() {
          None
 diff --git a/crates/meowz-tunnel/src/tunnel.rs b/crates/meowz-tunnel/src/tunnel.rs
-index 6a10fdc15ac0f00dd1f97849fd8e112de4f8ddb9..1c8d13eaf3cb260fba58365e5fb5788caf4ba741 100644
+index 6a10fdc15ac0f00dd1f97849fd8e112de4f8ddb9..93eede69124133a3ab8c6472956188b674843468 100644
 --- a/crates/meowz-tunnel/src/tunnel.rs
 +++ b/crates/meowz-tunnel/src/tunnel.rs
 @@ -592,7 +592,10 @@ impl TunnelInner {
@@ -878,7 +2106,50 @@ index 6a10fdc15ac0f00dd1f97849fd8e112de4f8ddb9..1c8d13eaf3cb260fba58365e5fb5788c
              if let Some(host) = resolver.reverse_lookup(ip).filter(|h| is_valid_host(h)) {
                  conn_note!(Dns, "{ip} was resolved earlier for {host}; using that name");
                  metadata.host = host;
-@@ -2435,6 +2438,37 @@ impl Tunnel {
+@@ -1149,10 +1152,8 @@ impl TunnelInner {
+     /// The rule-table scan both dispatch paths share: a demand-stop pass,
+     /// materialize the *reached* slot's own demands (`dst_ip` into
+     /// `metadata` when `allow_ip`, the owning process into a match-only
+-    /// working copy), then re-scan — until the scan matches, misses, or no
+-    /// gated demand remains. Dead-target warnings fire exactly once: only
+-    /// a terminal pass emits them (an earlier pass's skips are
+-    /// re-buffered, not lost).
++    /// working copy), then retry the demanding rule. Earlier no-resolve
++    /// rules must not see an IP obtained by a later rule.
+     ///
+     /// `find-process-mode` plugs in here: `always` already filled
+     /// `metadata` pre-dispatch so process demand is never actionable;
+@@ -1179,6 +1180,7 @@ impl TunnelInner {
+         // copy so the scan sees it without a second OS walk.
+         let mut enriched = stored_process_clone(metadata);
+         let rematch = std::cell::Cell::new(None);
++        let mut cursor = 0;
+         loop {
+             let input = enriched.as_ref().unwrap_or(&*metadata);
+             let gate = DemandGate {
+@@ -1189,11 +1191,12 @@ impl TunnelInner {
+             // Bind the outcome first: the probe's `&Cell` would otherwise
+             // live as a match scrutinee temporary across the enrichment
+             // awaits below, and `&Cell` is not `Send`.
+-            let outcome = scan.compiled.match_rules_lazy(
++            let outcome = scan.compiled.match_rules_lazy_from(
+                 input,
+                 scan.rules,
+                 &Self::target_probe(route, input, scan.stats, scan.fail_closed_udp, &rematch),
+                 gate,
++                Some(cursor),
+             );
+             match outcome {
+                 LazyMatchOutcome::Matched(m) => return (Some(m), rematch.take()),
+@@ -1203,6 +1206,7 @@ impl TunnelInner {
+                     needs_process,
+                     blocked_rule,
+                 } => {
++                    cursor = blocked_rule;
+                     if let Some(rule) = scan.rules.get(blocked_rule) {
+                         let needs = match (needs_ip, needs_process) {
+                             (true, true) => "the destination IP and the owning process",
+@@ -2435,6 +2439,37 @@ impl Tunnel {
              .filter(|(_, adapter)| adapter.adapter_type() == meowz_common::AdapterType::Dns)
              .map(|(name, _)| name.clone())
              .collect();
@@ -916,7 +2187,7 @@ index 6a10fdc15ac0f00dd1f97849fd8e112de4f8ddb9..1c8d13eaf3cb260fba58365e5fb5788c
          let route = Arc::new(RouteTable::new(
              proxies,
              rules,
-@@ -2445,13 +2479,7 @@ impl Tunnel {
+@@ -2445,13 +2480,7 @@ impl Tunnel {
          let _publication = meowz_common::route_check::publishing();
          let mut generation = self.inner.tcp_generation.write();
          *generation = generation.checked_add(1).expect("TCP generation exhausted");
@@ -931,6 +2202,51 @@ index 6a10fdc15ac0f00dd1f97849fd8e112de4f8ddb9..1c8d13eaf3cb260fba58365e5fb5788c
          let old = self.install_routing(route);
          if let Some(mode) = mode {
              self.set_mode(mode);
+@@ -4183,6 +4212,44 @@ mod tests {
+         );
+     }
+ 
++    #[tokio::test]
++    async fn lazy_dns_does_not_revisit_earlier_no_resolve_rules() {
++        use meowz_dns::HostEntry;
++        use meowz_rules::final_rule::FinalRule;
++        use meowz_rules::ipcidr::IpCidrRule;
++
++        let ip = "192.0.2.7".parse::<std::net::IpAddr>().unwrap();
++        let mut hosts: DomainTrie<HostEntry> = DomainTrie::new();
++        hosts.insert("split.test", vec![ip].into());
++        let resolver = Resolver::new(vec![], vec![], DnsMode::Normal, hosts, true, true);
++        let tunnel = Tunnel::new(Arc::new(resolver));
++        let proxies = meowz_config::rebuild_from_raw(&Default::default())
++            .unwrap()
++            .proxies;
++        tunnel.update_routing(
++            proxies,
++            vec![
++                Box::new(IpCidrRule::new("192.0.2.0/24", "REJECT", false, true).unwrap()),
++                Box::new(IpCidrRule::new("192.0.2.7/32", "DIRECT", false, false).unwrap()),
++                Box::new(FinalRule::new("REJECT")),
++            ],
++            Default::default(),
++            Default::default(),
++        );
++        let mut meta = Metadata {
++            host: "split.test".into(),
++            dst_port: 443,
++            network: Network::Tcp,
++            ..Default::default()
++        };
++        let target = tunnel.inner().resolve_proxy_lazy(&mut meta).await.unwrap();
++        assert_eq!(meta.dst_ip, Some(ip));
++        assert_eq!(target.adapter.adapter_type(), AdapterType::Direct);
++        let route = tunnel.route_snapshot();
++        assert_eq!(route.rule_stats.view(0).hits, 0);
++        assert_eq!(route.rule_stats.view(1).hits, 1);
++    }
++
+     /// The probe's decision stays the committed route even when the
+     /// direct-nameserver fill it performs would change a later scan: an
+     /// `IP-CIDR,…,no-resolve` front slot sees no `dst_ip` at probe time,
 diff --git a/crates/meowz-tunnel/src/udp.rs b/crates/meowz-tunnel/src/udp.rs
 index c6b94a1e9efe71fdcc391df20c49048c787b19c9..4dbaf9eaf544f6e8353072a83475a9cc21620388 100644
 --- a/crates/meowz-tunnel/src/udp.rs
