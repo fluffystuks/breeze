@@ -113,7 +113,7 @@ static CGFloat configureToast(MLToastView *view, const char *title, const char *
 }
 
 void ml_toast(const char *title, const char *detail, const char *status,
-              unsigned lamp, unsigned ink, double opacity, double y, bool tweed, bool available, void (*event)(int)) {
+              unsigned lamp, unsigned ink, double opacity, double y, bool tweed, int action, void (*event)(int)) {
     sendInput = event;
     NSPoint cursor = NSEvent.mouseLocation;
     NSScreen *screen = toast.screen ?: NSScreen.mainScreen;
@@ -123,7 +123,6 @@ void ml_toast(const char *title, const char *detail, const char *status,
                 styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                 backing:NSBackingStoreBuffered defer:NO];
         toast.releasedWhenClosed = NO;
-        toast.level = NSStatusWindowLevel;
         toast.hidesOnDeactivate = NO;
         toast.hasShadow = NO;
         toast.opaque = NO;
@@ -138,10 +137,11 @@ void ml_toast(const char *title, const char *detail, const char *status,
             owner:view userInfo:nil]];
     }
     MLToastView *view = (MLToastView *)toast.contentView;
+    toast.level = tweed ? NSPopUpMenuWindowLevel + 1 : NSStatusWindowLevel;
     view.tweed=tweed;
     CGFloat h = configureToast(view, title, detail, status, lamp, ink);
     for (NSView *child in view.subviews.copy) [child removeFromSuperview];
-    view.actionHeight = available ? 44 : 0;
+    view.actionHeight = action ? 44 : 0;
     h += view.actionHeight;
     NSRect work = screen.visibleFrame;
     NSRect rect = NSMakeRect(NSMaxX(work)-370,NSMaxY(work)-20-h,350,h);
@@ -149,11 +149,12 @@ void ml_toast(const char *title, const char *detail, const char *status,
     rect.origin.y += y;
     toast.alphaValue = opacity;
     [toast setFrame:rect display:NO];
-    if (available) {
-        NSButton *later = [NSButton buttonWithTitle:@"Попозже" target:view action:@selector(choose:)];
-        NSButton *upgrade = [NSButton buttonWithTitle:@"Обновить сейчас" target:view action:@selector(choose:)];
+    if (action) {
+        BOOL switching = action != 3;
+        NSButton *later = [NSButton buttonWithTitle:(switching ? @"Отмена" : @"Попозже") target:view action:@selector(choose:)];
+        NSButton *upgrade = [NSButton buttonWithTitle:(switching ? @"Переключить" : @"Обновить сейчас") target:view action:@selector(choose:)];
         later.tag = 0;
-        upgrade.tag = 3;
+        upgrade.tag = action;
         later.frame = NSMakeRect(12,h-46,120,34);
         upgrade.frame = NSMakeRect(136,h-46,202,34);
         [view addSubview:later];

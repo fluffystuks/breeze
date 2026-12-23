@@ -1,4 +1,5 @@
 use super::*;
+use crate::system::LifecycleError;
 use crate::windows::{hidden, install_launcher};
 use base64::{engine::general_purpose::STANDARD, Engine};
 
@@ -314,7 +315,7 @@ pub(crate) fn check_trial(paths: &Paths) -> Result<()> {
     }
 }
 
-pub(crate) fn lifecycle(paths: &Paths, start: bool, failed: &mut bool) -> Result<()> {
+pub(crate) fn lifecycle(paths: &Paths, start: bool) -> std::result::Result<(), LifecycleError> {
     paths.ensure_cfg_dir().map_err(|e| e.to_string())?;
     let _lock = update_lock(paths)?;
     let core = managed(paths)?;
@@ -323,39 +324,25 @@ pub(crate) fn lifecycle(paths: &Paths, start: bool, failed: &mut bool) -> Result
     match (start, running) {
         (true, None) => {
             if let Err(cause) = service.start(core) {
-                *failed = core == Core::Mihomo;
-                if let Err(error) = service.stop(core) {
-                    return Err(format!("{cause}. Не удалось остановить ядро: {error}"));
-                }
-                return Err(cause);
+                let message = match service.stop(core) {
+                    Ok(()) => cause,
+                    Err(error) => format!("{cause}. Не удалось остановить ядро: {error}"),
+                };
+                return Err(match core {
+                    Core::Mihomo => LifecycleError::MihomoService(message),
+                    Core::MeowZ => LifecycleError::Other(message),
+                });
             }
             Ok(())
         }
-        (false, Some(_)) => service.stop(core),
+        (false, Some(_)) => service.stop(core).map_err(Into::into),
         _ => Ok(()),
     }
 }
 
 impl PlatformService<'_> {
     pub(super) fn platform_running(&self) -> Result<Option<Core>> {
-        let output = powershell(
-            "$ErrorActionPreference = 'Stop'; (Get-Process mihomo,meowz -ErrorAction SilentlyContinue).ProcessName",
-        )
-        .output()
-        .map_err(|e| e.to_string())?;
-        if !output.status.success() {
-            return Err("Не удалось проверить процессы ядер Windows".into());
-        }
-        match String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .collect::<Vec<_>>()
-            .as_slice()
-        {
-            [] => Ok(None),
-            [name] if name.eq_ignore_ascii_case("mihomo") => Ok(Some(Core::Mihomo)),
-            [name] if name.eq_ignore_ascii_case("meowz") => Ok(Some(Core::MeowZ)),
-            _ => Err("Обнаружены несколько процессов ядер Windows".into()),
-        }
+        windows_process::running()
     }
 
     pub(super) fn platform_stop(&mut self, core: Core) -> Result<()> {

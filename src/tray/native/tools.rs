@@ -10,21 +10,24 @@ use std::{
     time::Duration,
 };
 
-const PRESETS: [(&str, &str); 4] = [
-    ("smart-ru", "Рекомендуемый"),
-    ("smart-ru-lite", "Облегчённый"),
-    ("custom", "Свои правила"),
-    ("provider", "Из подписки"),
-];
+use presets::Preset;
+
 const UNAVAILABLE: &str = "Нет ответа от API ядра";
 const FAILED: &str = "Проверьте подписку, правила и совместимость профиля";
 type Result<T> = std::result::Result<T, &'static str>;
 
 pub(super) fn routing(paths: &Paths, enabled: bool) -> Entry {
     let preset = presets::get_preset(paths);
-    let rows: Vec<_> = PRESETS
-        .iter()
-        .map(|&(name, description)| {
+    let rows: Vec<_> = Preset::ALL
+        .into_iter()
+        .map(|choice| {
+            let name = choice.name();
+            let description = match choice {
+                Preset::SmartRu => "Рекомендуемый",
+                Preset::SmartRuLite => "Облегчённый",
+                Preset::Custom => "Свои правила",
+                Preset::Provider => "Из подписки",
+            };
             check(
                 format!("tool:preset:{name}"),
                 format!("{name} · {description}"),
@@ -68,7 +71,9 @@ pub(super) fn mutating(id: &str) -> bool {
 }
 
 fn profile_error(e: String) -> &'static str {
-    if e.contains("Откат не завершён") || e.contains("не удалось подтвердить")
+    if e.contains("Откат не завершён")
+        || e.contains("не удалось подтвердить")
+        || e.contains("Не удалось вернуть MeowZ")
     {
         "Проверьте профиль и подключение. Не удалось подтвердить откат"
     } else if e.contains("не содержит раздела rules") {
@@ -81,8 +86,24 @@ fn profile_error(e: String) -> &'static str {
         "Для применения правил добавьте подписку"
     } else if e.starts_with("Не удалось заблокировать") {
         "Профиль обновляется. Повторите действие позже"
+    } else if e.starts_with("Не удалось загрузить ")
+        || (e.starts_with("Истекло время загрузки ") && e != "Истекло время загрузки подписки")
+    {
+        "Не удалось загрузить списки правил"
+    } else if e.starts_with("Нет локального файла провайдера") {
+        "Отсутствует локальный файл провайдера"
+    } else if e.starts_with("Ядро отклонило конфигурацию")
+        || e.starts_with("При проверке ядро потеряло группу")
+    {
+        "Профиль MeowZ не прошёл проверку"
+    } else if e.starts_with("Истекло время подготовки MeowZ")
+        || e.starts_with("Не удалось дождаться проверки конфигурации")
+    {
+        "Истекло время проверки профиля MeowZ"
+    } else if e.contains("Прежний профиль восстановлен") {
+        "MeowZ не применил новый профиль. Прежний профиль восстановлен"
     } else {
-        FAILED
+        super::subscription_error_reason(&e).unwrap_or(FAILED)
     }
 }
 
@@ -192,15 +213,39 @@ pub(super) fn offer_meowz(paths: &Paths) {
         if !crate::system::pending_meowz(paths)? {
             return Ok(());
         }
-        let prompt = "Обновить MeowZ из релиза клиента? Работающий VPN через MeowZ переподключится. Собственная сборка будет заменена.";
+        let prompt = "Обновить MeowZ из релиза клиента? Работающий MeowZ перейдёт на новую версию при следующем запуске. Собственная сборка будет заменена.";
         if dialog("confirm", prompt, "")?.is_some() && crate::system::pending_meowz(paths)? {
-            crate::system::install_release_meowz(paths)?;
-            window("Обновление MeowZ", "Установлена сборка MeowZ из текущего релиза mihomo-lite.", false)?;
+            let message = if crate::system::checked_install(paths)? {
+                "Установлена сборка MeowZ из текущего релиза mihomo-lite."
+            } else {
+                "Обновление готово. Новая версия MeowZ запустится при следующем включении VPN."
+            };
+            window("Обновление MeowZ", message, false)?;
         }
         Ok(())
     })();
     if let Err(message) = result {
         let _ = window("Обновление MeowZ", &message, false);
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct SwitchRequest {
+    pub target: super::Core,
+    pub preset: String,
+    info: CoreInfo,
+}
+
+impl SwitchRequest {
+    pub fn new(paths: &Paths, target: super::Core) -> Self {
+        Self { target, preset: presets::get_preset(paths), info: CoreInfo::read(paths) }
+    }
+
+    pub fn apply(self, paths: &Paths) -> Result<Option<&'static str>> {
+        if self != Self::new(paths, self.target) || self.info.managed.is_err() {
+            return Err("Ядро или пресет изменились. Повторите выбор");
+        }
+        apply_core(paths, self.target.name())
     }
 }
 
@@ -217,8 +262,6 @@ fn core(paths: &Paths, id: &str) -> Result<Option<&'static str>> {
     let question = match id {
         "upgrade" => format!("Обновить ядро {managed}? VPN может ненадолго отключиться."),
         "core:install" => "Установить MeowZ из релиза mihomo-lite? Выбор ядра сохранится.".into(),
-        "core:meowz" => format!("Выбрать экспериментальное ядро MeowZ? Пресет: {}. Возможен краткий перерыв связи. Если запуск недоступен, может сохраниться только предпочтение.",presets::get_preset(paths)),
-        "core:mihomo" => "Вернуться к mihomo? VPN может ненадолго отключиться.".into(),
         _ => return Err("Неизвестное действие"),
     };
     if dialog("confirm", &question, "")?.is_none() {
@@ -235,7 +278,10 @@ fn core(paths: &Paths, id: &str) -> Result<Option<&'static str>> {
             Err("Не удалось обновить ядро. Проверьте права и подключение")
         };
     }
-    let target = id.trim_start_matches("core:");
+    apply_core(paths, "install")
+}
+
+fn apply_core(paths: &Paths, target: &str) -> Result<Option<&'static str>> {
     if let Err(e) = super::select_core(paths, target) {
         window(
             "Не удалось изменить ядро",
@@ -274,7 +320,7 @@ fn core_info(paths: &Paths) -> String {
 }
 
 pub(super) fn change(paths: &Paths, id: &str) -> Result<Option<&'static str>> {
-    if let Some(name) = id.strip_prefix("preset:").filter(|p| PRESETS.iter().any(|(name, _)| name == p)) {
+    if let Some(name) = id.strip_prefix("preset:").filter(|p| Preset::parse(p).is_some()) {
         let old = presets::get_preset(paths);
         if dialog(
             "confirm",

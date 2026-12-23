@@ -96,6 +96,8 @@ mod native {
     mod client;
     mod icon;
     mod menu;
+    mod actions;
+    use actions::{Job, MenuAction};
     #[cfg(any(windows, target_os = "macos"))]
     mod preferences;
     #[cfg(any(windows, target_os = "macos"))]
@@ -125,8 +127,9 @@ mod native {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
+    #[cfg(test)]
     use serde_json::json;
     use tao::event::Event;
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -134,12 +137,11 @@ mod native {
     use tray_icon::TrayIconBuilder;
 
     use crate::api::{
-        api_get, api_request, percent_encode, tray_get,
+        percent_encode, tray_get,
     };
     use crate::paths::{Paths, VERSION};
-    use crate::presets::save_mode;
     use crate::system::{
-        check_client_update, cmd_off, is_update_check_enabled, is_version_greater, open_web_ui,
+        check_client_update, is_update_check_enabled, is_version_greater, open_web_ui,
         read_update_state, set_update_check_enabled,
     };
     use crate::{
@@ -206,7 +208,12 @@ mod native {
     #[derive(Debug, PartialEq)]
     enum Indicator {
         Off,
-        Paused,
+        Checking,
+        Connecting,
+        Error,
+        ApiUnavailable,
+        TunDisabled,
+        Direct,
         Active,
     }
 
@@ -215,40 +222,52 @@ mod native {
             self.api_ok && self.tun_enabled != Some(false)
         }
 
-        fn light(&self) -> &'static str {
-            if self.checking || self.connecting {
-                return "WAIT";
-            }
-            if self.process_error.is_some()
-                || self.core_error.is_some()
-                || (self.running && (!self.api_ok || self.tun_enabled == Some(false)))
-            {
-                "ERR"
-            } else if !self.running || self.mode == "direct" {
-                "OFF"
+        fn status(&self) -> Indicator {
+            if self.connecting {
+                Indicator::Connecting
+            } else if self.checking {
+                Indicator::Checking
+            } else if self.process_error.is_some() || self.core_error.is_some() {
+                Indicator::Error
+            } else if !self.running {
+                Indicator::Off
+            } else if !self.api_ok {
+                Indicator::ApiUnavailable
+            } else if self.tun_enabled == Some(false) {
+                Indicator::TunDisabled
+            } else if self.mode == "direct" {
+                Indicator::Direct
             } else {
-                "ON"
+                Indicator::Active
             }
         }
+
+        fn light(&self) -> &'static str {
+            match self.status() {
+                Indicator::Connecting | Indicator::Checking => "WAIT",
+                Indicator::Error | Indicator::ApiUnavailable | Indicator::TunDisabled => "ERR",
+                Indicator::Off | Indicator::Direct => "OFF",
+                Indicator::Active => "ON",
+            }
+        }
+
+        fn status_text(&self, status: &Indicator) -> &str {
+            match status {
+                Indicator::Connecting => "Подключение…",
+                Indicator::Checking => "Проверка подключения…",
+                Indicator::Error => self.process_error.as_deref().or(self.core_error.as_deref()).unwrap_or("Ошибка ядра"),
+                Indicator::Off => "Выключен",
+                Indicator::ApiUnavailable => "API недоступен",
+                Indicator::TunDisabled => "TUN выключен",
+                Indicator::Direct => "Пауза (Direct)",
+                Indicator::Active => &self.server,
+            }
+        }
+
         fn indicator(&self) -> (Indicator, String) {
-            if self.connecting {
-                return (Indicator::Paused, "mihomo-lite: Подключение…".into());
-            }
-            if self.checking {
-                return (Indicator::Paused, "mihomo-lite: Проверка подключения…".into());
-            }
-            if let Some(e) = &self.process_error {
-                return (Indicator::Paused, format!("mihomo-lite: {e}"));
-            }
-            if !self.running {
-                (Indicator::Off, "mihomo-lite: Выключен".into())
-            } else if !self.api_ok {
-                (Indicator::Paused, "mihomo-lite: API недоступен".into())
-            } else if self.mode == "direct" {
-                (Indicator::Paused, "mihomo-lite: Пауза (Direct)".into())
-            } else {
-                (Indicator::Active, format!("mihomo-lite: {}", self.server))
-            }
+            let status = self.status();
+            let text = format!("mihomo-lite: {}", self.status_text(&status));
+            (status, text)
         }
     }
 
@@ -257,7 +276,7 @@ mod native {
         let mut state = TrayState::default();
         assert_eq!(state.indicator().0, Indicator::Off);
         state.running = true;
-        assert_eq!(state.indicator().0, Indicator::Paused);
+        assert_eq!(state.indicator().0, Indicator::ApiUnavailable);
         state.api_ok = true;
         state.mode = "rule".into();
         state.server = "Test".into();
@@ -266,7 +285,11 @@ mod native {
             (Indicator::Active, "mihomo-lite: Test".into())
         );
         state.mode = "direct".into();
-        assert_eq!(state.indicator().0, Indicator::Paused);
+        assert_eq!(state.indicator().0, Indicator::Direct);
+        state.tun_enabled = Some(false);
+        assert_eq!(state.indicator().0, Indicator::TunDisabled);
+        assert_eq!(state.light(), "ERR");
+        assert_eq!(menu::status_label(&state), "TUN выключен");
     }
 
     enum UserEvent {
@@ -396,26 +419,25 @@ mod native {
         previous: Option<&TrayState>,
         mut timing: Option<&mut StartupTiming>,
     ) -> Option<TrayState> {
+        let info = CoreInfo::read(paths);
+        let observed = core_switch::observed(paths).and_then(|process| info.running(process));
         let mut st = TrayState {
             subscriptions_modified: paths.cfg_dir.join("subscriptions.json").metadata().and_then(|m| m.modified()).ok(),
-            cores: Some(CoreInfo::read(paths)),
+            cores: Some(info),
             available_update: update.to_string(),
             ..TrayState::default()
         };
-        if let Some(info) = &st.cores {
-            let process = core_switch::observed(paths);
-            match process.and_then(|process| info.running(process)) {
-                Ok(Some(core)) => {
-                    st.running = true;
-                    if let Some(t) = timing.as_deref_mut() {
-                        t.process.get_or_insert((core, t.start.elapsed()));
-                    }
+        match observed {
+            Ok(Some(core)) => {
+                st.running = true;
+                if let Some(t) = timing.as_deref_mut() {
+                    t.process.get_or_insert((core, t.start.elapsed()));
                 }
-                Ok(None) => return Some(st),
-                Err(e) => {
-                    st.process_error = Some(e);
-                    return Some(st);
-                }
+            }
+            Ok(None) => return Some(st),
+            Err(e) => {
+                st.process_error = Some(e);
+                return Some(st);
             }
         }
         let Some(config) = tray_get::<Mode>(paths, "/configs") else {
@@ -447,7 +469,6 @@ mod native {
                 }
             }
         }
-        st.running = true;
         st.api_ok = true;
         st.mode = config.mode.to_lowercase();
 
@@ -507,11 +528,8 @@ mod native {
         Ok(cmd)
     }
 
-    fn subscription_result(result: Result<(), String>, count: Option<usize>) -> Toast {
-        let Err(text) = result else {
-            return Toast::subscription(count);
-        };
-        let reason = if text.starts_with("Не найден файл со ссылкой") {
+    fn subscription_error_reason(text: &str) -> Option<&'static str> {
+        Some(if text.starts_with("Не найден файл со ссылкой") {
             "Подписка не добавлена"
         } else if text.starts_with("Не удалось определить HWID") {
             "Не удалось определить HWID устройства"
@@ -522,6 +540,7 @@ mod native {
                 Some("Соединение оборвалось при согласовании TLS") => "Обрыв TLS при загрузке подписки",
                 Some("Ошибка согласования TLS") => "Ошибка TLS при загрузке подписки",
                 Some("Ошибка DNS") => "Ошибка DNS сервера подписки",
+                Some("Истекло время подключения") => "Истекло время подключения к серверу подписки",
                 _ => "Ошибка соединения с сервером подписки",
             }
         } else if text.starts_with("Ошибка: сервер не вернул ни Clash YAML") {
@@ -534,9 +553,17 @@ mod native {
         } else if text.starts_with("Не удалось применить") {
             "Ядро не приняло новый профиль"
         } else {
-            "Проверьте подключение и профиль подписки"
-        };
-        Toast::subscription_error(reason)
+            return None;
+        })
+    }
+
+    fn subscription_result(result: Result<(), String>, count: Option<usize>) -> Toast {
+        match result {
+            Ok(()) => Toast::subscription(count),
+            Err(error) => Toast::subscription_error(
+                subscription_error_reason(&error).unwrap_or("Проверьте подключение и профиль подписки"),
+            ),
+        }
     }
 
     fn select_core(paths: &Paths, id: &str) -> Result<(), String> {
@@ -603,25 +630,33 @@ mod native {
     }
 
     #[cfg(target_os = "macos")]
-    fn login_start(mut start: impl FnMut(bool) -> i32, retry: impl FnOnce() -> bool) -> i32 {
-        let code = start(false);
-        if code != 0 && retry() {
+    fn login_start<E>(
+        mut start: impl FnMut(bool) -> Result<(), E>,
+        retry: impl FnOnce() -> bool,
+    ) -> Result<(), E> {
+        let result = start(false);
+        if result.is_err() && retry() {
             // The first attempt already refreshed the subscription.
             return start(true);
         }
-        code
+        result
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn login_retries_once_with_saved_profile() {
-        for (first, allowed, second) in [(0, true, 1), (1, false, 0), (1, true, 0), (1, true, 1)] {
+        for (first, allowed, second) in [
+            (Ok(()), true, Err(2)),
+            (Err(1), false, Ok(())),
+            (Err(1), true, Ok(())),
+            (Err(1), true, Err(2)),
+        ] {
             let mut attempts = Vec::new();
             let code = login_start(|cached| {
                 attempts.push(cached);
                 if cached { second } else { first }
             }, || allowed);
-            if first != 0 && allowed {
+            if first.is_err() && allowed {
                 assert_eq!(attempts, [false, true]);
                 assert_eq!(code, second);
             } else {
@@ -657,6 +692,52 @@ mod native {
     }
 
     const STARTUP_WINDOW: Duration = Duration::from_secs(30);
+    const RECONNECT_WINDOW: Duration = Duration::from_secs(10);
+
+    // A restarted core can appear before its controller and TUN are ready.
+    // Only a new transition can start the timer, never a repeated failed poll.
+    fn reconnecting(
+        previous: &TrayState,
+        next: &TrayState,
+        since: &mut Option<Instant>,
+        now: Instant,
+    ) -> bool {
+        if !matches!(next.status(), Indicator::ApiUnavailable | Indicator::TunDisabled) {
+            *since = None;
+            return false;
+        }
+        if matches!(previous.status(), Indicator::Active | Indicator::Direct | Indicator::Off) {
+            *since = Some(now);
+        }
+        since.is_some_and(|start| now.duration_since(start) < RECONNECT_WINDOW)
+    }
+
+    #[test]
+    fn restart_retries_until_ready_or_timeout() {
+        let now = Instant::now();
+        let mut since = None;
+        let active = TrayState { running: true, api_ok: true, ..Default::default() };
+        let offline = TrayState { running: true, ..Default::default() };
+        let mut waiting = offline.clone();
+        waiting.connecting = reconnecting(&active, &offline, &mut since, now);
+        assert_eq!(waiting.light(), "WAIT");
+        assert_eq!(menu::status_label(&waiting), "Подключение…");
+        let tun = TrayState { tun_enabled: Some(false), ..active.clone() };
+        assert!(reconnecting(&waiting, &tun, &mut since, now + Duration::from_secs(1)));
+        assert!(reconnecting(&waiting, &offline, &mut since, now + Duration::from_secs(8)));
+        assert!(!reconnecting(&waiting, &active, &mut since, now + Duration::from_secs(9)));
+        assert!(since.is_none());
+        assert_eq!(active.light(), "ON");
+
+        assert!(reconnecting(&active, &offline, &mut since, now));
+        let deadline = now + RECONNECT_WINDOW;
+        assert!(!reconnecting(&waiting, &offline, &mut since, deadline));
+        assert!(!reconnecting(&offline, &offline, &mut since, deadline + Duration::from_secs(1)));
+        assert_eq!(offline.light(), "ERR");
+        assert!(!reconnecting(&active, &TrayState::default(), &mut since, now));
+        let failed = TrayState { core_error: Some("failed".into()), ..offline };
+        assert!(!reconnecting(&active, &failed, &mut since, now));
+    }
 
     fn startup_retry(elapsed: Duration, api_ok: bool) -> bool {
         !api_ok && elapsed < STARTUP_WINDOW
@@ -697,6 +778,23 @@ mod native {
         return !paths.cfg_dir.join(preferences::MUTED).exists();
         #[cfg(target_os = "linux")]
         { let _ = paths; true }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn run_tool(
+        paths: Paths,
+        reply: tao::event_loop::EventLoopProxy<UserEvent>,
+        change: impl FnOnce(&Paths) -> Result<Option<&'static str>, &'static str> + Send + 'static,
+    ) {
+        thread::spawn(move || {
+            let result = change(&paths);
+            if let Ok(Some(message)) = result {
+                let _ = reply.send_event(UserEvent::Toast(Toast::completed(message)));
+            }
+            let fresh = fetch_state(&paths, &cached_update(&paths));
+            let _ = reply.send_event(UserEvent::StateUpdated(fresh));
+            let _ = reply.send_event(UserEvent::PreferencesReady(result.err()));
+        });
     }
 
     pub fn run(paths: Paths) -> i32 {
@@ -760,7 +858,7 @@ mod native {
         #[cfg(any(windows, target_os = "macos"))]
         let mut welcome = setup::Window::new(&paths, &proxy);
         #[cfg(any(windows, target_os = "macos"))]
-        if !welcome.pending() {
+        if !welcome.pending() && !just_updated {
             let paths = paths.clone();
             let start = proxy.clone();
             thread::spawn(move || {
@@ -782,12 +880,14 @@ mod native {
                     let still_needed = || paths.cfg_dir.join(preferences::CONNECT).exists()
                         && matches!(core_switch::observed(&paths), Ok(None));
                     let mut online = false;
+                    let mut delay = Duration::from_secs(3);
                     while still_needed() {
-                        if core_switch::internet_ready() {
+                        if core_switch::internet_ready(&paths) {
                             online = true;
                             break;
                         }
-                        thread::sleep(Duration::from_secs(3));
+                        thread::sleep(delay);
+                        delay = (delay * 2).min(Duration::from_secs(60));
                     }
                     if online && (core_switch::meowz_autostart() || core_switch::mihomo_autostart()) {
                         // Give the system service time to complete its own network check.
@@ -816,10 +916,6 @@ mod native {
             let (version, notify) = startup_update(&update_paths, check_client_update);
             if notify {
                 let _ = update_proxy.send_event(UserEvent::Toast(Toast::available(&version)));
-            }
-            #[cfg(any(windows, target_os = "macos"))]
-            if just_updated && version.is_empty() {
-                tools::offer_meowz(&update_paths);
             }
             let _ = update_proxy.send_event(UserEvent::StartupUpdate(version));
         });
@@ -908,6 +1004,7 @@ mod native {
         let mut dialog_open = false;
         let mut starting = false;
         let mut awaiting_connection = None;
+        let mut reconnect_since = None;
         let mut last_state = initial_state;
         event_loop.run(move |event, _, control_flow| {
             if matches!(event, Event::LoopDestroyed) {
@@ -952,8 +1049,20 @@ mod native {
                         tray_icon.set_menu(appearance::present(&paths, &last_state, false, &notice, light));
                     }
                     UserEvent::ToastInput(input) => {
-                        if center.handle(input) {
-                            let _ = proxy.send_event(UserEvent::MenuClicked(MenuId::new("upgrade_client")));
+                        match center.handle(input) {
+                            Some(toast::Action::Upgrade) => {
+                                let _ = proxy.send_event(UserEvent::MenuClicked(MenuId::new("upgrade_client")));
+                            }
+                            #[cfg(any(windows, target_os = "macos"))]
+                            Some(toast::Action::Switch(request)) => {
+                                if saving || starting || welcome.connecting() {
+                                    center.show(Toast::settings_error("Дождитесь завершения текущего действия"));
+                                } else {
+                                    saving = true;
+                                    run_tool(paths.clone(), proxy.clone(), move |paths| request.apply(paths));
+                                }
+                            }
+                            None => {}
                         }
                     }
                     UserEvent::CheckDone(id,found) => {
@@ -993,13 +1102,17 @@ mod native {
                         if !st.connection_ready() && (starting || awaiting_connection.is_some_and(|t| t.elapsed() < STARTUP_WINDOW)) {
                             st.connecting = true;
                         }
+                        if reconnecting(&last_state, &st, &mut reconnect_since, Instant::now()) {
+                            st.connecting = true;
+                        }
+                        let entered_wait = st.connecting && !last_state.connecting;
                         let (next, text) = st.indicator();
                         if let Some(started) = awaiting_connection {
                             let expired = started.elapsed() >= STARTUP_WINDOW;
                             if st.connection_ready() || expired {
                                 awaiting_connection = None;
                             }
-                            if notifications(&paths) && !expired && next == Indicator::Active && st.tun_enabled != Some(false) {
+                            if notifications(&paths) && !expired && next == Indicator::Active {
                                 let server = st.endpoint.as_deref().unwrap_or("");
                                 center.show(Toast::connected(server, st.delays.get(server).copied()));
                             }
@@ -1020,7 +1133,7 @@ mod native {
                         servers::sync(&state);
                         last_state = state;
                         *shared_state.lock().unwrap() = last_state.clone();
-                        if !polled && awaiting_connection.is_some() {
+                        if entered_wait || (!polled && awaiting_connection.is_some()) {
                             poller.thread().unpark();
                         }
                     }
@@ -1093,277 +1206,117 @@ mod native {
                     #[cfg(any(windows, target_os = "macos"))]
                     UserEvent::Servers(result) => servers::finish(result),
                     UserEvent::MenuClicked(id) => {
-                        #[cfg(target_os = "macos")]
-                        let login = id.0 == "login_on";
-                        #[cfg(target_os = "macos")]
-                        let id = if login { MenuId::new("vpn_on") } else { id };
+                        let Some(action) = MenuAction::parse(&id.0) else { return };
                         #[cfg(any(windows, target_os = "macos"))]
-                        if welcome.connecting() && !id.0.starts_with("appearance:") {
+                        if welcome.connecting() && !matches!(action, MenuAction::Appearance(_)) {
                             center.show(Toast::settings_error("Идёт первоначальная настройка VPN"));
                             return;
                         }
                         #[cfg(any(windows, target_os = "macos"))]
-                        if id.0 == "vpn_on" && welcome.reopen(&paths, &proxy) { return; }
-                        #[cfg(any(windows, target_os = "macos"))]
-                        if id.0 == "servers" {
-                            servers::open(&paths, &last_state, proxy.clone());
-                            return;
-                        }
-                        #[cfg(any(windows, target_os = "macos"))]
-                        if let Some(value) = id.0.strip_prefix("appearance:") {
-                            if let Err(e) = appearance::save(&paths, value) {
-                                eprintln!("Не удалось сохранить интерфейс трея: {e}");
-                                notice = "Не удалось сохранить интерфейс трея".into();
-                            } else {
-                                center.restyle();
-                            }
-                            tray_icon.set_menu(appearance::present(&paths, &last_state, false, &notice, light));
-                            return;
-                        }
-                        let id_str = id.0.as_str();
-                        #[cfg(any(windows, target_os = "macos"))]
-                        if let Some(action) = id_str.strip_prefix("tool:").or_else(|| id_str.starts_with("core:").then_some(id_str)) {
-                            let action = action.to_owned();
-                            let paths = paths.clone();
-                            let reply = proxy.clone();
-                            if tools::mutating(&action) {
-                                if saving || starting {
-                                    center.show(Toast::settings_error("Дождитесь завершения текущего действия"));
-                                    return;
-                                }
-                                saving = true;
-                                thread::spawn(move || {
-                                    let result = tools::change(&paths, &action);
-                                    if let Ok(Some(message)) = result {
-                                        let _ = reply.send_event(UserEvent::Toast(Toast::completed(message)));
-                                    }
-                                    let fresh = fetch_state(&paths, &cached_update(&paths));
-                                    let _ = reply.send_event(UserEvent::StateUpdated(fresh));
-                                    let _ = reply.send_event(UserEvent::PreferencesReady(result.err()));
-                                });
-                            } else {
-                                thread::spawn(move || {
-                                    if let Err(message) = tools::report(&paths, &action) {
-                                        let _ = reply.send_event(UserEvent::Toast(Toast::settings_error(message)));
-                                    }
-                                });
-                            }
-                            return;
-                        }
-                        #[cfg(any(windows, target_os = "macos"))]
-                        if let Some(action) = id_str.strip_prefix("pref:") {
-                            if saving { return; }
-                            saving = true;
-                            let action = action.to_owned();
-                            let paths = paths.clone();
-                            let reply = proxy.clone();
-                            thread::spawn(move || {
-                                let error = preferences::handle(&paths, &action).err();
-                                let _ = reply.send_event(UserEvent::PreferencesReady(error));
-                                if action.contains(':') && !action.starts_with("hours:") {
-                                    let state = fetch_state(&paths, &cached_update(&paths));
-                                    if error.is_none() && action.starts_with("use:") {
-                                        let _ = reply.send_event(UserEvent::Toast(Toast::subscription(state.server_count)));
-                                    }
-                                    let _ = reply.send_event(UserEvent::StateUpdated(state));
-                                }
-                            });
-                            return;
-                        }
-                        if id_str == "quit" {
-                            *control_flow = ControlFlow::Exit;
-                            return;
-                        }
-                        if id_str == "ui" {
-                            let paths = paths.clone();
-                            std::thread::spawn(move || open_web_ui(&paths));
-                            return;
-                        }
-                        if id_str == "toggle_autocheck" {
-                            let result = is_update_check_enabled(&paths)
-                                .and_then(|enabled| set_update_check_enabled(&paths, !enabled));
-                            if let Err(e) = &result {
-                                eprintln!("Не удалось изменить автопроверку обновлений: {e}");
-                            }
-                            tray_icon.set_menu(appearance::present(&paths, &last_state, result.is_err(), &notice, light));
-                            return;
-                        }
-
-                        if matches!(id_str, "vpn_on" | "vpn_off") {
-                            if starting || (id_str == "vpn_on" && awaiting_connection.is_some()) {
+                        if matches!(action, MenuAction::Run(Job::Start(_))) && welcome.reopen(&paths, &proxy) { return; }
+                        let job = match action {
+                            #[cfg(any(windows, target_os = "macos"))]
+                            MenuAction::Servers => {
+                                servers::open(&paths, &last_state, proxy.clone());
                                 return;
                             }
-                            awaiting_connection = None;
-                            if id_str=="vpn_on"{
-                                starting = true;
-                                light="WAIT";
-                                appearance::set_light(light);
-                                let _=tray_icon.set_icon(Some(icon::pilot(light)));
-                            }
-                        }
-                        let check_id = if id_str=="check_update" {
-                            if dialog_open {return}
-                            let Some(id)=center.begin() else {return};
-                            center.schedule(control_flow);
-                            Some(id)
-                        } else {None};
-                        let action_id = id_str.to_string();
-                        let act_paths = paths.clone();
-                        let act_proxy = proxy.clone();
-                        let act_group = last_state.group.clone();
-                        let act_upd = last_state.available_update.clone();
-
-                        thread::spawn(move || {
-                            let report = |message: &'static str, failed| {
-                                let _ = act_proxy.send_event(UserEvent::Notice(message, failed));
-                            };
-                            #[cfg(target_os = "linux")]
-                            if let Some(id) = action_id.strip_prefix("core:") {
-                                let result = select_core(&act_paths, id);
-                                let mut fresh = fetch_state(&act_paths, &act_upd);
-                                if let Err(e) = result {
-                                    fresh.core_error = Some(e);
-                                }
-                                let _ = act_proxy.send_event(UserEvent::StateUpdated(fresh));
-                                return;
-                            }
-                            if action_id == "vpn_on" {
-                                let mut critical=false;
-                                let mut start = |cached| crate::system::start_with_feedback(&act_paths, cached, &mut critical);
-                                #[cfg(target_os = "macos")]
-                                let code = if login && matches!(core_switch::managed(&act_paths), Ok(Core::MeowZ)) {
-                                    let began = std::time::Instant::now();
-                                    let mut log = String::new();
-                                    login_start(|cached| {
-                                        let attempt = crate::system::connect_meowz(&act_paths, cached);
-                                        if let Err(error) = &attempt {
-                                            log.push_str(&format!("reason={}\n", login_failure(error)));
-                                        }
-                                        let result = i32::from(attempt.is_err());
-                                        log.push_str(&format!("cached={cached} result={result} elapsed_ms={}\n", began.elapsed().as_millis()));
-                                        let _ = crate::paths::write_utf8_file(&act_paths.cfg_dir.join("tray-connect.log"), &log);
-                                        result
-                                    }, || {
-                                        thread::sleep(Duration::from_secs(3));
-                                        act_paths.cfg_dir.join(preferences::CONNECT).exists()
-                                            && matches!(core_switch::managed(&act_paths), Ok(Core::MeowZ))
-                                            && matches!(core_switch::observed(&act_paths), Ok(None))
-                                    })
+                            #[cfg(any(windows, target_os = "macos"))]
+                            MenuAction::Appearance(value) => {
+                                if let Err(e) = appearance::save(&paths, &value) {
+                                    eprintln!("Не удалось сохранить интерфейс трея: {e}");
+                                    notice = "Не удалось сохранить интерфейс трея".into();
                                 } else {
-                                    start(false)
-                                };
-                                #[cfg(not(target_os = "macos"))]
-                                let code = start(false);
-                                let update = cached_update(&act_paths);
-                                let fresh = fetch_state(&act_paths, &update);
-                                if critical {
-                                    let _=act_proxy.send_event(UserEvent::Ask(Dialog::Startup));
-                                } else if code!=0 {
-                                    let reason=if !act_paths.config_yaml().exists() {
-                                        "Нет готового профиля VPN"
-                                    } else { "Не удалось включить VPN. Проверьте профиль и службу" };
-                                    let _=act_proxy.send_event(UserEvent::Toast(Toast::connection_error(reason)));
+                                    center.restyle();
+                                }
+                                tray_icon.set_menu(appearance::present(&paths, &last_state, false, &notice, light));
+                                return;
+                            }
+                            #[cfg(any(windows, target_os = "macos"))]
+                            MenuAction::Tool(action) => {
+                                let paths = paths.clone();
+                                let reply = proxy.clone();
+                                if tools::mutating(&action) {
+                                    if saving || starting {
+                                        center.show(Toast::settings_error("Дождитесь завершения текущего действия"));
+                                        return;
+                                    }
+                                    if let Some(target) = action.strip_prefix("core:").and_then(Core::parse) {
+                                        center.show(Toast::switch(tools::SwitchRequest::new(&paths, target)));
+                                        return;
+                                    }
+                                    saving = true;
+                                    run_tool(paths, reply, move |paths| tools::change(paths, &action));
                                 } else {
-                                    // The service may start before its API is ready. Reuse the
-                                    // next state from the regular tray poll in that case.
-                                    let _ = act_proxy.send_event(UserEvent::StartFinished { state: fresh, success: true });
-                                    if !update.is_empty() && update != act_upd {
-                                        let _=act_proxy.send_event(UserEvent::Toast(Toast::available(&update)));
-                                    }
-                                    return;
-                                }
-                                let _ = act_proxy.send_event(UserEvent::StartFinished { state: fresh, success: false });
-                                return;
-                            } else if action_id == "vpn_off" {
-                                if cmd_off(&act_paths)==0 {
-                                    let _=act_proxy.send_event(UserEvent::Toast(Toast::off()));
-                                }
-                            } else if action_id == "update_sub" {
-                                let result = crate::config::try_update_and_reload(&act_paths, None, None);
-                                let fresh = result.is_ok().then(|| fetch_state(&act_paths, &act_upd));
-                                let toast = subscription_result(result, fresh.as_ref().and_then(|st| st.server_count));
-                                let _ = act_proxy.send_event(UserEvent::Toast(toast));
-                                if let Some(state) = fresh {
-                                    let _ = act_proxy.send_event(UserEvent::StateUpdated(state));
-                                }
-                                return;
-                            } else if action_id == "ping" {
-                                let enc = percent_encode(&act_group);
-                                let _ = api_get(
-                                    &act_paths,
-                                    &format!("/group/{enc}/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=3000"),
-                                    8,
-                                );
-                            } else if let Some(mode) = action_id.strip_prefix("mode:") {
-                                let _ = save_mode(&act_paths, mode);
-                                let _ = api_request(
-                                    &act_paths,
-                                    "PATCH",
-                                    "/configs",
-                                    Some(&json!({ "mode": mode })),
-                                    2,
-                                );
-                                let _ = api_request(&act_paths, "DELETE", "/connections", None, 2);
-                            } else if let Some(node) = action_id.strip_prefix("node:") {
-                                if let Err(e) = crate::api::switch_node(&act_paths, &act_group, node) {
-                                    eprintln!("Не удалось переключить сервер: {e}");
-                                }
-                            } else if let Some(id) = check_id {
-                                let found = check_client_update(&act_paths);
-                                let _=act_proxy.send_event(UserEvent::CheckDone(id,found.clone()));
-                                #[cfg(any(windows, target_os = "macos"))]
-                                if found.as_deref() == Some("") {
-                                    tools::offer_meowz(&act_paths);
-                                }
-                                let fresh = fetch_state(&act_paths, found.as_deref().unwrap_or(&act_upd));
-                                let _ = act_proxy.send_event(UserEvent::StateUpdated(fresh));
-                                return;
-                            } else if action_id == "upgrade_client" {
-                                report("Скачиваем клиент…", false);
-                                if let Ok(mut updater) = tray_command() {
-                                    #[cfg(windows)]
-                                    if let Ok(log) = std::fs::File::create(act_paths.cfg_dir.join("client-upgrade.log")) {
-                                        updater.stderr(log);
-                                    }
-                                    updater.env("MIHOMO_TRAY_UPGRADE", "1").args(["upgrade", "client"]);
-                                    #[cfg(any(windows, target_os = "macos"))]
-                                    let result = updater.stdout(std::process::Stdio::piped()).spawn().and_then(|mut child| {
-                                        use std::io::{BufRead, BufReader};
-                                        if let Some(output) = child.stdout.take() {
-                                            let events = act_proxy.clone();
-                                            // A launched service can inherit the pipe. Wait only for the updater.
-                                            thread::spawn(move || {
-                                                for line in BufReader::new(output).lines().map_while(Result::ok) {
-                                                    let stage = match line.as_str() {
-                                                        "Проверяем клиент…" => "Проверяем клиент…",
-                                                        "Скачиваем MeowZ…" => "Скачиваем MeowZ…",
-                                                        "Проверяем MeowZ…" => "Проверяем MeowZ…",
-                                                        "Переподключаем MeowZ…" => "Переподключаем MeowZ…",
-                                                        _ => continue,
-                                                    };
-                                                    let _ = events.send_event(UserEvent::Notice(stage, false));
-                                                }
-                                            });
+                                    thread::spawn(move || {
+                                        if let Err(message) = tools::report(&paths, &action) {
+                                            let _ = reply.send_event(UserEvent::Toast(Toast::settings_error(message)));
                                         }
-                                        child.wait()
                                     });
-                                    #[cfg(target_os = "linux")]
-                                    let result = updater.status();
-                                    match result {
-                                        Ok(status) if status.success() => {
-                                            let _ = act_proxy.send_event(UserEvent::UpgradeFinished);
-                                            return;
-                                        }
-                                        _ => {}
-                                    }
                                 }
-                                report("Не удалось обновить клиент", true);
+                                return;
+                            }
+                            #[cfg(any(windows, target_os = "macos"))]
+                            MenuAction::Preference(action) => {
+                                if saving { return; }
+                                saving = true;
+                                let paths = paths.clone();
+                                let reply = proxy.clone();
+                                thread::spawn(move || {
+                                    let error = preferences::handle(&paths, &action).err();
+                                    let _ = reply.send_event(UserEvent::PreferencesReady(error));
+                                    if action.contains(':') && !action.starts_with("hours:") {
+                                        let state = fetch_state(&paths, &cached_update(&paths));
+                                        if error.is_none() && action.starts_with("use:") {
+                                            let _ = reply.send_event(UserEvent::Toast(Toast::subscription(state.server_count)));
+                                        }
+                                        let _ = reply.send_event(UserEvent::StateUpdated(state));
+                                    }
+                                });
+                                return;
+                            }
+                            MenuAction::Quit => {
+                                *control_flow = ControlFlow::Exit;
+                                return;
+                            }
+                            MenuAction::Dashboard => {
+                                let paths = paths.clone();
+                                std::thread::spawn(move || open_web_ui(&paths));
+                                return;
+                            }
+                            MenuAction::ToggleCheck => {
+                                let result = is_update_check_enabled(&paths)
+                                    .and_then(|enabled| set_update_check_enabled(&paths, !enabled));
+                                if let Err(e) = &result {
+                                    eprintln!("Не удалось изменить автопроверку обновлений: {e}");
+                                }
+                                tray_icon.set_menu(appearance::present(&paths, &last_state, result.is_err(), &notice, light));
                                 return;
                             }
 
-                            let fresh = fetch_state(&act_paths, &act_upd);
-                            let _ = act_proxy.send_event(UserEvent::StateUpdated(fresh));
-                        });
+                            MenuAction::Check => {
+                                if dialog_open { return; }
+                                let Some(id) = center.begin() else { return };
+                                center.schedule(control_flow);
+                                Job::Check(id)
+                            }
+                            MenuAction::Run(job) => job,
+                        };
+                        if matches!(job, Job::Start(_) | Job::Stop) {
+                            let connect = matches!(job, Job::Start(_));
+                            if starting || (connect && awaiting_connection.is_some()) { return; }
+                            awaiting_connection = None;
+                            if connect {
+                                starting = true;
+                                light = "WAIT";
+                                appearance::set_light(light);
+                                let _ = tray_icon.set_icon(Some(icon::pilot(light)));
+                            }
+                        }
+                        let paths = paths.clone();
+                        let reply = proxy.clone();
+                        let group = last_state.group.clone();
+                        let update = last_state.available_update.clone();
+                        thread::spawn(move || actions::execute(job, paths, reply, group, update));
                     }
                 }
                 if !matches!(*control_flow, ControlFlow::ExitWithCode(_)) {center.schedule(control_flow);}
