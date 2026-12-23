@@ -75,15 +75,18 @@ class Setup : Form
             FileName = System.IO.Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
             Arguments = "-NoProfile -NonInteractive -Command \"" + command + "\"",
             UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardOutput = true, RedirectStandardError = true, StandardErrorEncoding = Encoding.UTF8
+            RedirectStandardError = true, StandardErrorEncoding = Encoding.UTF8
         };
         start.EnvironmentVariables["MIHOMO_SETUP_EXE"] = Assembly.GetExecutingAssembly().Location;
         using (var child = Process.Start(start)) {
-            child.BeginOutputReadLine();
-            string error = child.StandardError.ReadToEnd();
+            // The tray can keep an inherited pipe open after PowerShell exits.
+            // Drain errors concurrently, but never require EOF for success.
+            var errors = child.StandardError.ReadToEndAsync();
             child.WaitForExit();
-            if (child.ExitCode != 0)
+            if (child.ExitCode != 0) {
+                string error = errors.Wait(2000) ? errors.Result : null;
                 throw new Exception(String.IsNullOrWhiteSpace(error) ? "Ошибка PowerShell " + child.ExitCode : error);
+            }
         }
     }
 
