@@ -50,6 +50,7 @@ pub(super) fn install(proxy: EventLoopProxy<UserEvent>) {
             ..
         } = event
         {
+            crate::tray::events::refresh();
             if super::appearance::tweed()
                 && matches!(button, MouseButton::Left | MouseButton::Right)
             {

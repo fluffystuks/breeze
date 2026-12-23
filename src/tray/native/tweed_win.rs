@@ -118,13 +118,15 @@ pub(super) fn listen(proxy: EventLoopProxy<UserEvent>) {
     TrayIconEvent::set_event_handler(Some(move |event| {
         if let TrayIconEvent::Click {
             button: MouseButton::Left | MouseButton::Right,
-            button_state: MouseButtonState::Up,
+            button_state,
             position,
             rect,
             ..
         } = event
         {
-            if super::appearance::tweed() {
+            if matches!(button_state, MouseButtonState::Down) {
+                crate::tray::events::refresh();
+            } else if super::appearance::tweed() {
                 let _ = proxy.send_event(UserEvent::TweedClick(
                     rect,
                     position.x as i32,

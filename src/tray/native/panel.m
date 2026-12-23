@@ -1,4 +1,5 @@
 #import "tweed.h"
+#import <notify.h>
 
 @interface MLConfirmButton : NSButton
 @end
@@ -99,4 +100,18 @@ bool ml_dialog(bool tweed, bool critical, const char *message) {
         confirmed = [alert runModal] == NSAlertFirstButtonReturn;
     });
     return confirmed;
+}
+
+// The controller, menu and system callbacks only enqueue work for the poller.
+void ml_watch_cli(const char *name, void (*refresh)(void)) {
+    int token;
+    notify_register_dispatch(name, &token, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                             ^(int __unused tokenValue) { refresh(); });
+}
+
+void ml_watch_desktop(void (*refresh)(void)) {
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceDidWakeNotification
+        object:nil queue:nil usingBlock:^(NSNotification *__unused note) { refresh(); }];
+    [NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidBeginTrackingNotification
+        object:nil queue:nil usingBlock:^(NSNotification *__unused note) { refresh(); }];
 }

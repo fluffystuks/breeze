@@ -1,4 +1,12 @@
 use crate::paths::Paths;
+
+#[cfg(any(windows, target_os = "macos"))]
+mod events;
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn signal(paths: &Paths) {
+    events::signal(paths);
+}
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) use native::kernel_dialog;
 
@@ -420,6 +428,12 @@ mod native {
         mut timing: Option<&mut StartupTiming>,
     ) -> Option<TrayState> {
         let info = CoreInfo::read(paths);
+        #[cfg(any(windows, target_os = "macos"))]
+        let observed = core_switch::observed_process().and_then(|(process, pid)| {
+            super::events::watch_exit(pid);
+            info.running(process)
+        });
+        #[cfg(target_os = "linux")]
         let observed = core_switch::observed(paths).and_then(|process| info.running(process));
         let mut st = TrayState {
             subscriptions_modified: paths.cfg_dir.join("subscriptions.json").metadata().and_then(|m| m.modified()).ok(),
@@ -739,6 +753,56 @@ mod native {
         assert!(!reconnecting(&active, &failed, &mut since, now));
     }
 
+    const FULL_INTERVAL: Duration = Duration::from_secs(if cfg!(target_os = "linux") { 120 } else { 300 });
+
+    fn next_check(delay: Duration, elapsed: Duration) -> Duration {
+        delay.min(FULL_INTERVAL.saturating_sub(elapsed))
+    }
+
+    #[test]
+    fn missed_notifications_still_force_catalogue_refresh() {
+        let minute = Duration::from_secs(60);
+        let remaining = Duration::from_secs(9);
+        assert_eq!(next_check(minute, Duration::ZERO), minute);
+        assert_eq!(next_check(minute, FULL_INTERVAL - remaining), remaining);
+        assert_eq!(next_check(minute, FULL_INTERVAL + minute), Duration::ZERO);
+    }
+
+    fn poll_delay(stable: &mut u8, state: &TrayState, changed: bool) -> Duration {
+        let idle = state.connection_ready() || (!state.running && !state.checking);
+        if changed || state.connecting || !idle
+            || state.catalogue_incomplete || state.process_error.is_some() || state.core_error.is_some()
+        {
+            *stable = 0;
+        } else {
+            *stable = stable.saturating_add(1);
+        }
+        if state.connecting {
+            Duration::from_secs(1)
+        } else if *stable >= 3 {
+            Duration::from_secs(if cfg!(target_os = "linux") { 24 } else { 60 })
+        } else {
+            Duration::from_secs(12)
+        }
+    }
+
+    #[test]
+    fn slow_poll_only_after_three_stable_checks() {
+        let mut stable = 0;
+        let mut st = TrayState { running: true, api_ok: true, tun_enabled: Some(true), ..Default::default() };
+        let slow = if cfg!(target_os = "linux") { 24 } else { 60 };
+        for secs in [12, 12, slow, slow] {
+            assert_eq!(poll_delay(&mut stable, &st, false).as_secs(), secs);
+        }
+        assert_eq!(poll_delay(&mut stable, &st, true).as_secs(), 12);
+        st.tun_enabled = Some(false);
+        for _ in 0..5 {
+            assert_eq!(poll_delay(&mut stable, &st, false).as_secs(), 12);
+        }
+        st.connecting = true;
+        assert_eq!(poll_delay(&mut stable, &st, false).as_secs(), 1);
+    }
+
     fn startup_retry(elapsed: Duration, api_ok: bool) -> bool {
         !api_ok && elapsed < STARTUP_WINDOW
     }
@@ -923,9 +987,14 @@ mod native {
         let poll_paths = paths.clone();
         let poll_proxy = proxy.clone();
         let poll_state = shared_state.clone();
-        let poller = thread::spawn(move || {
-            let mut ticks: u64 = 0;
+        let (wake, requests) = std::sync::mpsc::sync_channel(1);
+        #[cfg(any(windows, target_os = "macos"))]
+        let _watcher = super::events::install(&paths, wake.clone());
+        thread::spawn(move || {
+            let mut force = true;
+            let mut last_full = Instant::now();
             let mut warming_up = true;
+            let mut stable = 0;
             let mut seen = StartupTiming { start: started_at, process: None, api: None };
             let log = poll_paths.cfg_dir.join("tray-startup.log");
             let mut timing = format!("os={} client={VERSION} icon_ms={icon_ms}\n", std::env::consts::OS);
@@ -941,12 +1010,16 @@ mod native {
                 } else {
                     previous.available_update.clone()
                 };
-                // Reconcile delays and provider changes every fifth tick even if the selection is stable.
+                let full = force || last_full.elapsed() >= FULL_INTERVAL;
+                if full {
+                    last_full = Instant::now();
+                }
+                force = false;
                 let before = (seen.process, seen.api);
                 let mut next = poll(
                     &poll_paths,
                     &update,
-                    (ticks % 5 != 0).then_some(previous.as_ref()),
+                    (!full).then_some(previous.as_ref()),
                     Some(&mut seen),
                 );
                 let state = next.as_ref().unwrap_or(&previous);
@@ -965,26 +1038,30 @@ mod native {
                     let _ = std::fs::write(&log, &timing);
                 }
                 warming_up &= startup_retry(elapsed, state.api_ok);
-                let connecting = previous.connecting;
                 let poll_process = cfg!(target_os = "macos") && state.running;
                 if let Some(st) = &mut next {
                     st.connecting = warming_up && st.running && st.process_error.is_none()
                         && st.core_error.is_none();
                 }
-                if let Some(next) = next.filter(|next| next != previous.as_ref()) {
+                let changed = next.filter(|next| next != previous.as_ref());
+                let delay = poll_delay(&mut stable, &previous, changed.is_some());
+                if let Some(next) = changed {
                     if poll_proxy
-                        .send_event(UserEvent::Polled(previous, next))
+                        .send_event(UserEvent::Polled(previous.clone(), next))
                         .is_err()
                     {
                         break;
                     }
                 }
-                ticks = ticks.wrapping_add(1);
+
                 if warming_up {
-                    // Avoid spawning PowerShell repeatedly while the API is still offline.
+                    // Wait cheaply for the controller, but let a tray action wake us early.
                     while started_at.elapsed() < STARTUP_WINDOW {
-                        thread::sleep(Duration::from_millis(500));
-                        if poll_process {
+                        if requests.recv_timeout(Duration::from_millis(500)).is_ok() {
+                            force = true;
+                            break;
+                        }
+                        if poll_process || !Arc::ptr_eq(&previous, &poll_state.lock().unwrap()) {
                             break;
                         }
                         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 9090));
@@ -993,7 +1070,12 @@ mod native {
                         }
                     }
                 } else {
-                    thread::park_timeout(if connecting { Duration::from_secs(1) } else { Duration::from_secs(12) });
+                    force = requests.recv_timeout(next_check(delay, last_full.elapsed())).is_ok();
+                }
+                if force {
+                    // Coalesce a burst of writes and CLI notifications into one snapshot.
+                    thread::sleep(Duration::from_millis(80));
+                    let _ = requests.try_recv();
                 }
             }
         });
@@ -1134,7 +1216,7 @@ mod native {
                         last_state = state;
                         *shared_state.lock().unwrap() = last_state.clone();
                         if entered_wait || (!polled && awaiting_connection.is_some()) {
-                            poller.thread().unpark();
+                            let _ = wake.try_send(());
                         }
                     }
                     #[cfg(windows)]

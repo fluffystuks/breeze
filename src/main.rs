@@ -207,5 +207,19 @@ fn main() {
         }
     };
 
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let arg = args.get(1).map(String::as_str);
+        let changed = match cmd {
+            "on" | "off" | "restart" | "use" | "update" | "add" | "upgrade" => true,
+            "tray" => arg == Some("mode") && args.len() > 2,
+            "mode" | "core" | "preset" | "rule" | "rules" | "autostart" | "autoupdate"
+            | "update-check" => !matches!(arg, None | Some("status" | "list")),
+            _ => false,
+        };
+        if changed {
+            tray::signal(&paths);
+        }
+    }
     process::exit(code);
 }
