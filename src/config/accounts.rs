@@ -1,3 +1,4 @@
+use super::{Format, Subscription, UpdateRequest};
 use crate::paths::Paths;
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
@@ -298,18 +299,12 @@ pub(crate) fn activate(
     let preset =
         (list.active.is_none() && !paths.preset_txt().exists() && !paths.config_yaml().exists())
             .then_some("smart-ru");
-    let cached = list
-        .entries
-        .iter()
-        .find(|a| a.url == url)
-        .and_then(|a| snapshot(paths, a));
-    let cached_path = cached.as_ref().and_then(|_| {
-        list.entries
-            .iter()
-            .find(|a| a.url == url)
-            .map(|a| a.cache(paths))
+    let account = list.entries.iter().find(|a| a.url == url);
+    let cached = account.and_then(|a| snapshot(paths, a));
+    let cached_path = account.filter(|_| cached.is_some()).map(|a| a.cache(paths));
+    let result = super::update_locked(paths, list, UpdateRequest {
+        url: Some(url), preset, cached, ..Default::default()
     });
-    let result = super::update_locked(paths, Some(url), preset, None, true, list, cached, None);
     // Retry from the provider on the next attempt if a snapshot fails validation.
     if result.is_err() {
         if let Some(path) = cached_path {
@@ -378,7 +373,7 @@ pub(crate) fn preview_metadata(url: &str) -> Option<(Usage, Option<String>)> {
     if !url.starts_with("https://") {
         return None;
     }
-    let (_, _, usage, title) = super::fetch_subscription(url, 8, false).ok()?;
+    let Subscription { usage, title, .. } = super::fetch_subscription(url, 8, false).ok()?;
     Some((usage, title))
 }
 
@@ -398,20 +393,24 @@ fn automatic_names_preserve_custom_and_avoid_collisions() {
     assert_eq!(list.entries[1].name, "New");
 }
 
-fn snapshot(paths: &Paths, account: &Account) -> Option<(String, bool, Usage, Option<String>)> {
+fn snapshot(paths: &Paths, account: &Account) -> Option<Subscription> {
     if !account.scheduled() {
         return None;
     }
-    let hours = crate::paths::read_trimmed(&paths.autoupdate_hours())?
-        .parse::<u64>()
-        .ok()?;
+    let interval = crate::paths::read_trimmed(&paths.autoupdate_hours())?;
+    let hours = crate::system::update_hours(&interval)?;
     let path = account.cache(paths);
     let age = fs::metadata(&path).ok()?.modified().ok()?.elapsed().ok()?;
-    if !(1..=168).contains(&hours) || age.as_secs() >= hours * 3600 {
+    if age.as_secs() >= hours * 3600 {
         return None;
     }
     let (body, clash) = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-    Some((body, clash, account.usage.clone(), None))
+    Some(Subscription {
+        body,
+        format: if clash { Format::Clash(None) } else { Format::Uri },
+        usage: account.usage.clone(),
+        title: None,
+    })
 }
 
 pub(crate) fn run_scheduled(paths: &Paths) -> Result<(), String> {
@@ -440,7 +439,7 @@ fn refresh_one(
     paths: &Paths,
     url: &str,
     skip_active: bool,
-    fetch: impl FnOnce(&str, u64, bool) -> Result<(String, bool, Usage, Option<String>), String>,
+    fetch: impl FnOnce(&str, u64, bool) -> Result<Subscription, String>,
 ) -> Result<(), String> {
     let enabled = |list: &Accounts| list.entries.iter().any(|a| a.url == url && a.scheduled());
     if !skip_active {
@@ -450,14 +449,16 @@ fn refresh_one(
             return Ok(());
         }
         if list.active.as_deref() == Some(url) {
-            return super::update_locked(paths, None, None, None, true, list, None, None);
+            return super::update_locked(paths, list, UpdateRequest::default());
         }
     }
     if !url.starts_with("https://") {
         return Err("Требуется HTTPS".into());
     }
     // Avoid holding the update lock while downloading an inactive subscription.
-    let (body, clash, usage, title) = fetch(url, 20, false)?;
+    let Subscription { body, format, usage, title } = fetch(url, 20, false)?;
+    let clash = matches!(format, Format::Clash(_));
+    drop(format);
     let _lock = super::acquire_update_lock(paths, std::time::Duration::from_secs(10))?;
     let mut list = Accounts::load(paths)?;
     if !enabled(&list) || list.active.as_deref() == Some(url) {
@@ -493,19 +494,22 @@ fn scheduled_selection_keeps_active_profile_untouched() {
     list.ensure(other).scheduled = Some(true);
     list.save(&paths).unwrap();
     refresh_one(&paths, other, false, |_, _, _| {
-        Ok((
-            "candidate".into(),
-            true,
-            Usage::default(),
-            Some("Test".into()),
-        ))
+        Ok(Subscription {
+            body: "candidate".into(),
+            format: Format::Clash(None),
+            usage: Usage::default(),
+            title: Some("Test".into()),
+        })
     })
     .unwrap();
     let mut list = Accounts::load(&paths).unwrap();
     let account = list.ensure(other);
     assert_eq!(account.name, "Test");
     assert!(account.updated_at.is_some());
-    assert_eq!(snapshot(&paths, account).unwrap().0, "candidate");
+    let cached = snapshot(&paths, account).unwrap();
+    assert_eq!(cached.body, "candidate");
+    assert!(matches!(cached.format, Format::Clash(None)));
+    assert_eq!(fs::read_to_string(account.cache(&paths)).unwrap(), r#"["candidate",true]"#);
     account.scheduled = Some(false);
     assert!(snapshot(&paths, account).is_none());
     assert_eq!(fs::read_to_string(paths.config_yaml()).unwrap(), "original");
@@ -534,16 +538,12 @@ pub(crate) fn setup(paths: &Paths, url: &str, preset: &str) -> Result<(), &'stat
         return Err("Профиль уже настроен. Закройте окно и откройте меню трея");
     }
     let list = Accounts::load(paths).map_err(|_| "Не удалось прочитать подписки")?;
-    super::update_locked(
-        paths,
-        Some(url),
-        Some(preset),
-        Some(60),
-        false,
-        list,
-        None,
-        None,
-    )
+    super::update_locked(paths, list, UpdateRequest {
+        url: Some(url),
+        preset: Some(preset),
+        apply: super::Apply::SaveOnly { timeout: 60 },
+        ..Default::default()
+    })
     .map_err(|error| {
         // Network and validator diagnostics can contain the subscription URL.
         if error.starts_with("Истекло") || error.starts_with("Не удалось подключиться")

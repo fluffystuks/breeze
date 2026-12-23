@@ -6,7 +6,7 @@ pub(crate) use subscription::transport_reason;
 mod title;
 
 use profile::build_profile;
-use subscription::fetch_subscription;
+use subscription::{fetch_subscription, Format, Subscription};
 
 use std::env;
 use std::fs;
@@ -113,7 +113,7 @@ pub(crate) fn update_lock(paths: &Paths) -> Result<fs::File, String> {
     acquire_update_lock(paths, Duration::ZERO)
 }
 
-fn acquire_update_lock(paths: &Paths, wait: Duration) -> Result<fs::File, String> {
+pub(crate) fn acquire_update_lock(paths: &Paths, wait: Duration) -> Result<fs::File, String> {
     let lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
         .open(paths.cfg_dir.join("update.lock")).map_err(|e| e.to_string())?;
     let began = Instant::now();
@@ -138,7 +138,7 @@ pub(crate) fn prepare_meowz_start(paths: &Paths, cached: bool) -> Result<fs::Fil
     }
     if !cached && paths.subscription_url().exists() && core_switch::observed(paths)?.is_none() {
         let update = accounts::Accounts::load(paths).and_then(|accounts| {
-            update_locked(paths, None, None, Some(5), false, accounts, None, None)
+            update_locked(paths, accounts, UpdateRequest::startup())
         });
         if let Err(error) = update {
             if !paths.cfg_dir.join("meowz/config.yaml").is_file() {
@@ -150,37 +150,41 @@ pub(crate) fn prepare_meowz_start(paths: &Paths, cached: bool) -> Result<fs::Fil
     Ok(lock)
 }
 
-pub fn update_cfg(
-    paths: &Paths,
-    new_url: Option<&str>,
-    new_preset: Option<&str>,
-    timeout_override: Option<u64>,
-) -> Result<(), String> {
-    update_cfg_inner(paths, new_url, new_preset, timeout_override, false)
+#[derive(Default)]
+enum Apply {
+    #[default]
+    Reload,
+    SaveOnly { timeout: u64 },
 }
 
-fn update_cfg_inner(
-    paths: &Paths,
-    new_url: Option<&str>,
-    new_preset: Option<&str>,
-    timeout_override: Option<u64>,
-    reload: bool,
-) -> Result<(), String> {
-    paths
-        .ensure_cfg_dir()
+#[derive(Default)]
+struct UpdateRequest<'a> {
+    url: Option<&'a str>,
+    preset: Option<&'a str>,
+    apply: Apply,
+    cached: Option<Subscription>,
+    rules_edit: Option<(&'a str, &'a str)>,
+}
+
+impl UpdateRequest<'_> {
+    fn startup() -> Self {
+        Self { apply: Apply::SaveOnly { timeout: 5 }, ..Self::default() }
+    }
+}
+
+pub fn update_cfg(paths: &Paths) -> Result<(), String> {
+    update(paths, UpdateRequest::startup())
+}
+
+fn update(paths: &Paths, request: UpdateRequest<'_>) -> Result<(), String> {
+    paths.ensure_cfg_dir()
         .map_err(|e| format!("Не удалось создать {}: {e}", paths.cfg_dir.display()))?;
-
     let _lock = update_lock(paths)?;
-    let accounts = accounts::Accounts::load(paths)?;
-    update_locked(paths, new_url, new_preset, timeout_override, reload, accounts, None, None)
+    update_locked(paths, accounts::Accounts::load(paths)?, request)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn apply_rules(paths: &Paths, before: &str, after: &str) -> Result<(), String> {
-    paths.ensure_cfg_dir().map_err(|e| e.to_string())?;
-    let _lock = update_lock(paths)?;
-    let accounts = accounts::Accounts::load(paths)?;
-    update_locked(paths, None, None, None, true, accounts, None, Some((before, after)))
+    update(paths, UpdateRequest { rules_edit: Some((before, after)), ..Default::default() })
 }
 
 pub(crate) fn read_rules(paths: &Paths) -> Result<Option<String>, String> {
@@ -193,14 +197,19 @@ pub(crate) fn read_rules(paths: &Paths) -> Result<Option<String>, String> {
 
 fn update_locked(
     paths: &Paths,
-    new_url: Option<&str>,
-    new_preset: Option<&str>,
-    timeout_override: Option<u64>,
-    reload: bool,
     accounts: accounts::Accounts,
-    cached: Option<(String, bool, accounts::Usage, Option<String>)>,
-    rules_edit: Option<(&str, &str)>,
+    request: UpdateRequest<'_>,
 ) -> Result<(), String> {
+    let UpdateRequest { url: new_url, preset: new_preset, apply, cached, rules_edit } = request;
+    if let Some((before, _)) = rules_edit {
+        if read_rules(paths)?.as_deref().unwrap_or_default() != before {
+            return Err("Правила изменились. Откройте редактор заново".into());
+        }
+    }
+    let timeout_override = match apply {
+        Apply::SaveOnly { timeout } => Some(timeout),
+        Apply::Reload => None,
+    };
     let preset = new_preset
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
@@ -243,7 +252,7 @@ fn update_locked(
     println!("Скачиваю свежую подписку (пресет: {preset})...");
     let started = Instant::now();
     let from_cache = cached.is_some();
-    let (raw_body, is_clash, usage, title) = if let Some(data) = cached {
+    let Subscription { body: raw_body, format, usage, title } = if let Some(data) = cached {
         data
     } else if timeout_override.is_some() {
         // DNS and device discovery can outlive an HTTP timeout. Only the caller writes files.
@@ -260,16 +269,28 @@ fn update_locked(
 
     // The smoke fixture supplies a YAML file provider instead of URI links.
     let file_fixture = local_fixture && raw_body.starts_with("proxies:\n") && !raw_body.contains("proxy-groups:");
-    let is_clash = is_clash && !file_fixture;
+    let clash = match format {
+        Format::Clash(parsed) if !file_fixture => Some(profile::clash_document(&raw_body, parsed)?),
+        other => {
+            drop(other);
+            None
+        }
+    };
+    let is_clash = clash.is_some();
     if file_fixture {
         println!("Обновляю тестовый файловый провайдер sub");
     } else if !is_clash {
         println!("Обнаружена V2Ray/base64 подписка — собираю конфиг (пресет: {preset})...");
     }
-    let saved = read_rules(paths)?;
-    let custom = rules_edit.map(|(_, after)| after).or(saved.as_deref());
+    let saved_rules;
+    let custom = if let Some((_, after)) = rules_edit {
+        Some(after)
+    } else {
+        saved_rules = read_rules(paths)?;
+        saved_rules.as_deref()
+    };
     let cfg_yaml = build_profile(
-        is_clash.then_some(raw_body.as_str()), &saved_mode, &api_secret, &preset, custom,
+        clash, &saved_mode, &api_secret, &preset, custom,
     )?;
     if let Some((_, after)) = rules_edit {
         let has_rules = after.lines().map(str::trim).any(|s| !s.is_empty() && !s.starts_with('#'));
@@ -389,9 +410,6 @@ rules:
         let old = fs::read_to_string(paths.config_yaml()).map_err(|e| e.to_string())?;
         files.push((paths.cfg_dir.join("config.yaml.bak"), old));
     }
-    if !is_clash {
-        files.push((paths.sub_txt(), raw_body.clone()));
-    }
     let cache = accounts.entries.iter().find(|a| a.url == url).map(|a| a.cache(paths));
     files.push(accounts.refreshed(paths, &url, usage, title, from_cache)?);
     files.push((paths.subscription_url(), format!("{url}\n")));
@@ -405,6 +423,9 @@ rules:
         files.push((paths.custom_rules(), after.to_owned()));
     }
     if managed_meowz {
+        if !is_clash {
+            files.push((paths.sub_txt(), raw_body.clone()));
+        }
         files.push((paths.config_yaml(), cfg_yaml.clone()));
         crate::system::core_switch::update_profile(
             paths, &cfg_yaml, (!is_clash).then_some(raw_body.as_str()), files, remaining(),
@@ -414,8 +435,11 @@ rules:
         println!("Профиль MeowZ обновлён");
         return Ok(());
     }
+    if !is_clash {
+        files.push((paths.sub_txt(), raw_body));
+    }
     files.push((paths.config_yaml(), cfg_yaml));
-    let live = reload && is_mihomo_running();
+    let live = matches!(apply, Apply::Reload) && is_mihomo_running();
     let mut attempted = false;
     let result = save_checked(paths, files, || {
         if live {
@@ -468,7 +492,7 @@ pub(crate) fn try_update_and_reload(
     new_url: Option<&str>,
     new_preset: Option<&str>,
 ) -> Result<(), String> {
-    update_cfg_inner(paths, new_url, new_preset, None, true)
+    update(paths, UpdateRequest { url: new_url, preset: new_preset, ..Default::default() })
 }
 
 #[cfg(test)]
@@ -486,9 +510,19 @@ mod tests {
             let paths = Paths { cfg_dir: home.0.clone(), mihomo_bin: "/usr/bin/true".into() };
             let rule = "DOMAIN-SUFFIX,example.org,DIRECT\n";
             let update = |before, after| {
-                let cached = ("proxies: []\nrules:\n  - MATCH,REJECT\n".into(), clash, Default::default(), None);
-                update_locked(&paths, Some("https://example.invalid/test"), Some("custom"),
-                    None, false, accounts::Accounts::load(&paths).unwrap(), Some(cached), Some((before, after)))
+                let cached = Subscription {
+                    body: "proxies: []\nrules:\n  - MATCH,REJECT\n".into(),
+                    format: if clash { Format::Clash(None) } else { Format::Uri },
+                    usage: Default::default(),
+                    title: None,
+                };
+                update_locked(&paths, accounts::Accounts::load(&paths).unwrap(), UpdateRequest {
+                    url: Some("https://example.invalid/test"),
+                    preset: Some("custom"),
+                    cached: Some(cached),
+                    rules_edit: Some((before, after)),
+                    ..UpdateRequest::startup()
+                })
             };
             update("", rule).unwrap();
             let saved = fs::read_to_string(paths.config_yaml()).unwrap();
@@ -517,7 +551,8 @@ mod tests {
         release.join().unwrap();
         assert!(update_lock(&paths).is_err());
         drop(startup);
-        assert!(update_lock(&paths).is_ok());
+        // A concurrent fork can retain the descriptor briefly until exec.
+        acquire_update_lock(&paths, Duration::from_secs(1)).unwrap();
     }
 
     #[test]
@@ -571,7 +606,7 @@ mod tests {
         assert!(save_config(&paths, files).is_err());
         assert_eq!(fs::read_to_string(url).unwrap(), "old");
         assert!(!paths.sub_txt().exists());
-        assert!(update_cfg(&paths, Some("http://example.org"), None, None)
+        assert!(update(&paths, UpdateRequest { url: Some("http://example.org"), ..Default::default() })
             .unwrap_err().contains("HTTPS"));
         assert!(!paths.api_secret().exists());
     }

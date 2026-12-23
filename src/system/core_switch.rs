@@ -345,7 +345,7 @@ pub(crate) fn select(paths: &Paths, target: Core) -> Result<()> {
     };
     let mut service = PlatformService(paths);
     let candidate = if target == Core::MeowZ {
-        let yaml = meowz::adapt_profile(paths, &profile)?;
+        let adapted = meowz::adapt_profile(paths, &profile)?;
         let binary = target.binary(paths);
         #[cfg(windows)]
         if tun_enabled(paths, &get_preset(paths)) {
@@ -358,7 +358,7 @@ pub(crate) fn select(paths: &Paths, target: Core) -> Result<()> {
             eprintln!("MeowZ не установлен. Проверены только группы профиля.");
             return target.save_preference(paths).map_err(|e| e.to_string());
         }
-        let work = prepare(paths, &yaml, &binary, None, Duration::from_secs(15))?;
+        let (work, _) = prepare(paths, adapted, &binary, None, Duration::from_secs(15))?;
         if !tun_enabled(paths, &get_preset(paths)) {
             eprintln!("Пресеты для экспериментального запуска MeowZ: {MEOWZ_PRESETS}.");
             return target.save_preference(paths).map_err(|e| e.to_string());

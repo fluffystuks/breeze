@@ -26,7 +26,7 @@ rules:
 fn fixture(preset: &str, clash: bool) -> Value {
     let custom = "DOMAIN,override.test,REJECT";
     let yaml = build_profile(
-        clash.then_some(NODE),
+        clash.then(|| profile::clash_document(NODE, None).unwrap()),
         "rule",
         "sample",
         preset,
@@ -157,7 +157,7 @@ fn export_full_smart_ru() {
     let preset = env::var("MEOW_AB_PRESET").unwrap_or_else(|_| "smart-ru".into());
     assert!(matches!(preset.as_str(), "smart-ru" | "smart-ru-lite"));
     let yaml = transform_clash_yaml(NODE, "rule", "", &preset).unwrap();
-    let mut cfg: Value = serde_yaml_ng::from_str(&inject_custom_rules(&yaml, &rules)).unwrap();
+    let mut cfg: Value = serde_yaml_ng::from_str(&inject_custom_rules(yaml, &rules, false)).unwrap();
     cfg["proxies"]
         .as_sequence_mut()
         .unwrap()
@@ -210,7 +210,7 @@ fn adapter_shares_dashboard_and_preserves_return_to_mihomo() {
         for preset in ["smart-ru", "smart-ru-lite", "custom", "provider"] {
             let build = || {
                 build_profile(
-                    source,
+                    source.map(|s| profile::clash_document(s, None).unwrap()),
                     "rule",
                     "sample",
                     preset,

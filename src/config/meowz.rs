@@ -2,10 +2,16 @@
 use serde_yaml_ng::Value;
 use std::collections::HashSet;
 
+// Keep the exact bytes for the core together with the tree used to emit them.
+pub(crate) struct AdaptedProfile {
+    pub yaml: String,
+    pub document: Value,
+}
+
 pub(crate) fn adapt_profile(
     paths: &crate::paths::Paths,
     yaml: &str,
-) -> Result<String, &'static str> {
+) -> Result<AdaptedProfile, &'static str> {
     if cfg!(any(windows, target_os = "macos")) {
         match std::fs::read_to_string(paths.cfg_dir.join("meowz-muxcool.txt")) {
             Ok(names) => return adapt_selected(yaml, Some(names.trim_start_matches('\u{feff}'))),
@@ -20,10 +26,10 @@ pub(crate) fn adapt_profile(
 
 #[cfg(test)]
 pub(crate) fn adapt(yaml: &str) -> Result<String, &'static str> {
-    adapt_selected(yaml, Some(""))
+    Ok(adapt_selected(yaml, Some(""))?.yaml)
 }
 
-fn adapt_selected(yaml: &str, names: Option<&str>) -> Result<String, &'static str> {
+fn adapt_selected(yaml: &str, names: Option<&str>) -> Result<AdaptedProfile, &'static str> {
     // Parser diagnostics may contain subscription credentials.
     let cfg = serde_yaml_ng::from_str(yaml).map_err(|_| "некорректный YAML")?;
     let mut adapted = expand_groups(cfg)?;
@@ -48,7 +54,10 @@ fn adapt_selected(yaml: &str, names: Option<&str>) -> Result<String, &'static st
     if adapted["external-ui"] == "ui" {
         adapted["external-ui"] = "../ui".into();
     }
-    serde_yaml_ng::to_string(&adapted).map_err(|_| "ошибка сериализации YAML")
+    let yaml = serde_yaml_ng::to_string(&adapted).map_err(|_| "ошибка сериализации YAML")?;
+    #[cfg(test)]
+    assert_eq!(adapted, serde_yaml_ng::from_str::<Value>(&yaml).unwrap());
+    Ok(AdaptedProfile { yaml, document: adapted })
 }
 
 fn apply_muxcool(nodes: Option<&mut Value>, selected: &HashSet<&str>) {
@@ -188,7 +197,7 @@ rules: ['MATCH,Discord']
 dns: {enable: false}
 "#;
     let original = adapt(yaml).unwrap();
-    let changed = adapt_selected(yaml, Some("NL\r\n")).unwrap();
+    let changed = adapt_selected(yaml, Some("NL\r\n")).unwrap().yaml;
     let mut expected: Value = serde_yaml_ng::from_str(&original).unwrap();
     let actual: Value = serde_yaml_ng::from_str(&changed).unwrap();
     let mux: Value =
@@ -197,11 +206,11 @@ dns: {enable: false}
     expected["proxy-providers"]["pool"]["payload"][0]["smux"] = mux;
     assert_eq!(actual, expected);
     expected["proxies"][1]["smux"] = expected["proxies"][0]["smux"].clone();
-    let auto = adapt_selected(yaml, None).unwrap();
+    let auto = adapt_selected(yaml, None).unwrap().yaml;
     assert_eq!(serde_yaml_ng::from_str::<Value>(&auto).unwrap(), expected);
-    assert_eq!(adapt_selected(&auto, None).unwrap(), auto);
-    assert_eq!(adapt_selected(&changed, Some("NL")).unwrap(), changed);
-    assert_eq!(adapt_selected(yaml, Some("other")).unwrap(), original);
+    assert_eq!(adapt_selected(&auto, None).unwrap().yaml, auto);
+    assert_eq!(adapt_selected(&changed, Some("NL")).unwrap().yaml, changed);
+    assert_eq!(adapt_selected(yaml, Some("other")).unwrap().yaml, original);
 }
 
 #[test]
@@ -219,7 +228,7 @@ proxy-groups:
 "#;
     let file = paths.cfg_dir.join("meowz-muxcool.txt");
     let enabled = cfg!(any(windows, target_os = "macos"));
-    let uses_muxcool = || adapt_profile(&paths, yaml).unwrap().contains("muxcool");
+    let uses_muxcool = || adapt_profile(&paths, yaml).unwrap().yaml.contains("muxcool");
     assert_eq!(uses_muxcool(), enabled);
     for (names, expected) in [("", false), ("other", false), ("\u{feff}NL\r\n", enabled)] {
         std::fs::write(&file, names).unwrap();
@@ -237,6 +246,6 @@ proxy-providers:
 proxy-groups:
   - {name: Choice, type: select, proxies: [V]}
 "#;
-    assert_eq!(adapt_selected(yaml, None).unwrap(), adapt(yaml).unwrap());
-    assert_eq!(adapt_selected(yaml, Some("V")).unwrap().matches("protocol: muxcool").count(), 2);
+    assert_eq!(adapt_selected(yaml, None).unwrap().yaml, adapt(yaml).unwrap());
+    assert_eq!(adapt_selected(yaml, Some("V")).unwrap().yaml.matches("protocol: muxcool").count(), 2);
 }

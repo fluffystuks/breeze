@@ -295,10 +295,7 @@ fn doctor_resolves_provider_member() {
 
 pub fn cmd_doctor(paths: &Paths) -> i32 {
     let preset = get_preset(paths);
-    let preset = match preset.as_str() {
-        "smart-ru" | "smart-ru-lite" | "provider" | "custom" => preset.as_str(),
-        _ => "неизвестен",
-    };
+    let preset = crate::presets::Preset::parse(&preset).map_or("неизвестен", |p| p.name());
     let sec = get_secret(paths);
 
     println!("=== mihomo-lite doctor (v{VERSION}) ===");

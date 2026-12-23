@@ -6,6 +6,7 @@ mod update_check;
 mod upgrade;
 
 pub use autoupdate::cmd_autoupdate;
+pub(crate) use autoupdate::update_hours;
 pub use diagnostics::{cmd_doctor, cmd_status, mihomo_ram_mb};
 pub use tray_process::cmd_tray;
 #[cfg(any(windows, target_os = "macos"))]
@@ -331,7 +332,7 @@ pub(crate) fn start_with_feedback(paths: &Paths, no_update: bool, _service_faile
     }
 
     if !no_update && paths.subscription_url().exists() {
-        if let Err(e) = update_cfg(paths, None, None, Some(5)) {
+        if let Err(e) = update_cfg(paths) {
             if paths.config_yaml().exists() {
                 eprintln!("Предупреждение: не удалось обновить подписку ({e}). Запускаю текущий конфиг.");
             } else {

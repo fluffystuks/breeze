@@ -401,6 +401,40 @@ rules:
   - MATCH,PROXY
 "#;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Preset {
+    SmartRu,
+    SmartRuLite,
+    Custom,
+    Provider,
+}
+
+impl Preset {
+    pub const ALL: [Self; 4] = [Self::SmartRu, Self::SmartRuLite, Self::Custom, Self::Provider];
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.name() == name)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SmartRu => "smart-ru",
+            Self::SmartRuLite => "smart-ru-lite",
+            Self::Custom => "custom",
+            Self::Provider => "provider",
+        }
+    }
+
+    pub fn yaml(self) -> Option<&'static str> {
+        match self {
+            Self::SmartRu => Some(PRESET_SMART_RU_YAML),
+            Self::SmartRuLite => Some(PRESET_SMART_RU_LITE_YAML),
+            Self::Custom => Some(PRESET_CUSTOM_YAML),
+            Self::Provider => None,
+        }
+    }
+}
+
 pub fn get_preset(paths: &Paths) -> String {
     read_trimmed(&paths.preset_txt()).unwrap_or_else(|| "provider".to_string())
 }
