@@ -210,9 +210,29 @@ pub fn measure_delay(paths: &Paths, node: &str) -> Result<u64, String> {
         .ok_or_else(|| "ядро не вернуло задержку".into())
 }
 
+// Keep the original 400 ms checkpoints and probe twice earlier on fast starts.
+fn startup_probe_delays() -> impl Iterator<Item = u64> {
+    [50, 100, 250].into_iter().chain([400; 9])
+}
+
+#[test]
+fn startup_probes_preserve_cold_start_window() {
+    let mut elapsed = 0;
+    let times: Vec<_> = startup_probe_delays().map(|delay| {
+        elapsed += delay;
+        elapsed
+    }).collect();
+    assert_eq!(&times[..2], &[50, 150]);
+    assert_eq!(&times[2..], &[400, 800, 1200, 1600, 2000, 2400, 2800, 3200, 3600, 4000]);
+}
+
 pub fn wait_for_api(paths: &Paths) -> bool {
-    for _ in 0..10 {
-        std::thread::sleep(Duration::from_millis(400));
+    probe_api(paths, startup_probe_delays())
+}
+
+fn probe_api(paths: &Paths, delays_ms: impl IntoIterator<Item = u64>) -> bool {
+    for delay in delays_ms {
+        std::thread::sleep(Duration::from_millis(delay));
         if api_get(paths, "/version", 1).is_ok_and(|v| v["version"].is_string()) {
             return true;
         }
@@ -226,7 +246,8 @@ pub fn reload_mihomo(paths: &Paths, ram_mb: Option<f64>) -> bool {
             && api_request(paths, "POST", "/restart", None, 5).is_ok()
         {
             std::thread::sleep(Duration::from_millis(500));
-            if !wait_for_api(paths) {
+            // A restarting controller may still serve the old instance briefly.
+            if !probe_api(paths, [400; 10]) {
                 eprintln!("После перезапуска API mihomo не ответил");
                 return false;
             }
