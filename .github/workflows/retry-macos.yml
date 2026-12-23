@@ -1,0 +1,46 @@
+name: Retry unavailable macOS runner
+
+on:
+  workflow_run:
+    workflows: [Release Binaries]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1 &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.event == 'push' &&
+      !vars.MACOS_RUNNER
+    runs-on: ubuntu-latest
+    steps:
+      # No checkout or execution of code from the triggering run.
+      - name: Retry only a macOS job that could not acquire a hosted runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          run="$repo/actions/runs/$RUN_ID"
+          job=$(gh api "$run/attempts/1/jobs?per_page=100" --jq '
+            .jobs[] | select(.name == "Build mihomo-lite-darwin-arm64 / build"
+              and .conclusion == "cancelled" and (.steps | length) == 0) | .id')
+          [[ "$job" =~ ^[0-9]+$ ]] || exit 0
+          messages=$(gh api "$repo/check-runs/$job/annotations" --jq '.[].message')
+          [[ "$messages" == *"not acquired by Runner of type hosted"* ]] || exit 0
+          if [[ "$BRANCH" == develop || "$BRANCH" == main ]]; then
+            head=$(gh api "$repo/branches/$BRANCH" --jq .commit.sha)
+            [[ "$head" == "$SHA" ]] || exit 0
+          fi
+          state=$(gh api "$run" --jq '"\(.run_attempt) \(.status)"')
+          [[ "$state" == "1 completed" ]] || exit 0
+          gh api --method POST "$repo/actions/jobs/$job/rerun"
