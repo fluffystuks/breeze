@@ -23,8 +23,14 @@ static void capture(NSView *view, NSString *dir, NSString *name) {
 }
 
 static void ignoreInput(int input) { (void)input; }
+static int toastChoice;
+static void recordChoice(int input) { toastChoice = input; }
 static unsigned trayAppearanceChanges;
 static void trayAppearanceChangedForTest(void) { trayAppearanceChanges++; }
+
+static void settleAppearance(void) {
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+}
 
 static void checkTrayAppearance(void) {
     NSAppearance *original = NSApp.appearance;
@@ -38,12 +44,21 @@ static void checkTrayAppearance(void) {
     NSCAssert(!ml_tray_dark_appearance(), @"The light button must override the dark application");
     NSCAssert(trayAppearanceChanges == 1, @"Refresh the icon when observation starts");
 
+    for (int i = 0; i < 20; ++i) {
+        item.button.appearance = dark;
+        item.button.appearance = light;
+    }
+    settleAppearance();
+    NSCAssert(trayAppearanceChanges == 1, @"Ignore transient appearance changes during layout");
+
     item.button.appearance = dark;
+    settleAppearance();
     NSCAssert(ml_tray_dark_appearance(), @"Use the button's new appearance");
     NSCAssert(trayAppearanceChanges == 2, @"Refresh the icon after an appearance change");
 
-    ml_tray_stop_watching_appearance();
     item.button.appearance = light;
+    ml_tray_stop_watching_appearance();
+    settleAppearance();
     NSCAssert(trayAppearanceChanges == 2, @"Stop refreshing after removing the observer");
     [NSStatusBar.systemStatusBar removeStatusItem:item];
     NSApp.appearance = original;
@@ -63,10 +78,25 @@ int main(int argc, char **argv) {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         [NSApp finishLaunching];
         checkTrayAppearance();
+        for (int tag = 3; tag <= 5; tag++) {
+            ml_toast("Подтверждение", "VPN может ненадолго отключиться.", "VPN",
+                     0xcc9547, 0xdbb276, 1, 0, tag == 5, tag, recordChoice);
+            NSCAssert((tag == 5 ? toast.level > NSPopUpMenuWindowLevel : toast.level == NSStatusWindowLevel) && !toast.hidesOnDeactivate, @"Floating toast");
+            NSCAssert(toast.contentView.subviews.count == 2, @"Expected two actions");
+            NSButton *cancel = (NSButton *)toast.contentView.subviews.firstObject;
+            NSButton *confirm = (NSButton *)toast.contentView.subviews.lastObject;
+            NSCAssert([cancel.title isEqual:(tag == 3 ? @"Попозже" : @"Отмена")], @"Cancel label");
+            NSCAssert([confirm.title isEqual:(tag == 3 ? @"Обновить сейчас" : @"Переключить")], @"Action label");
+            [confirm performClick:nil];
+            NSCAssert(toastChoice == tag, @"Wrong action");
+            [cancel performClick:nil];
+            NSCAssert(toastChoice == 0, @"Cancel must dismiss");
+            ml_hide_toast();
+        }
         NSString *out = argc > 1 ? @(argv[1]) : nil;
         for (int i=0; out && i<3; i++) {
             NSApp.appearance = [NSAppearance appearanceNamed:i==0?NSAppearanceNameAqua:NSAppearanceNameDarkAqua];
-            ml_toast("Подключено","Нидерланды · 32 мс","ON",0x7cac65,0x9aba7a,1,0,i==2,ignoreInput);
+            ml_toast("Подключено","Нидерланды · 32 мс","ON",0x7cac65,0x9aba7a,1,0,i==2,0,ignoreInput);
             capture(toast.contentView,out,[NSString stringWithFormat:@"notify%d.png",i]);
             ml_hide_toast();
         }
@@ -135,6 +165,13 @@ int main(int argc, char **argv) {
                 selected = nil;
                 key(36);
                 NSCAssert([selected isEqual:@"node:99"],@"Wrong action");
+                NSCAssert(rootMenu.child, @"Selection should keep menu open");
+                if (i==1) {
+                    NSData *json=[NSJSONSerialization dataWithJSONObject:rows options:0 error:nil];
+                    ml_refresh_tweed([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String);
+                    NSCAssert([rootMenu.child.selection.entry[@"id"] isEqual:@"node:99"],@"Lost selection");
+                }
+                key(53);
             } else {
                 key(123);
                 NSCAssert(!rootMenu.child, @"Left closes submenu");

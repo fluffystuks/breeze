@@ -7,19 +7,24 @@ use tao::event_loop::EventLoopProxy;
 #[path = "setup_win.rs"]
 mod ui;
 
-const PRESETS: [&str; 4] = ["smart-ru", "smart-ru-lite", "custom", "provider"];
-const LABELS: [&str; 4] = [
-    "smart-ru · Рекомендуется",
-    "smart-ru-lite",
-    "custom",
-    "provider",
-];
-const DETAILS: [&str; 4] = [
-    "Российские сайты напрямую, зарубежные через VPN.",
-    "Как smart-ru, без игровых списков. Меньше памяти.",
-    "База для своих правил. Основной трафик через VPN.",
-    "Группы и правила из Clash-подписки, .ru напрямую.",
-];
+use crate::presets::Preset;
+
+fn label(preset: Preset) -> &'static str {
+    match preset {
+        Preset::SmartRu => "smart-ru · Рекомендуется",
+        other => other.name(),
+    }
+}
+
+fn detail(preset: Preset) -> &'static str {
+    match preset {
+        Preset::SmartRu => "Российские сайты напрямую, зарубежные через VPN.",
+        Preset::SmartRuLite => "Как smart-ru, без игровых списков. Меньше памяти.",
+        Preset::Custom => "База для своих правил. Основной трафик через VPN.",
+        Preset::Provider => "Группы и правила из Clash-подписки, .ru напрямую.",
+    }
+}
+
 type Proxy = EventLoopProxy<UserEvent>;
 thread_local! { static SENDER: RefCell<Option<Proxy>> = const { RefCell::new(None) }; }
 
@@ -102,7 +107,7 @@ impl Window {
                 let status = match result {
                     Ok(url) => {
                         self.url = Some(url);
-                        "Ссылка добавлена. Название получим от провайдера."
+                        "Ссылка добавлена. Сохраните профиль для проверки."
                     }
                     Err(e) => e,
                 };
@@ -111,7 +116,7 @@ impl Window {
             Event::Saved => {
                 self.saved = true;
                 self.url = None;
-                self.render("Профиль проверен. Подключаем VPN…");
+                self.render("Профиль проверен. Сохраняем настройки…");
             }
             Event::Done(result) => {
                 self.connecting = false;
@@ -123,7 +128,11 @@ impl Window {
                     self.saved = false;
                     self.url = None;
                     if let Err(e) = result {
-                        let _ = proxy.send_event(UserEvent::Notice(e, true));
+                        let _ = proxy.send_event(UserEvent::Toast(super::Toast::settings_error(e)));
+                    } else {
+                        let _ = proxy.send_event(UserEvent::Toast(super::Toast::completed(
+                            "Профиль сохранён. Подключите VPN в трее",
+                        )));
                     }
                 } else if let Err(e) = result {
                     self.render(e);
@@ -149,7 +158,7 @@ impl Window {
                     self.render("Дождитесь завершения операции в трее");
                     return;
                 }
-                let Some(&preset) = PRESETS.get(index) else {
+                let Some(&preset) = Preset::ALL.get(index) else {
                     return;
                 };
                 if !self.saved && self.url.is_none() {
@@ -157,7 +166,7 @@ impl Window {
                 }
                 self.connecting = true;
                 self.render(if self.saved {
-                    "Подключаем VPN…"
+                    "Сохраняем настройки…"
                 } else {
                     "Загружаем подписку и проверяем профиль…"
                 });
@@ -167,17 +176,10 @@ impl Window {
                 thread::spawn(move || {
                     let result = (|| {
                         if let Some(url) = url {
-                            accounts::setup(&paths, &url, preset)?;
+                            accounts::setup(&paths, &url, preset.name())?;
                             let _ = reply.send_event(UserEvent::Setup(Event::Saved));
                         }
-                        configure(&paths, startup, connect)?;
-                        if system::cmd_on(&paths, true) != 0 {
-                            return Err("Не удалось запустить VPN. Проверьте права и службу.");
-                        }
-                        if !crate::api::wait_for_api(&paths) {
-                            return Err("Ядро не ответило. Проверьте статус VPN в трее.");
-                        }
-                        Ok(())
+                        configure(&paths, startup, connect)
                     })();
                     let _ = reply.send_event(UserEvent::Setup(Event::Done(result)));
                     let state = super::fetch_state(&paths, &super::cached_update(&paths));
@@ -191,9 +193,9 @@ impl Window {
 
 fn initial_preset(paths: &Paths) -> usize {
     let preset = crate::paths::read_trimmed(&paths.preset_txt());
-    PRESETS
+    Preset::ALL
         .iter()
-        .position(|p| Some(*p) == preset.as_deref())
+        .position(|p| Some(p.name()) == preset.as_deref())
         .unwrap_or(0)
 }
 
@@ -232,8 +234,9 @@ mod ui {
         fn ml_setup_close();
     }
     pub fn show(tweed: bool, index: usize) {
-        let labels =
-            CString::new(serde_json::to_string(&(super::LABELS, super::DETAILS)).unwrap()).unwrap();
+        let options = super::Preset::ALL;
+        let data = (options.map(super::label), options.map(super::detail));
+        let labels = CString::new(serde_json::to_string(&data).unwrap()).unwrap();
         unsafe { ml_setup_show(tweed, index, labels.as_ptr(), super::action) }
     }
     pub fn update(status: &str, busy: bool, ready: bool, saved: bool) {
@@ -290,12 +293,12 @@ mod tests {
     #[test]
     fn smart_ru_is_only_a_suggestion_for_a_new_profile() {
         let (_home, p) = fixture();
-        assert_eq!(PRESETS[initial_preset(&p)], "smart-ru");
+        assert_eq!(Preset::ALL[initial_preset(&p)], Preset::SmartRu);
         assert!(!p.preset_txt().exists());
         assert_eq!(crate::presets::get_preset(&p), "provider");
-        for preset in PRESETS {
-            fs::write(p.preset_txt(), preset).unwrap();
-            assert_eq!(PRESETS[initial_preset(&p)], preset);
+        for preset in Preset::ALL {
+            fs::write(p.preset_txt(), preset.name()).unwrap();
+            assert_eq!(Preset::ALL[initial_preset(&p)], preset);
         }
     }
     #[test]

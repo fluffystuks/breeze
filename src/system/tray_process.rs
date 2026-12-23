@@ -92,7 +92,7 @@ pub(crate) fn tray_mode(paths: &Paths) -> io::Result<&'static str> {
         Ok(value) if value.trim() == "tweed" => Ok("tweed"),
         Ok(_) => Ok("native"),
         Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok("native"),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok("native"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok("tweed"),
         Err(e) => Err(e),
     }
 }

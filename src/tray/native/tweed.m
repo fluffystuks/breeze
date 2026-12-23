@@ -184,7 +184,7 @@ static void label(NSAttributedString *s, CGFloat x, CGFloat y, CGFloat width) {
     NSArray *children=row.entry[@"children"];
     if (!children.count) {
         NSString *key=row.entry[@"id"];
-        if (![key isEqual:@"vpn_on"]) ml_close_tweed();
+        if ([@[@"servers",@"ui",@"quit",@"upgrade_client"] containsObject:key]) ml_close_tweed();
         invoke(key.UTF8String); return;
     }
     [self select:row];
@@ -253,8 +253,24 @@ void ml_refresh_tweed(const char *json) {
     NSRect anchor=NSMakeRect(NSMidX(frame),NSMaxY(frame)+3,0,0);
     MLMenu *old=rootMenu;
     rootMenu=[[MLMenu alloc] initRows:rows anchor:anchor work:old.work submenu:NO];
-    [old discardChild];
     [rootMenu makeKeyAndOrderFront:nil];
+    // Items may move as the connection changes. Match open sections by title.
+    MLMenu *next=rootMenu;
+    for (MLMenu *prior=old; prior && next; prior=prior.child) {
+        MLRow *target=prior.childRow ?: prior.selection;
+        if (!target) break;
+        for (MLRow *row in next.list.subviews) {
+            BOOL branch=[target.entry[@"children"] count]>0;
+            if (branch ? (![row.entry[@"children"] count] || ![row.title isEqual:target.title])
+                       : ![row.entry[@"id"] isEqual:target.entry[@"id"]]) continue;
+            [next select:row];
+            [row scrollRectToVisible:row.bounds];
+            if (prior.child && branch) [next open:row];
+            break;
+        }
+        next=next.child;
+    }
+    [old discardChild];
     [old close];
 }
 
@@ -276,10 +292,6 @@ static bool darkAppearance(NSAppearance *appearance) {
     return [match isEqualToString:NSAppearanceNameDarkAqua];
 }
 
-bool ml_tray_dark_appearance(void) {
-    return darkAppearance(trayButton.effectiveAppearance ?: NSApp.effectiveAppearance);
-}
-
 @interface MLTrayAppearanceObserver : NSObject
 @end
 
@@ -287,10 +299,21 @@ static MLTrayAppearanceObserver *trayAppearanceObserver;
 static void (*trayAppearanceChanged)(void);
 static bool lastTrayDarkAppearance;
 
+// Status changes during layout must use the same settled theme as the observer.
+bool ml_tray_dark_appearance(void) {
+    return trayButton ? lastTrayDarkAppearance : darkAppearance(NSApp.effectiveAppearance);
+}
+
 @implementation MLTrayAppearanceObserver
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
                        change:(NSDictionary *)change context:(void *)context {
-    bool dark = ml_tray_dark_appearance();
+    // Setting the status image can transiently change effectiveAppearance
+    // during layout. Only publish the final appearance after layout settles.
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(refresh) object:nil];
+    [self performSelector:@selector(refresh) withObject:nil afterDelay:0.15];
+}
+- (void)refresh {
+    bool dark = darkAppearance(trayButton.effectiveAppearance);
     if (dark != lastTrayDarkAppearance) {
         lastTrayDarkAppearance = dark;
         trayAppearanceChanged();
@@ -302,7 +325,7 @@ void ml_tray_watch_appearance(const void *statusItem, void (*changed)(void)) {
     trayButton = ((__bridge NSStatusItem *)statusItem).button;
     if (!trayButton) return;
     trayAppearanceChanged = changed;
-    lastTrayDarkAppearance = ml_tray_dark_appearance();
+    lastTrayDarkAppearance = darkAppearance(trayButton.effectiveAppearance);
     trayAppearanceObserver = [MLTrayAppearanceObserver new];
     [trayButton addObserver:trayAppearanceObserver forKeyPath:@"effectiveAppearance" options:0 context:NULL];
     changed();
@@ -310,6 +333,7 @@ void ml_tray_watch_appearance(const void *statusItem, void (*changed)(void)) {
 
 void ml_tray_stop_watching_appearance(void) {
     if (!trayAppearanceObserver) return;
+    [NSObject cancelPreviousPerformRequestsWithTarget:trayAppearanceObserver];
     [trayButton removeObserver:trayAppearanceObserver forKeyPath:@"effectiveAppearance"];
     trayAppearanceObserver = nil;
     trayButton = nil;
