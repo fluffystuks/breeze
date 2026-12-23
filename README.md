@@ -10,7 +10,7 @@
 
 ## Установка стабильной версии
 
-Установщик скачивает готовый клиент из [последнего стабильного релиза](https://github.com/fluffystuks/mihomo-lite/releases/latest) и проверяет SHA-256. На macOS, Linux и Windows он также устанавливает ядро mihomo v1.19.35, если его ещё нет. Rust, Git, Python и Homebrew устанавливать не нужно.
+Выберите способ установки для вашей системы. Собирать клиент из исходников не нужно. Установщики проверяют SHA-256 готового клиента из [стабильного релиза](https://github.com/fluffystuks/mihomo-lite/releases/latest).
 
 ### macOS (Apple Silicon)
 
@@ -40,6 +40,15 @@ curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/instal
 
 ### Windows (x64 и ARM64)
 
+1. [Скачайте установщик для Windows](https://github.com/fluffystuks/mihomo-lite/releases/latest/download/mihomo-lite-windows-setup.exe).
+2. Откройте файл и нажмите **Установить**. Нужен интернет. Установщик сам выберет x64 или ARM64.
+3. В окне «Добро пожаловать» добавьте подписку. Значок приложения появится рядом с часами, иногда он скрыт под стрелкой **∧**. Для повторного запуска откройте **Пуск → mihomo-lite**.
+
+При включении VPN подтвердите запрос прав администратора для TUN.
+
+<details>
+<summary>Установка через PowerShell и восстановление клиента</summary>
+
 В обычном окне PowerShell 5.1 или новее выполните
 
 ```powershell
@@ -48,11 +57,19 @@ curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/instal
 
 При переходе с версии 1.3.10 или более ранней повторите установку командой выше вместо обновления через трей. Установщик проверит новый клиент до остановки трея и сохранит подписку и настройки. Если после сбоя команда `vpn` пропала, та же команда установки восстановит `vpn.exe`. Затем выполните `vpn version` и `vpn tray on`.
 
-Команда `vpn` доступна сразу. Клиент находится в `%LOCALAPPDATA%\mihomo\bin`. При включении VPN подтвердите запрос прав администратора для TUN.
+Команда `vpn` доступна сразу. Клиент находится в `%LOCALAPPDATA%\mihomo\bin`.
+
+</details>
 
 ### Linux
 
-На Linux x64 и ARM64 с systemd используйте ту же команду установки, что и на macOS. В интерактивном терминале с X11 или Wayland установщик предложит сборку с треем, если она есть в релизе. Enter или запуск без терминала выбирает консольную версию. Для установки без вопроса задайте `MIHOMO_LINUX_TRAY=1` (трей) или `MIHOMO_LINUX_TRAY=0` (консоль). Для управления службами и установки MeowZ нужны sudo, pgrep, curl, gzip, tar и sha256sum. Службы используют каталог `/etc/mihomo`.
+На Linux x64 и ARM64 с systemd выполните
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/install.sh | bash
+```
+
+В интерактивном терминале с X11 или Wayland установщик предложит сборку с треем, если она есть в релизе. Enter или запуск без терминала выбирает консольную версию. Для установки без вопроса задайте `MIHOMO_LINUX_TRAY=1` (трей) или `MIHOMO_LINUX_TRAY=0` (консоль). Для управления службами и установки MeowZ нужны sudo, pgrep, curl, gzip, tar и sha256sum. Службы используют каталог `/etc/mihomo`.
 
 Для рабочего стола с GTK 3 и поддержкой AppIndicator есть отдельная сборка. В Debian/Ubuntu для сборки установите `libgtk-3-dev libayatana-appindicator3-dev libxdo-dev`, для запроса прав из трея нужен `pkexec`. Собрать её из исходников можно через `cargo build --release --locked --features linux-tray`. Команды `vpn tray on` и `vpn tray autostart on` запускают трей и включают автозапуск через XDG.
 
@@ -64,7 +81,7 @@ curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/main/instal
 curl -fsSL https://raw.githubusercontent.com/fluffystuks/mihomo-lite/refs/heads/develop/install.sh | bash -s -- --develop
 ```
 
-На Windows PowerShell 5.1 и новее
+На Windows доступен [EXE-установщик предрелиза](https://github.com/fluffystuks/mihomo-lite/releases/download/develop-windows/mihomo-lite-windows-setup.exe). Для установки через PowerShell 5.1 и новее выполните
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/fluffystuks/mihomo-lite/refs/heads/develop/windows/install.ps1).TrimStart([char]0xFEFF))) -Develop

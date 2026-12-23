@@ -1,4 +1,4 @@
-﻿param([switch]$Develop)
+﻿param([switch]$Develop, [switch]$Desktop, [switch]$WindowsPreview)
 
 & {
 $ErrorActionPreference = "Stop"
@@ -31,7 +31,9 @@ function Get-VerifiedFile($url, $path, $hash) {
 }
 
 $base = "https://github.com/fluffystuks/mihomo-lite/releases/latest/download"
-if ($Develop) {
+if ($WindowsPreview) {
+    $base = "https://github.com/fluffystuks/mihomo-lite/releases/download/develop-windows"
+} elseif ($Develop) {
     $base = "https://github.com/fluffystuks/mihomo-lite/releases/download/develop"
 }
 $asset = "mihomo-lite-windows-$arch.exe"
@@ -147,6 +149,19 @@ if ($legacyFile -match '[\\/]windows[\\/]vpn\.ps1$') {
 if ($PROFILE -and (!(Test-Path $PROFILE) -or !(Select-String -Path $PROFILE -Pattern "vpn completions powershell" -Quiet))) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $PROFILE) | Out-Null
     [System.IO.File]::AppendAllText($PROFILE, "`r`n$CompLine`r`n", $encoding)
+}
+if ($Desktop) {
+    $launcher = Join-Path $MihomoDir 'vpn-launcher.exe'
+    if (!(Test-Path -LiteralPath $launcher)) { throw 'Не удалось установить лаунчер mihomo-lite.' }
+    $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'mihomo-lite.lnk'
+    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
+    $shortcut.TargetPath = $launcher
+    $shortcut.Arguments = 'tray "' + $vpnExe + '"'
+    $shortcut.WorkingDirectory = $MihomoDir
+    $shortcut.Save()
+    if (!$restart -or $LASTEXITCODE -ne 0) { & $vpnExe tray on }
+    if ($LASTEXITCODE -ne 0) { throw 'Не удалось запустить трей. Откройте mihomo-lite через меню «Пуск».' }
+    return
 }
 Write-Host "Installed $vpnExe. Запустите vpn tray on. При первом запуске настройте подписку в окне приложения."
 }
