@@ -58,6 +58,19 @@ fn main() -> ExitCode {
         && std::path::Path::new(&binary)
             .file_name()
             .is_some_and(|name| name.eq_ignore_ascii_case("meowz.exe"));
+    // Existing Task Scheduler entries launch the core directly at logon.
+    // The client owns the release hashes and the shared profile lock.
+    if mode == "core" && meowz && args.len() == 0 {
+        if let Some(home) = std::path::Path::new(&binary).parent().filter(|p| p.is_absolute()) {
+            if home.join("meowz-update.pending").is_file() {
+                let _ = Command::new(home.join("bin").join("vpn.exe"))
+                    .env("MIHOMO_DIR", home)
+                    .env("MIHOMO_APPLY_PENDING", "1")
+                    .creation_flags(0x08000000)
+                    .status();
+            }
+        }
+    }
     let mut child = Command::new(binary);
     if mode == "core-config" {
         let (Some(dir), Some(config), None) = (args.next(), args.next(), args.next()) else {

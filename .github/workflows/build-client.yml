@@ -181,7 +181,9 @@ jobs:
         shell: powershell
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: ./windows/test-service.ps1
+        run: |
+          & ./windows/test-update-service-meowz.ps1
+          & ./windows/test-service.ps1
 
       - name: Check Windows installer and launcher migration
         if: github.ref != 'refs/heads/develop'

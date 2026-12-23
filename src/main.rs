@@ -39,6 +39,12 @@ fn main() {
 
     #[cfg(windows)]
     {
+        if args.is_empty() && env::var("MIHOMO_APPLY_PENDING").as_deref() == Ok("1") {
+            if let Ok(_lock) = config::acquire_update_lock(&paths, std::time::Duration::from_secs(15)) {
+                system::apply_pending_locked(&paths);
+            }
+            return;
+        }
         let force = args.is_empty() && env::var("MIHOMO_SYNC_LAUNCHER").as_deref() == Ok("1");
         // Clients predating the launcher cannot run a post-upgrade hook.
         if force || matches!(cmd, "status" | "on") {

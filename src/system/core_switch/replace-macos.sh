@@ -15,7 +15,13 @@ fi
 if [[ $1 != rollback ]]; then
   /bin/launchctl print "$job" >/dev/null
   /bin/ln meowz "$stage/previous"
-  /bin/mv -f "$stage/previous" meowz.previous
+  if [[ ! meowz -ef meowz.previous ]]; then
+    /bin/mv -f "$stage/previous" meowz.previous
+  fi
+  if [[ ${next_start:-0} == 1 ]]; then
+    /bin/mv -f "$stage/new" meowz
+    exit 0
+  fi
 fi
 if /bin/launchctl print "$job" >/dev/null 2>&1; then
   /bin/launchctl bootout "$job"
