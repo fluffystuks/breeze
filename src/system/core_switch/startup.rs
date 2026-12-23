@@ -89,7 +89,7 @@ pub(crate) fn set_mac(core: Core, on: bool) -> Result<()> {
     } else {
         "/usr/bin/sudo"
     };
-    let status = Command::new(sudo)
+    let status = super::super::mac_admin_status(Command::new(sudo)
         .args([
             "/usr/bin/install",
             "-o",
@@ -100,8 +100,7 @@ pub(crate) fn set_mac(core: Core, on: bool) -> Result<()> {
             "644",
         ])
         .arg(autostart)
-        .arg(dest)
-        .status()
+        .arg(dest))
         .map_err(|e| e.to_string())?;
     if !status.success() {
         return Err(format!("Не удалось включить автозапуск {}", core.name()));
@@ -143,6 +142,20 @@ impl PlatformService<'_> {
     }
 
     pub(super) fn move_startup(&mut self, from: Core, to: Core, _: Startup) -> Result<()> {
+        let helper = "/Library/PrivilegedHelperTools/mihomo-lite/move-startup";
+        if Path::new(helper).is_file() {
+            if !Path::new(files(from).1).exists() && Path::new(files(to).1).is_file() {
+                return Ok(());
+            }
+            let status = super::super::mac_admin_status(
+                Command::new("/usr/bin/sudo").args([helper, to.name()]),
+            ).map_err(|e| e.to_string())?;
+            return if status.success() {
+                Ok(())
+            } else {
+                Err("Не удалось перенести автозапуск VPN".into())
+            };
+        }
         if Path::new(files(from).1)
             .try_exists()
             .map_err(|e| e.to_string())?

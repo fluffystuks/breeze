@@ -220,6 +220,49 @@ fn mac_can_start_mihomo() -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
+fn mac_admin_status(cmd: &mut Command) -> std::io::Result<std::process::ExitStatus> {
+    if std::env::args().nth(1).as_deref() != Some("tray") {
+        return cmd.status();
+    }
+    mac_tray_admin_status(cmd)
+}
+
+#[cfg(target_os = "macos")]
+fn mac_tray_admin_status(cmd: &Command) -> std::io::Result<std::process::ExitStatus> {
+    // Preserve passwordless service rules. Never prompt on the tray's inherited tty.
+    let output = Command::new("/usr/bin/sudo")
+        .env("LC_ALL", "C")
+        .arg("-n")
+        .args(cmd.get_args())
+        .output()?;
+    if output.status.success() || !String::from_utf8_lossy(&output.stderr)
+        .contains("sudo: a password is required")
+    {
+        return Ok(output.status);
+    }
+    let mut args = cmd.get_args();
+    let mut prompt = Command::new("/usr/bin/osascript");
+    prompt.args(["-e", r#"on run argv
+    set cmd to ""
+    repeat with part in argv
+        set cmd to cmd & " " & quoted form of (contents of part)
+    end repeat
+    do shell script cmd with administrator privileges
+end run"#]);
+    if let Some(program) = args.next() {
+        if program == "brew" {
+            let brew = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
+                .into_iter().find(|p| std::path::Path::new(p).is_file())
+                .ok_or(std::io::ErrorKind::NotFound)?;
+            prompt.arg(brew);
+        } else {
+            prompt.arg(program);
+        }
+    }
+    prompt.args(args).stdin(std::process::Stdio::null()).status()
+}
+
+#[cfg(target_os = "macos")]
 fn mac_mihomo_service(start: bool, paths: &Paths) -> bool {
     if start {
         if let Err(e) = mac_can_start_mihomo() {
@@ -233,9 +276,9 @@ fn mac_mihomo_service(start: bool, paths: &Paths) -> bool {
     let mut cmd = Command::new(sudo);
     if binary == std::path::Path::new(crate::paths::MAC_CORE) {
         if start {
-            let bootstrap = || Command::new(sudo)
-                .args(["/bin/launchctl", "bootstrap", "system", MAC_SERVICE])
-                .status().is_ok_and(|s| s.success());
+            let bootstrap = || mac_admin_status(Command::new(sudo)
+                .args(["/bin/launchctl", "bootstrap", "system", MAC_SERVICE]))
+                .is_ok_and(|s| s.success());
             // A registered job may still be waiting for internet at boot.
             return bootstrap() || is_mihomo_running()
                 || (mac_mihomo_service(false, paths) && bootstrap());
@@ -247,11 +290,11 @@ fn mac_mihomo_service(start: bool, paths: &Paths) -> bool {
         if start {
             if let Some(dir) = brew_plist(&binary) {
                 cmd.arg(format!("--file={}", dir.0.join("sh.brew.mihomo.plist").display()));
-                return cmd.status().is_ok_and(|s| s.success());
+                return mac_admin_status(&mut cmd).is_ok_and(|s| s.success());
             }
         }
     }
-    cmd.status().is_ok_and(|s| s.success())
+    mac_admin_status(&mut cmd).is_ok_and(|s| s.success())
 }
 
 #[derive(Debug)]
@@ -630,7 +673,8 @@ pub fn cmd_uninstall(paths: &Paths) -> i32 {
         const VPN_SUDOERS: &str = "/private/etc/sudoers.d/mihomo-lite-vpn";
         if std::path::Path::new(VPN_SUDOERS).exists()
             && !Command::new("/usr/bin/sudo")
-                .args(["/bin/rm", "-f", VPN_SUDOERS])
+                .args(["/bin/rm", "-f", VPN_SUDOERS,
+                    "/Library/PrivilegedHelperTools/mihomo-lite/move-startup"])
                 .status()
                 .is_ok_and(|s| s.success())
         {

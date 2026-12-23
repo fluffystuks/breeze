@@ -241,10 +241,9 @@ pub(crate) fn configure_autostart(paths: &Paths, action: &str) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn remove_system_files(files: &[&str]) -> Result<()> {
-    let status = Command::new("/usr/bin/sudo")
+    let status = super::mac_admin_status(Command::new("/usr/bin/sudo")
         .args(["/bin/rm", "-f"])
-        .args(files)
-        .status()
+        .args(files))
         .map_err(|e| e.to_string())?;
     if status.success() {
         Ok(())
@@ -693,10 +692,9 @@ fn pgrep(core: Core) -> Result<bool> {
 
 #[cfg(target_os = "macos")]
 fn launchctl(action: &str, args: &[&str]) -> Result<()> {
-    let status = Command::new("/usr/bin/sudo")
+    let status = super::mac_admin_status(Command::new("/usr/bin/sudo")
         .args(["/bin/launchctl", action])
-        .args(args)
-        .status()
+        .args(args))
         .map_err(|e| e.to_string())?;
     if status.success() {
         Ok(())

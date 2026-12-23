@@ -209,12 +209,82 @@ done
 rules=/private/etc/sudoers.d/mihomo-lite-vpn
 stage="$(mktemp -d /private/etc/sudoers.d/.mihomo-lite.XXXXXXXX)"
 trap 'rm -rf "$stage"' EXIT
+# Only transfer an existing login service. No caller-supplied path or plist.
+cat > "$stage/move-startup" <<'MOVE_STARTUP'
+#!/bin/bash -p
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+umask 077
+cd /Library/PrivilegedHelperTools/mihomo-lite
+[[ $# == 1 ]] || exit 2
+core=/Library/LaunchDaemons/io.mihomo-lite.core.plist
+meow=/Library/LaunchDaemons/io.mihomo-lite.meowz.plist
+case "$1" in
+  mihomo) old=$meow; dest=$core; source=service.plist ;;
+  meowz) old=$core; dest=$meow; source=meowz.plist ;;
+  *) exit 2 ;;
+esac
+[[ -f "$old" && ! -L "$old" && ! -e "$dest" && ! -L "$dest" ]] || exit 1
+[[ -f "$source" && ! -L "$source" ]] || exit 1
+read -r owner mode < <(/usr/bin/stat -f '%u %Lp' "$source")
+[[ "$owner" == 0 ]] && (( (8#$mode & 022) == 0 )) || exit 1
+tmp=$(/usr/bin/mktemp -d ./.startup.XXXXXXXX)
+trap '/bin/rm -rf "$tmp"' EXIT
+/bin/cp "$source" "$tmp/job"
+online=$(cat <<'ONLINE'
+online() {
+    code=$(/usr/bin/curl -q --noproxy '*' --silent --max-time 4 \
+        --output /dev/null --write-out '%{http_code}' \
+        https://www.gstatic.com/generate_204)
+    [ "$?" -eq 0 ] && [ "$code" = 204 ]
+}
+
+# With no arguments this is a single probe for the tray.
+if [ "$#" -eq 0 ]; then
+    online
+    exit "$?"
+fi
+
+autostart_plist=$1
+shift
+delay=3
+while [ -f "$autostart_plist" ]; do
+    if online; then
+        [ -f "$autostart_plist" ] || exit 0
+        exec "$@"
+    fi
+    /bin/sleep "$delay"
+    delay=$((delay * 2))
+    if [ "$delay" -gt 60 ]; then delay=60; fi
+done
+ONLINE
+)
+for arg in "$dest" mihomo-lite-autostart "$online" -c /bin/sh; do
+  /usr/bin/plutil -insert ProgramArguments.0 -string "$arg" -- "$tmp/job"
+done
+/usr/bin/plutil -lint "$tmp/job" >/dev/null
+/usr/sbin/chown root:wheel "$tmp/job"
+/bin/chmod 644 "$tmp/job"
+if [[ "$1" == meowz ]]; then
+  /bin/launchctl enable system/io.mihomo-lite.meowz
+fi
+# Publish without overwriting an existing job; roll back if removal fails.
+/bin/ln "$tmp/job" "$dest"
+if ! /bin/rm "$old"; then
+  /bin/rm "$dest"
+  exit 1
+fi
+MOVE_STARTUP
+/bin/bash -n "$stage/move-startup"
+/usr/bin/install -o root -g wheel -m 755 "$stage/move-startup" "$helper/move-startup"
 cat > "$stage/rules" <<RULES
 #$1 ALL=(root) NOPASSWD: NOSETENV: /bin/launchctl bootstrap system $helper/service.plist
 #$1 ALL=(root) NOPASSWD: NOSETENV: /bin/launchctl kickstart system/io.mihomo-lite.core
 #$1 ALL=(root) NOPASSWD: NOSETENV: /bin/launchctl bootout system/io.mihomo-lite.core
 #$1 ALL=(root) NOPASSWD: NOSETENV: /bin/launchctl bootstrap system $helper/meowz.plist
 #$1 ALL=(root) NOPASSWD: NOSETENV: /bin/launchctl bootout system/io.mihomo-lite.meowz
+#$1 ALL=(root) NOPASSWD: NOSETENV: $helper/move-startup mihomo
+#$1 ALL=(root) NOPASSWD: NOSETENV: $helper/move-startup meowz
 RULES
 chown root:wheel "$stage/rules"
 chmod 0440 "$stage/rules"
