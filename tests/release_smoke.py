@@ -73,14 +73,22 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPReq
     if develop:
         install.append("-Develop" if windows else "--develop")
     if windows:
-        # A blocked read must stop installation before replacing the client.
-        blocked = subprocess.run([
-            "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
-            "function Get-FileHash { return $null }; "
-            "try { & $env:BREEZE_TEST_SCRIPT } catch { "
-            "if ($_.Exception.Message -like '*журнал защиты Windows*') { exit 42 }; throw }"
-        ], env={**os.environ, "BREEZE_TEST_SCRIPT": str(script)}, timeout=100)
-        assert blocked.returncode == 42 and not vpn.exists()
+        # Exercise the actual hash reader with a Windows sharing violation.
+        check = script.with_name("check-locked.ps1")
+        reader = source[source.index("function Get-InstallerHash"):source.index("function Get-VerifiedFile")]
+        check.write_text(reader + r"""
+$ErrorActionPreference = 'Stop'
+$file = [IO.File]::Open($args[0], 'Open', 'Read', 'None')
+try {
+    try { Get-InstallerHash $args[0] }
+    catch {
+        if ($_.Exception.Message -like '*журнал защиты Windows*') { exit 0 }
+        throw
+    }
+    throw 'Expected a locked file read to fail'
+} finally { $file.Dispose() }
+""", encoding="utf-8-sig")
+        run("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", check, script)
         # Exercise the GUI install path against this runner's local release mirror.
         run("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
             "windows/build-setup.ps1", "-Script", script)
