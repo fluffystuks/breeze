@@ -8,7 +8,10 @@ use windows_sys::{
     Win32::{
         Foundation::*,
         Graphics::{
-            Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE},
+            Dwm::{
+                DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+            },
             Gdi::*,
         },
         System::{LibraryLoader::GetModuleHandleW, SystemServices::SS_OWNERDRAW},
@@ -176,6 +179,82 @@ unsafe fn draw_control(id: usize, item: &DRAWITEMSTRUCT) {
     RestoreDC(dc, saved);
 }
 
+#[path = "flags/mod.rs"]
+mod flags;
+
+// The caller saves the DC and selects the label font and foreground.
+unsafe fn server_label(dc: HDC, mut rect: RECT, mut text: &str, dpi: i32) {
+    let px = |n| n * dpi / 96;
+    let format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+    while !text.is_empty() && rect.left < rect.right {
+        let next = text
+            .char_indices()
+            .find(|&(i, c)| c == '⚡' || flags::flag(&text[i..]).is_some());
+        let end = next.map_or(text.len(), |(i, _)| i);
+        if end > 0 {
+            let part = wide(&text[..end]);
+            let len = (part.len() - 1) as i32;
+            DrawTextW(dc, part.as_ptr(), len, &mut rect, format);
+            if end == text.len() {
+                break;
+            }
+            let mut size = std::mem::zeroed();
+            if GetTextExtentPoint32W(dc, part.as_ptr(), len, &mut size) == 0 {
+                break;
+            }
+            rect.left += size.cx;
+            text = &text[end..];
+        }
+        let y = (rect.top + rect.bottom) / 2;
+        if let Some(tile) = flags::flag(text) {
+            let (w, h) = (px(16), px(12));
+            if rect.left + w > rect.right {
+                break;
+            }
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = 32;
+            info.bmiHeader.biHeight = -24;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 24;
+            SetStretchBltMode(dc, HALFTONE);
+            SetBrushOrgEx(dc, 0, 0, null_mut());
+            StretchDIBits(
+                dc,
+                rect.left,
+                y - h / 2,
+                w,
+                h,
+                0,
+                0,
+                32,
+                24,
+                tile.as_ptr().cast(),
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+            rect.left += w + px(2);
+            text = &text["🇩🇪".len()..];
+        } else if let Some(rest) = text.strip_prefix('⚡') {
+            if rect.left + px(12) > rect.right {
+                break;
+            }
+            let points =
+                [(8, 0), (1, 8), (6, 8), (4, 15), (12, 5), (7, 5), (10, 0)].map(|(x, dy)| POINT {
+                    x: rect.left + px(x),
+                    y: y - px(7) + px(dy),
+                });
+            SelectObject(dc, GetStockObject(NULL_PEN));
+            SelectObject(dc, GetStockObject(DC_BRUSH));
+            SetDCBrushColor(dc, 0x37BFFF);
+            Polygon(dc, points.as_ptr(), points.len() as i32);
+            rect.left += px(13);
+            text = rest.trim_start_matches('\u{fe0f}');
+        }
+    }
+}
+
 unsafe fn draw_row(item: &DRAWITEMSTRUCT, row: &Row) {
     let dc = item.hDC;
     let saved = SaveDC(dc);
@@ -306,13 +385,7 @@ unsafe fn draw_row(item: &DRAWITEMSTRUCT, row: &Row) {
             fg
         },
     );
-    DrawTextW(
-        dc,
-        wide(&row.label).as_ptr(),
-        -1,
-        &mut rect,
-        flags | DT_END_ELLIPSIS,
-    );
+    server_label(dc, rect, &row.label, GetDpiForWindow(item.hwndItem) as i32);
     if item.itemState & ODS_FOCUS != 0 {
         DrawFocusRect(dc, &item.rcItem);
     }
@@ -321,6 +394,22 @@ unsafe fn draw_row(item: &DRAWITEMSTRUCT, row: &Row) {
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_DRAWITEM if wp == 14 => {
+            let item = &*(lp as *const DRAWITEMSTRUCT);
+            let dc = item.hDC;
+            let saved = SaveDC(dc);
+            let tweed = !PAPER.get().is_null();
+            let brush = if tweed { PAPER.get() } else { GetSysColorBrush(COLOR_BTNFACE) };
+            FillRect(dc, &item.rcItem, brush);
+            SelectObject(dc, SMALL.get());
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, if tweed { 0x90AAB6 } else { GetSysColor(COLOR_BTNTEXT) });
+            let mut buf = vec![0; GetWindowTextLengthW(item.hwndItem) as usize + 1];
+            let n = GetWindowTextW(item.hwndItem, buf.as_mut_ptr(), buf.len() as i32);
+            server_label(dc, item.rcItem, &String::from_utf16_lossy(&buf[..n as usize]), GetDpiForWindow(hwnd) as i32);
+            RestoreDC(dc, saved);
+            return 1;
+        }
         WM_DRAWITEM if matches!(wp, 3 | 5..=7 | 11 | 12 | 16 | 20..=22) && !PAPER.get().is_null() => {
             draw_control(wp, &*(lp as *const DRAWITEMSTRUCT));
             return 1;
@@ -382,7 +471,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             SetBkColor(wp as HDC, BACKGROUND);
             let ink = match GetDlgCtrlID(lp as HWND) {
                 13 => 0x9BC5DE,
-                14 | 17 | 18 | 9 => 0x90AAB6,
+                17 | 18 | 9 => 0x90AAB6,
                 15 if !ONLINE.get() => 0x90AAB6,
                 15 | 16 => 0x88BCA6,
                 _ => TEXT,
@@ -446,8 +535,10 @@ pub(super) fn show(tweed: bool) {
         };
         RegisterClassW(&class);
         let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        // Hide the generic application icon beside the title in Tweed.
+        let ex_style = if tweed { WS_EX_DLGMODALFRAME } else { 0 };
         let hwnd = CreateWindowExW(
-            0,
+            ex_style,
             class.lpszClassName,
             w!("Выбор сервера"),
             style,
@@ -472,7 +563,7 @@ pub(super) fn show(tweed: bool) {
             right: scale(460),
             bottom: scale(664),
         };
-        AdjustWindowRect(&mut r, style, 0);
+        AdjustWindowRectEx(&mut r, style, 0, ex_style);
         SetWindowPos(
             hwnd,
             null_mut(),
@@ -485,13 +576,20 @@ pub(super) fn show(tweed: bool) {
         if tweed {
             PAPER.set(CreateSolidBrush(BACKGROUND));
             FIELD.set(CreateSolidBrush(SURFACE));
-            let dark = 1i32;
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-                std::ptr::addr_of!(dark).cast(),
-                std::mem::size_of_val(&dark) as u32,
-            );
+            // Older Windows versions ignore unsupported caption colors.
+            for (attribute, value) in [
+                (DWMWA_USE_IMMERSIVE_DARK_MODE, 1u32),
+                (DWMWA_CAPTION_COLOR, BACKGROUND),
+                (DWMWA_TEXT_COLOR, TEXT),
+                (DWMWA_BORDER_COLOR, 0x394C54),
+            ] {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    attribute as u32,
+                    std::ptr::addr_of!(value).cast(),
+                    std::mem::size_of_val(&value) as u32,
+                );
+            }
         }
         let family = if tweed {
             super::super::tweed_win::text_family()
@@ -555,7 +653,7 @@ pub(super) fn show(tweed: bool) {
         };
         let brand = add(13, w!("STATIC"), "mihomo-lite", 0, 52, 6, 320, 26);
         SendMessageW(brand, WM_SETFONT, BRAND.get() as usize, 1);
-        add(14, w!("STATIC"), "", 0x4080, 52, 32, 338, 23);
+        add(14, w!("STATIC"), "", SS_OWNERDRAW, 52, 32, 338, 23);
         add(15, w!("STATIC"), "", 0, 401, 19, 43, 23);
         add(16, w!("STATIC"), "●", 0, 17, 15, 26, 26);
         add(17, w!("STATIC"), "СЕРВЕР", 0, 50, 187, 190, 20);
@@ -675,6 +773,7 @@ pub(super) fn update(view: &super::View) {
         FAVORITES.set(view.favorites_only);
         caption(9, &view.status);
         caption(14, &view.current);
+        InvalidateRect(GetDlgItem(hwnd, 14), null(), 0);
         caption(15, if view.on { "ON" } else { "OFF" });
         caption(16, if view.on { "●" } else { "○" });
         caption(11, &format!("Все серверы   {}", view.total));
