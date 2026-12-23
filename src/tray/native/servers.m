@@ -40,6 +40,49 @@
 }
 @end
 
+// Keep AppKit's text editing, clear button and keyboard navigation.
+@interface MLPickerSearchCell : NSSearchFieldCell
+@end
+@implementation MLPickerSearchCell
+- (void)drawWithFrame:(NSRect)frame inView:(NSView *)view {
+    [self drawInteriorWithFrame:frame inView:view];
+}
+@end
+
+@interface MLPickerSearch : NSSearchField
+@end
+@implementation MLPickerSearch
++ (Class)cellClass { return MLPickerSearchCell.class; }
+- (void)drawRect:(NSRect)dirty {
+    BOOL editing=self.currentEditor!=nil;
+    NSBezierPath *box=[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,.5,.5) xRadius:8 yRadius:8];
+    [color(0x1E1D18) setFill];
+    [box fill];
+    [color(editing ? 0xB99D6C : 0x544C39) setStroke];
+    [box stroke];
+    [super drawRect:dirty];
+}
+@end
+
+@interface MLPickerFilter : NSButton
+@end
+@implementation MLPickerFilter
+- (void)drawRect:(NSRect)dirty {
+    BOOL on=self.state==NSControlStateValueOn, toggle=self.tag==3;
+    NSRect b=self.bounds;
+    NSRect box=toggle ? NSMakeRect(3,8,28,16) : NSInsetRect(b,1,1);
+    NSBezierPath *path=[NSBezierPath bezierPathWithRoundedRect:box xRadius:8 yRadius:8];
+    [color(self.highlighted ? 0x66573E : on ? (toggle ? 0xA6BC88 : 0xD8BE8B) : 0x353229) setFill];
+    [path fill];
+    if(toggle) {
+        [color(on ? 0x26241E : 0xB6AA90) setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(on ? 17 : 5,10,12,12)] fill];
+    }
+    NSAttributedString *text=line(self.title,tweedText(12),toggle ? 0xEEE0BF : on && !self.highlighted ? 0x302A20 : 0xCDBF9F,0);
+    [text drawAtPoint:NSMakePoint(toggle ? 38 : round((NSWidth(b)-text.size.width)/2),round((NSHeight(b)-text.size.height)/2))];
+}
+@end
+
 @interface MLPickerHeader : NSView
 @property BOOL on;
 @end
@@ -184,6 +227,15 @@ static NSImage *probeIcon(void) {
 }
 - (void)performChoice:(NSControl *)sender {
     NSInteger tag=sender.tag;
+    if(self.tweed && tag>=20 && tag<=22) {
+        for(NSInteger i=20;i<=22;i++) {
+            NSButton *choice=[self.window.contentView viewWithTag:i];
+            choice.state=i==tag;
+            choice.needsDisplay=YES;
+        }
+        sendAction(2,(int)tag-20,"");
+        return;
+    }
     NSInteger row=tag==2 ? [(NSPopUpButton *)sender indexOfSelectedItem] :
         tag==3 ? [(NSButton *)sender state] : self.list.selectedRow;
     sendAction((int)tag,(int)row,"");
@@ -238,21 +290,41 @@ static NSImage *probeIcon(void) {
         [self label:@"mihomo-lite" frame:NSMakeRect(16,635,300,24)].font=[NSFont boldSystemFontOfSize:18];
     }
     self.current=[self label:@"" frame:NSMakeRect(tweed ? 55 : 16,613,345,20)];
-    self.search=[[NSSearchField alloc] initWithFrame:NSMakeRect(17,565,426,34)];
+    self.search=tweed ? [[MLPickerSearch alloc] initWithFrame:NSMakeRect(17,566,426,36)]
+                      : [[NSSearchField alloc] initWithFrame:NSMakeRect(17,565,426,34)];
     self.search.placeholderString=@"Поиск сервера или страны";
     if(tweed) {
         self.search.font=tweedText(14);
         self.search.textColor=color(0xEEE0BF);
-        self.search.backgroundColor=color(0x1E1D18);
+        self.search.focusRingType=NSFocusRingTypeNone;
+
+        self.search.placeholderAttributedString=line(self.search.placeholderString,tweedText(14),0xA99B80,0);
     }
     self.search.delegate=self;
     [win.contentView addSubview:self.search];
-    NSPopUpButton *sort=[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    [sort addItemsWithTitles:@[@"По задержке",@"По названию",@"Избранные сначала"]];
-    [self add:sort tag:2 frame:NSMakeRect(14,523,195,30)];
-    NSButton *hide=[NSButton checkboxWithTitle:@"Скрыть недоступные" target:nil action:nil];
-    hide.state=NSControlStateValueOn;
-    [self add:hide tag:3 frame:NSMakeRect(260,527,185,24)];
+    if(tweed) {
+        NSArray *labels=@[@"Задержка",@"А–Я",@"★ Сначала",@"Скрыть недоступные"];
+        NSArray *hints=@[@"По задержке",@"По названию",@"Избранные сначала",@"Скрыть недоступные"];
+        CGFloat edges[]={16,98,148,239,444};
+        for(NSInteger i=0;i<4;i++) {
+            MLPickerFilter *button=[[MLPickerFilter alloc] initWithFrame:NSZeroRect];
+            [button setButtonType:i==3 ? NSButtonTypeSwitch : NSButtonTypeRadio];
+            button.bordered=NO;
+            button.title=labels[i];
+            button.toolTip=hints[i];
+            [button setAccessibilityLabel:hints[i]];
+            button.state=i==0 || i==3;
+            CGFloat x=edges[i]+(i==3 ? 17 : 0);
+            [self add:button tag:i==3 ? 3 : 20+i frame:NSMakeRect(x,524,edges[i+1]-x,32)];
+        }
+    } else {
+        NSPopUpButton *sort=[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+        [sort addItemsWithTitles:@[@"По задержке",@"По названию",@"Избранные сначала"]];
+        [self add:sort tag:2 frame:NSMakeRect(14,523,195,30)];
+        NSButton *hide=[NSButton checkboxWithTitle:@"Скрыть недоступные" target:nil action:nil];
+        hide.state=NSControlStateValueOn;
+        [self add:hide tag:3 frame:NSMakeRect(260,527,185,24)];
+    }
     [self button:@"" tag:11 frame:NSMakeRect(17,485,155,33)];
     [self button:@"" tag:12 frame:NSMakeRect(172,485,145,33)];
     [self label:@"СЕРВЕР" frame:NSMakeRect(51,458,200,18)];
@@ -297,6 +369,9 @@ void ml_servers_show(bool tweed,void (*callback)(int,int,const char *)){
     [picker.window makeFirstResponder:picker.search];
 }
 void ml_servers_close(void){ [picker.window close]; }
+void ml_servers_progress(const char *status){
+    picker.status.stringValue=[NSString stringWithUTF8String:status];
+}
 void ml_servers_update(const char *json){
     NSDictionary *data=[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:strlen(json)] options:0 error:nil];
     picker.updating=YES;

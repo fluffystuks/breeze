@@ -169,7 +169,7 @@ mod native {
         nodes: Vec<String>,
         servers: Vec<String>,
         protocols: HashMap<String, String>,
-        failed_servers: Vec<String>,
+        // No entry means untested. The controller returns zero for a failed probe.
         delays: HashMap<String, u64>,
         available_update: String,
     }
@@ -197,7 +197,6 @@ mod native {
                 nodes: Vec::new(),
                 servers: Vec::new(),
                 protocols: HashMap::new(),
-                failed_servers: Vec::new(),
                 delays: HashMap::new(),
                 available_update: String::new(),
             }

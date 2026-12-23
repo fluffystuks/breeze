@@ -57,17 +57,15 @@ struct Picker {
     session: Arc<()>,
     favorites: Favorites,
     can_save: bool,
-    keys: Vec<String>,
+    keys: Vec<NodeInfo>,
     visible: Vec<usize>,
     query: String,
     sort: i32,
     favorites_only: bool,
     selected: Option<usize>,
-    checking: Option<usize>,
-    testing: bool,
+    operation: Operation,
     hide_failed: bool,
     delays: Delays,
-    busy: bool,
     status: String,
 }
 
@@ -146,28 +144,15 @@ pub(super) fn open(paths: &Paths, state: &Arc<TrayState>, proxy: EventLoopProxy<
             session: Arc::new(()),
             can_save: favorites.is_some(),
             favorites: favorites.unwrap_or_default(),
-            keys: state
-                .nodes
-                .iter()
-                .map(|n| {
-                    let mut key = search_key(n);
-                    if let Some(kind) = state.protocols.get(n) {
-                        key.push(' ');
-                        key.push_str(&kind.to_lowercase());
-                    }
-                    key
-                })
-                .collect(),
+            keys: node_info(state),
             visible: vec![],
             query: String::new(),
             sort: 0,
             favorites_only: false,
             selected: state.nodes.iter().position(|n| n == &state.current),
-            checking: None,
-            testing: false,
+            operation: Operation::Idle,
             hide_failed: true,
             delays: initial_delays(state),
-            busy: false,
             status: status.into(),
         });
     });
@@ -202,9 +187,45 @@ fn same_group(old: &TrayState, new: &TrayState) -> bool {
         && new.cores == old.cores
 }
 
+// same_group closes the picker if any of these inputs change.
+struct NodeInfo {
+    search: String,
+    sort: String,
+    probe: bool,
+    protocol: String,
+}
+
+fn node_info(state: &TrayState) -> Vec<NodeInfo> {
+    let servers: HashSet<_> = state.servers.iter().collect();
+    state
+        .nodes
+        .iter()
+        .map(|name| {
+            let mut search = search_key(name);
+            let mut protocol = String::new();
+            if let Some(kind) = state.protocols.get(name) {
+                let lower = kind.to_lowercase();
+                search.push(' ');
+                search.push_str(&lower);
+                if !name.to_lowercase().contains(&lower) {
+                    protocol = kind.clone();
+                }
+            }
+            NodeInfo {
+                search,
+                sort: name
+                    .trim_start_matches(|c: char| !c.is_alphanumeric())
+                    .to_lowercase(),
+                probe: servers.contains(name),
+                protocol,
+            }
+        })
+        .collect()
+}
+
 fn visible(
     names: &[String],
-    keys: &[String],
+    keys: &[NodeInfo],
     query: &str,
     hide_failed: bool,
     sort: i32,
@@ -212,7 +233,9 @@ fn visible(
     favorites: &Favorites,
 ) -> Vec<usize> {
     let mut indices: Vec<_> = (0..names.len())
-        .filter(|&i| keys[i].contains(query) && !(hide_failed && delays.get(&names[i]) == Some(&0)))
+        .filter(|&i| {
+            keys[i].search.contains(query) && !(hide_failed && delays.get(&names[i]) == Some(&0))
+        })
         .collect();
     indices.sort_by_cached_key(|&i| {
         let n = &names[i];
@@ -228,8 +251,7 @@ fn visible(
         (
             sort == 2 && !favorites.contains(n),
             delay,
-            n.trim_start_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase(),
+            keys[i].sort.as_str(),
         )
     });
     indices
@@ -238,18 +260,10 @@ fn visible(
 // Group choices (including DIRECT) stay selectable even when filtering
 // failed probes. Only individual servers have meaningful probe results.
 fn initial_delays(state: &TrayState) -> Delays {
-    let failed: HashSet<_> = state.failed_servers.iter().collect();
     state
         .servers
         .iter()
-        .filter_map(|name| {
-            let delay = state
-                .delays
-                .get(name)
-                .copied()
-                .or_else(|| failed.contains(name).then_some(0))?;
-            Some((name.clone(), delay))
-        })
+        .filter_map(|name| state.delays.get(name).map(|&ms| (name.clone(), ms)))
         .collect()
 }
 
@@ -269,15 +283,14 @@ fn render() {
         if p.favorites_only {
             p.visible.retain(|&i| p.favorites.contains(&names[i]));
         }
-        let servers: HashSet<_> = p.state.servers.iter().collect();
-        let testing = p.testing;
+        let testing = p.operation == Operation::CheckingAll;
         let rows: Vec<_> = p
             .visible
             .iter()
             .map(|&i| {
                 let n = &names[i];
-                let probe = servers.contains(n);
-                let checking = probe && (testing || p.checking == Some(i));
+                let probe = p.keys[i].probe;
+                let checking = probe && (testing || p.operation == Operation::Checking(i));
                 let ms = p.delays.get(n).copied();
                 let current = n == &p.state.current;
                 Row {
@@ -292,13 +305,7 @@ fn render() {
                     } else {
                         n.clone()
                     },
-                    protocol: p
-                        .state
-                        .protocols
-                        .get(n)
-                        .filter(|kind| !n.to_lowercase().contains(&kind.to_lowercase()))
-                        .cloned()
-                        .unwrap_or_default(),
+                    protocol: p.keys[i].protocol.clone(),
                     ping: match ms {
                         _ if checking => "…".into(),
                         Some(0) | None => "—".into(),
@@ -344,9 +351,10 @@ fn render() {
                 Some(r) => format!("Выбрать · {}", names[r.index]),
                 None => "Выберите сервер".into(),
             },
-            enabled: !p.busy && choice.is_some_and(|r| !r.current),
-            test: !p.busy && !servers.is_empty(),
-            fastest: !p.busy && rows.iter().any(|r| r.probe && r.ms != Some(0)),
+            enabled: p.operation == Operation::Idle && choice.is_some_and(|r| !r.current),
+            test: p.operation == Operation::Idle && !p.state.servers.is_empty(),
+            fastest: p.operation == Operation::Idle
+                && rows.iter().any(|r| r.probe && r.ms != Some(0)),
             rows,
         })
     });
@@ -371,18 +379,22 @@ fn best_visible(names: &[String], visible: &[usize], delays: &Delays) -> Option<
         .map(|(_, i)| i)
 }
 
-fn fastest(names: &[String], delays: &Delays) -> Option<String> {
-    names
-        .iter()
-        .filter_map(|n| delays.get(n).filter(|&&d| d > 0).map(|d| (d, n)))
-        .min()
-        .map(|(_, n)| n.clone())
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Idle,
+    Switching,
+    Checking(usize),
+    CheckingAll,
 }
 
 enum Action {
     Switch(String),
-    One(String),
+    One(usize),
     All { auto: bool },
+}
+
+fn probe_workers(windows_meowz: bool) -> usize {
+    if windows_meowz { 160 } else { 64 }
 }
 
 // Do not join stalled HTTP workers on the result path. Late replies go
@@ -390,6 +402,7 @@ enum Action {
 fn probe(
     names: Vec<String>,
     timeout: Duration,
+    workers: usize,
     session: &Arc<()>,
     measure: impl Fn(&str) -> u64 + Send + Sync + 'static,
     mut progress: impl FnMut(usize),
@@ -398,7 +411,7 @@ fn probe(
     let total = names.len();
     let work = Arc::new((names, AtomicUsize::new(0), measure));
     let (tx, rx) = mpsc::channel();
-    for _ in 0..total.min(64) {
+    for _ in 0..total.min(workers) {
         let work = work.clone();
         let tx = tx.clone();
         let window = Arc::downgrade(session);
@@ -441,19 +454,19 @@ impl Picker {
     }
 
     fn start(&mut self, action: Action) {
-        if self.busy {
+        if self.operation != Operation::Idle {
             return;
         }
-        self.busy = true;
-        self.testing = matches!(action, Action::All { .. });
-        self.checking = match &action {
-            Action::One(name) => self.state.nodes.iter().position(|n| n == name),
-            _ => None,
-        };
-        self.status = match &action {
-            Action::Switch(_) => "Переключение…".into(),
-            Action::One(name) => format!("Проверка задержки · {name}"),
-            Action::All { .. } => format!("Проверка задержки · 0 из {}", self.state.servers.len()),
+        (self.operation, self.status) = match &action {
+            Action::Switch(_) => (Operation::Switching, "Переключение…".into()),
+            Action::One(i) => (
+                Operation::Checking(*i),
+                format!("Проверка задержки · {}", self.state.nodes[*i]),
+            ),
+            Action::All { .. } => (
+                Operation::CheckingAll,
+                format!("Проверка задержки · 0 из {}", self.state.servers.len()),
+            ),
         };
         let (paths, state, proxy, session) = (
             self.paths.clone(),
@@ -479,14 +492,19 @@ impl Picker {
                 // only concrete members, with bounded parallelism.
                 let auto = matches!(action, Action::All { auto: true });
                 let names = match action {
-                    Action::One(name) => vec![name],
+                    Action::One(i) => vec![state.nodes[i].clone()],
                     _ => state.servers.clone(),
                 };
                 let total = names.len();
+                let windows_meowz = cfg!(windows)
+                    && state.cores.as_ref().is_some_and(|info| {
+                        info.managed == Ok(crate::core::Core::MeowZ)
+                    });
                 let map = probe(
                     names,
                     // The controller gets 3 seconds, plus one for local API overhead.
                     Duration::from_secs(4),
+                    probe_workers(windows_meowz),
                     &session,
                     move |name| api::measure_delay(&paths, name).unwrap_or(0),
                     |done| {
@@ -503,43 +521,43 @@ impl Picker {
     }
 }
 pub(super) fn finish(ResultEvent(session, outcome): ResultEvent) {
-    WINDOW.with_borrow_mut(|slot| {
+    let redraw = WINDOW.with_borrow_mut(|slot| {
         let Some(p) = slot.as_mut().filter(|p| Arc::ptr_eq(&p.session, &session)) else {
-            return;
+            return false;
         };
-        p.busy = matches!(outcome, Outcome::Progress(..));
-        if !p.busy {
-            p.checking = None;
-            p.testing = false;
-        }
         p.status.clear();
         match outcome {
+            Outcome::Progress(done, total) => {
+                p.status = format!("Проверка задержки · {done} из {total}");
+                ui::progress(&p.status);
+                return false;
+            }
             Outcome::Switch(false) => p.status = "Не удалось переключить сервер".into(),
             Outcome::Switch(true) => {}
-            Outcome::Progress(done, total) => {
-                p.status = format!("Проверка задержки · {done} из {total}")
-            }
             Outcome::Probe(map, total, auto) => {
                 let done = map.len();
-                let best = fastest(&p.state.servers, &map);
-                let answered = map.values().filter(|&&ms| ms > 0).count();
                 if auto {
                     p.select_fastest(&map);
                 } else if done < total {
                     p.status = format!("Время вышло · проверено {done} из {total}");
                 } else if total == 1 {
-                    p.status = match best {
-                        Some(n) => format!("{} мс · {n}", map[&n]),
-                        None => "Сервер не ответил".into(),
+                    p.status = match map.iter().next() {
+                        Some((name, delay)) if *delay > 0 => format!("{delay} мс · {name}"),
+                        _ => "Сервер не ответил".into(),
                     };
                 } else {
+                    let answered = map.values().filter(|&&ms| ms > 0).count();
                     p.status = format!("Проверено {done} · ответили {answered}");
                 }
                 p.delays.extend(map);
             }
         }
+        p.operation = Operation::Idle;
+        true
     });
-    render()
+    if redraw {
+        render()
+    }
 }
 
 fn action(id: i32, row: i32, text: &str) {
@@ -549,7 +567,7 @@ fn action(id: i32, row: i32, text: &str) {
             return;
         }
         let Some(p) = slot else { return };
-        if !p.busy {
+        if p.operation == Operation::Idle {
             p.status.clear()
         }
         match id {
@@ -562,13 +580,13 @@ fn action(id: i32, row: i32, text: &str) {
                     p.status = "Выберите строку сервера".into();
                     return;
                 };
-                let name = p.state.nodes[i].clone();
                 if id == 10 {
-                    if p.state.servers.contains(&name) {
-                        p.start(Action::One(name));
+                    if p.keys[i].probe {
+                        p.start(Action::One(i));
                     }
                     return;
                 }
+                let name = p.state.nodes[i].clone();
                 if id == 8 || id == 5 {
                     if p.delays.get(&name) == Some(&0) {
                         return;
@@ -600,10 +618,15 @@ fn action(id: i32, row: i32, text: &str) {
                     p.status = "Не удалось сохранить избранное".into()
                 }
             }
-            7 if !p.busy && best_visible(&p.state.nodes, &p.visible, &p.delays).is_some() => {
-                p.selected = best_visible(&p.state.nodes, &p.visible, &p.delays);
+            6 | 7 if p.operation == Operation::Idle && !p.state.servers.is_empty() => {
+                if id == 7 {
+                    if let Some(i) = best_visible(&p.state.nodes, &p.visible, &p.delays) {
+                        p.selected = Some(i);
+                        return;
+                    }
+                }
+                p.start(Action::All { auto: id == 7 });
             }
-            6 | 7 if !p.state.servers.is_empty() => p.start(Action::All { auto: id == 7 }),
             _ => {}
         }
     });
@@ -615,6 +638,7 @@ mod ui {
     use std::ffi::{c_char, CStr, CString};
     extern "C" {
         fn ml_servers_show(tweed: bool, callback: extern "C" fn(i32, i32, *const c_char));
+        fn ml_servers_progress(status: *const c_char);
         fn ml_servers_update(data: *const c_char);
         fn ml_servers_close();
     }
@@ -631,6 +655,10 @@ mod ui {
     pub(super) fn close() {
         unsafe { ml_servers_close() }
     }
+    pub(super) fn progress(status: &str) {
+        let text = CString::new(status).unwrap();
+        unsafe { ml_servers_progress(text.as_ptr()) }
+    }
     pub(super) fn update(view: &super::View) {
         let data = CString::new(serde_json::to_string(view).unwrap()).unwrap();
         unsafe { ml_servers_update(data.as_ptr()) }
@@ -643,28 +671,28 @@ fn country_and_fastest() {
     assert!(search_key("FI-02").contains("финляндия"));
     assert!(search_key("Netherlands").contains("нидерланды"));
     let names = ["A".into(), "B".into(), "C".into()];
-    assert_eq!(fastest(&names, &Delays::new()), None);
+    assert_eq!(best_visible(&names, &[0, 1, 2], &Delays::new()), None);
     let delays = Delays::from([
         ("A".into(), 0),
         ("B".into(), 42),
         ("C".into(), 24),
         ("DIRECT".into(), 1),
     ]);
-    assert_eq!(fastest(&names, &delays).as_deref(), Some("C"));
+    assert_eq!(best_visible(&names, &[0, 1, 2], &delays), Some(2));
 }
 
 #[test]
 fn filters_keep_unknown_and_pin_favorites() {
-    let names = [
+    let names = vec![
         "🇩🇪 Berlin".into(),
         "Alpha".into(),
         "Zurich".into(),
         "Gamma".into(),
     ];
-    let keys = names
-        .iter()
-        .map(|n: &String| search_key(n))
-        .collect::<Vec<_>>();
+    let keys = node_info(&TrayState {
+        nodes: names.clone(),
+        ..Default::default()
+    });
     let delays = Delays::from([
         (names[0].clone(), 10),
         (names[1].clone(), 0),
@@ -698,24 +726,38 @@ fn favorites_round_trip_and_corrupt_file() {
 }
 
 #[test]
+fn failed_and_untested_servers_remain_distinct() {
+    let state = TrayState {
+        servers: vec!["slow".into(), "new".into()],
+        delays: Delays::from([("slow".into(), 0)]),
+        ..Default::default()
+    };
+    let delays = initial_delays(&state);
+    assert_eq!(delays.get("slow"), Some(&0));
+    assert_eq!(delays.get("new"), None);
+}
+
+#[test]
 fn mixed_choices_keep_groups_selectable_but_never_probe_them() {
     let state = TrayState {
         api_ok: true,
         group: "PROXY".into(),
         nodes: vec!["Auto".into(), "DIRECT".into(), "Berlin".into()],
         servers: vec!["Berlin".into()],
-        delays: Delays::from([("DIRECT".into(), 1), ("Berlin".into(), 35)]),
-        failed_servers: vec!["Auto".into()],
+        protocols: HashMap::from([("Berlin".into(), "VLESS".into())]),
+        delays: Delays::from([
+            ("DIRECT".into(), 1),
+            ("Berlin".into(), 35),
+            ("Auto".into(), 0),
+        ]),
         ..Default::default()
     };
     let delays = initial_delays(&state);
     assert_eq!(delays, Delays::from([("Berlin".into(), 35)]));
-    let keys = state
-        .nodes
-        .iter()
-        .map(|n| search_key(n))
-        .collect::<Vec<_>>();
-    for (query, expected) in [("auto", 0), ("direct", 1), ("berlin", 2)] {
+    let keys = node_info(&state);
+    assert!(!keys[0].probe && !keys[1].probe && keys[2].probe);
+    assert_eq!(keys[2].protocol, "VLESS");
+    for (query, expected) in [("auto", 0), ("direct", 1), ("berlin", 2), ("vless", 2)] {
         assert_eq!(
             visible(
                 &state.nodes,
@@ -735,6 +777,26 @@ fn mixed_choices_keep_groups_selectable_but_never_probe_them() {
 }
 
 #[test]
+fn windows_meowz_large_probe_finishes_within_shared_deadline() {
+    let window = Arc::new(());
+    let session = window.clone();
+    let results = probe(
+        (0..457).map(|i| i.to_string()).collect(),
+        Duration::from_secs(4),
+        probe_workers(true),
+        &session,
+        |name| {
+            thread::sleep(Duration::from_millis(900));
+            if name.parse::<usize>().unwrap() < 7 { 0 } else { 50 }
+        },
+        |_| {},
+    );
+    assert_eq!(results.len(), 457);
+    assert_eq!(results.values().filter(|&&ms| ms > 0).count(), 450);
+    assert_eq!(results["456"], 50);
+}
+
+#[test]
 fn stalled_probe_keeps_completed_results() {
     let window = Arc::new(());
     let session = window.clone();
@@ -743,6 +805,7 @@ fn stalled_probe_keeps_completed_results() {
     let results = probe(
         vec!["slow".into(), "fast".into(), "offline".into()],
         Duration::from_millis(300),
+        probe_workers(false),
         &session,
         move |name| match name {
             "slow" => {
@@ -756,7 +819,7 @@ fn stalled_probe_keeps_completed_results() {
     );
     drop(release);
     let servers = ["slow", "fast", "offline"].map(String::from);
-    assert_eq!(fastest(&servers, &results).as_deref(), Some("fast"));
+    assert_eq!(best_visible(&servers, &[0, 1, 2], &results), servers.iter().position(|name| name == "fast"));
     assert_eq!(
         results,
         Delays::from([("fast".into(), 12), ("offline".into(), 0)])
@@ -771,6 +834,7 @@ fn single_probe_only_updates_requested_server() {
     delays.extend(probe(
         vec!["B".into()],
         Duration::from_secs(1),
+        probe_workers(false),
         &session,
         |name| {
             assert_eq!(name, "B");

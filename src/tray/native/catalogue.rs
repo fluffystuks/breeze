@@ -122,11 +122,7 @@ impl Catalogue {
         }
         for name in st.nodes.iter().chain(st.endpoint.iter()) {
             if let Some(delay) = proxies.get(name).and_then(|p| p.delay) {
-                if delay == 0 {
-                    st.failed_servers.push(name.clone());
-                } else {
-                    st.delays.insert(name.clone(), delay);
-                }
+                st.delays.insert(name.clone(), delay);
             }
         }
         st.server = chain.last().cloned().unwrap_or_else(|| st.group.clone());
@@ -155,8 +151,8 @@ fn nested_selection_and_last_probe() {
     assert_eq!(st.chain, ["Auto", "A"]);
     assert_eq!(st.server_count, None);
     assert_eq!(st.servers, ["B"]);
-    assert_eq!(st.failed_servers, ["B"]);
-    assert_eq!(st.delays.len(), 1);
+    assert_eq!(st.delays["B"], 0);
+    assert_eq!(st.delays.len(), 2);
     assert_eq!(st.delays["A"], 12);
 }
 
