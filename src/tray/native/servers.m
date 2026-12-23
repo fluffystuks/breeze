@@ -328,9 +328,14 @@ static NSImage *probeIcon(void) {
     [self button:@"" tag:11 frame:NSMakeRect(17,485,155,33)];
     [self button:@"" tag:12 frame:NSMakeRect(172,485,145,33)];
     [self label:@"СЕРВЕР" frame:NSMakeRect(51,458,200,18)];
-    [self label:@"ЗАДЕРЖКА" frame:NSMakeRect(315,458,94,18)].alignment=NSTextAlignmentRight;
     NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSMakeRect(17,148,426,305)];
+    // Reserve room beside the probe buttons even when macOS prefers overlay scrollbars.
+    scroll.scrollerStyle=NSScrollerStyleLegacy;
     scroll.hasVerticalScroller=YES;
+    [scroll tile];
+    const CGFloat probeWidth=32;
+    CGFloat pingRight=NSMinX(scroll.frame)+NSMaxX(scroll.contentView.frame)-probeWidth;
+    [self label:@"ЗАДЕРЖКА" frame:NSMakeRect(pingRight-94,458,94,18)].alignment=NSTextAlignmentRight;
     self.list=[[NSTableView alloc] initWithFrame:scroll.contentView.bounds];
     self.list.headerView=nil;
     self.list.rowHeight=41;
@@ -346,7 +351,8 @@ static NSImage *probeIcon(void) {
         NSTableColumn *col=[[NSTableColumn alloc] initWithIdentifier:key];
         BOOL server=[key isEqual:@"server"];
         col.resizingMask=server ? NSTableColumnAutoresizingMask : NSTableColumnNoResizing;
-        col.width=server ? scroll.contentSize.width-140 : [key isEqual:@"ping"] ? 76 : 32;
+        col.width=server ? scroll.contentSize.width-32-76-probeWidth
+            : [key isEqual:@"ping"] ? 76 : [key isEqual:@"probe"] ? probeWidth : 32;
         [self.list addTableColumn:col];
     }
     self.list.columnAutoresizingStyle=NSTableViewUniformColumnAutoresizingStyle;

@@ -538,6 +538,12 @@ pub(super) fn finish(ResultEvent(session, outcome): ResultEvent) {
                 let done = map.len();
                 if auto {
                     p.select_fastest(&map);
+                } else if p.operation == Operation::CheckingAll {
+                    let available = map.values().filter(|&&ms| ms > 0).count();
+                    p.status = format!("Проверено {done} из {total} · доступно {available}");
+                    if done < total {
+                        p.status.push_str(" · время вышло");
+                    }
                 } else if done < total {
                     p.status = format!("Время вышло · проверено {done} из {total}");
                 } else if total == 1 {
@@ -545,9 +551,6 @@ pub(super) fn finish(ResultEvent(session, outcome): ResultEvent) {
                         Some((name, delay)) if *delay > 0 => format!("{delay} мс · {name}"),
                         _ => "Сервер не ответил".into(),
                     };
-                } else {
-                    let answered = map.values().filter(|&&ms| ms > 0).count();
-                    p.status = format!("Проверено {done} · ответили {answered}");
                 }
                 p.delays.extend(map);
             }
