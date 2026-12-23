@@ -7,8 +7,21 @@ foreach ($arch in 'amd64', 'arm64') {
     $files += $client, "$client.meowz.zip"
 }
 
-Update-MpSignature -ErrorAction Stop
-$status = Get-MpComputerStatus
+# The Defender service may restart during a platform update on a fresh VM.
+# Use the native updater and allow the service to reconnect before scanning.
+foreach ($attempt in 1..3) {
+    try {
+        Start-Service WinDefend -ErrorAction Stop
+        & $scanner -SignatureUpdate -MMPC
+        if ($LASTEXITCODE -ne 0) { throw "Signature update failed (exit $LASTEXITCODE)" }
+        $status = Get-MpComputerStatus -ErrorAction Stop
+        break
+    } catch {
+        if ($attempt -eq 3) { throw }
+        Write-Warning $_.Exception.Message
+        Start-Sleep -Seconds 15
+    }
+}
 if (!$status.AntivirusEnabled -or !$status.AMServiceEnabled -or
     !$status.AntivirusSignatureVersion -or $status.DefenderSignaturesOutOfDate) {
     throw 'Microsoft Defender is unavailable or out of date'
