@@ -497,7 +497,7 @@ mod native {
     }
 
     fn tray_command() -> std::io::Result<std::process::Command> {
-        let exe = std::env::current_exe()?;
+        let exe = crate::paths::client_executable()?;
         #[cfg(unix)]
         let mut cmd = std::process::Command::new(exe);
         #[cfg(windows)]

@@ -171,7 +171,7 @@ pub fn handle(paths: &Paths, id: &str) -> Result<()> {
             let Some(s) = dialog("input", "Интервал в часах (1–168)", "2")? else {
                 return Ok(());
             };
-            if !s.parse::<u64>().is_ok_and(|n| (1..=168).contains(&n)) {
+            if crate::system::update_hours(&s).is_none() {
                 return Err("Введите целое число от 1 до 168");
             }
             s

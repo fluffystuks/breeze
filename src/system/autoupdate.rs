@@ -1,7 +1,9 @@
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::process::Command;
-use std::{env, fs, io};
+#[cfg(target_os = "linux")]
+use std::env;
+use std::{fs, io};
 
 #[cfg(target_os = "macos")]
 use super::macos_launch_agent_path;
@@ -48,7 +50,7 @@ pub fn cmd_autoupdate(paths: &Paths, args: &[String]) -> i32 {
     };
     let result = match command {
         AutoUpdate::On(hours) => {
-            env::current_exe()
+            crate::paths::client_executable()
                 .and_then(|exe| enable_subscription_updates(paths, &exe, hours))
                 .and_then(|()| write_utf8_file(&paths.autoupdate_hours(), &format!("{hours}\n")))
                 .map(|()| println!("Автообновление подписки включено (каждые {hours} ч.)"))
