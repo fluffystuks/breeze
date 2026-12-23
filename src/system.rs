@@ -320,35 +320,33 @@ fn exit_code(result: Result<(), LifecycleError>) -> i32 {
 }
 
 #[cfg(unix)]
-fn unix_lifecycle(
+fn unix_lifecycle<T>(
     paths: &Paths,
-    action: impl FnOnce() -> Result<(), String>,
+    action: impl FnOnce() -> Result<T, String>,
     success: &str,
-) -> Option<Result<(), LifecycleError>> {
+) -> Option<Result<T, LifecycleError>> {
     let result = match core_switch::managed(paths) {
         Ok(Core::Mihomo) => return None,
         Ok(Core::MeowZ) => action(),
         Err(e) => Err(e),
     };
-    Some(result.map(|()| println!("{success}")).map_err(Into::into))
-}
-
-#[cfg(unix)]
-pub(crate) fn connect_meowz(paths: &Paths, cached: bool) -> Result<(), String> {
-    if core_switch::start_meowz(paths, false, cached)? {
-        update_check::check_on_start(paths);
-    }
-    Ok(())
+    Some(result.inspect(|_| println!("{success}")).map_err(Into::into))
 }
 
 pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
-    exit_code(start_with_feedback(paths, no_update))
+    exit_code(start_with_feedback(paths, no_update).map(|started| {
+        if started {
+            update_check::check_on_start(paths);
+        }
+    }))
 }
 
-// Distinguish a failed service start from subscription and configuration errors.
-pub(crate) fn start_with_feedback(paths: &Paths, no_update: bool) -> Result<(), LifecycleError> {
+// True only for a new start. The tray reports readiness before checking for updates.
+pub(crate) fn start_with_feedback(paths: &Paths, no_update: bool) -> Result<bool, LifecycleError> {
     #[cfg(unix)]
-    if let Some(result) = unix_lifecycle(paths, || connect_meowz(paths, no_update), "VPN включён (MeowZ)") {
+    if let Some(result) = unix_lifecycle(
+        paths, || core_switch::start_meowz(paths, false, no_update), "VPN включён (MeowZ)",
+    ) {
         return result;
     }
 
@@ -359,13 +357,13 @@ pub(crate) fn start_with_feedback(paths: &Paths, no_update: bool) -> Result<(), 
     #[cfg(windows)]
     if managed_core_running(paths)? {
         println!("VPN уже включён");
-        return Ok(());
+        return Ok(false);
     }
 
     #[cfg(target_os = "macos")]
     if is_mihomo_running() {
         println!("VPN уже включён");
-        return Ok(());
+        return Ok(false);
     }
 
     #[cfg(target_os = "macos")]
@@ -392,7 +390,7 @@ pub(crate) fn start_with_feedback(paths: &Paths, no_update: bool) -> Result<(), 
     {
         if is_mihomo_running() {
             println!("VPN уже включён");
-            return Ok(());
+            return Ok(false);
         }
         if !mac_mihomo_service(true, paths) {
             return Err(LifecycleError::MihomoService("Не удалось запустить службу mihomo".into()));
@@ -406,7 +404,7 @@ pub(crate) fn start_with_feedback(paths: &Paths, no_update: bool) -> Result<(), 
         core_switch::linux_backend::control_mihomo(paths, "start")?;
         println!("VPN включён (systemd mihomo)");
         if already_running {
-            return Ok(());
+            return Ok(false);
         }
     }
 
@@ -415,8 +413,7 @@ pub(crate) fn start_with_feedback(paths: &Paths, no_update: bool) -> Result<(), 
         core_switch::windows_lifecycle(paths, true)?;
         println!("VPN включён");
     }
-    update_check::check_on_start(paths);
-    Ok(())
+    Ok(true)
 }
 
 pub fn cmd_off(_paths: &Paths) -> i32 {

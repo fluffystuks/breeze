@@ -182,7 +182,7 @@ fn connect(paths: &Paths, reply: &Proxy, previous_update: &str, _login: bool) {
         let mut log = String::new();
         login_start(
             |cached| {
-                let attempt = crate::system::connect_meowz(paths, cached);
+                let attempt = core_switch::start_meowz(paths, false, cached);
                 if let Err(error) = &attempt {
                     log.push_str(&format!("reason={}\n", login_failure(error)));
                 }
@@ -211,6 +211,7 @@ fn connect(paths: &Paths, reply: &Proxy, previous_update: &str, _login: bool) {
     let update = cached_update(paths);
     let fresh = fetch_state(paths, &update);
     let success = outcome.is_ok();
+    let started = matches!(outcome, Ok(true));
     match outcome {
         Err(LifecycleError::MihomoService(_)) => {
             let _ = reply.send_event(UserEvent::Ask(Dialog::Startup));
@@ -223,13 +224,21 @@ fn connect(paths: &Paths, reply: &Proxy, previous_update: &str, _login: bool) {
             };
             let _ = reply.send_event(UserEvent::Toast(Toast::connection_error(reason)));
         }
-        Ok(()) => {}
+        Ok(_) => {}
     }
     let _ = reply.send_event(UserEvent::StartFinished {
         state: fresh,
         success,
     });
-    if success && !update.is_empty() && update != previous_update {
+    if started {
+        let (version, notify) = super::startup_update(paths, check_client_update);
+        if notify && version != previous_update {
+            let _ = reply.send_event(UserEvent::Toast(Toast::available(&version)));
+        }
+        if version != update {
+            let _ = reply.send_event(UserEvent::StartupUpdate(version));
+        }
+    } else if success && !update.is_empty() && update != previous_update {
         let _ = reply.send_event(UserEvent::Toast(Toast::available(&update)));
     }
 }

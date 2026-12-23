@@ -630,10 +630,10 @@ mod native {
     }
 
     #[cfg(target_os = "macos")]
-    fn login_start<E>(
-        mut start: impl FnMut(bool) -> Result<(), E>,
+    fn login_start<T, E>(
+        mut start: impl FnMut(bool) -> Result<T, E>,
         retry: impl FnOnce() -> bool,
-    ) -> Result<(), E> {
+    ) -> Result<T, E> {
         let result = start(false);
         if result.is_err() && retry() {
             // The first attempt already refreshed the subscription.
