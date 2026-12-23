@@ -13,7 +13,11 @@ class Setup : Form
 {
     readonly Label status = new Label { Left = 24, Top = 65, Width = 420, Height = 50 };
     readonly ProgressBar progress = new ProgressBar { Left = 24, Top = 118, Width = 420, Height = 6 };
-    readonly Button install = new Button { Left = 310, Top = 145, Width = 134, Height = 34, Text = "Установить" };
+    readonly CheckBox service = new CheckBox {
+        Left = 24, Top = 136, Width = 420, Height = 44,
+        Text = "Установить службу VPN и оба ядра для переключения без повторных запросов прав администратора"
+    };
+    readonly Button install = new Button { Left = 310, Top = 199, Width = 134, Height = 34, Text = "Установить" };
 
     Setup()
     {
@@ -23,20 +27,22 @@ class Setup : Form
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
-        ClientSize = new Size(468, 200);
+        ClientSize = new Size(468, 254);
         status.Text = "Клиент и ядро будут загружены из интернета. После установки mihomo-lite появится в системном трее.";
         Controls.Add(new Label { Left = 22, Top = 18, AutoSize = true, Text = "mihomo-lite",
                                  Font = new Font(Font.FontFamily, 18, FontStyle.Bold) });
-        Controls.AddRange(new Control[] { status, progress, install });
+        Controls.AddRange(new Control[] { status, progress, service, install });
         AcceptButton = install;
         FormClosing += (s, e) => { if (!install.Enabled && e.CloseReason == CloseReason.UserClosing) e.Cancel = true; };
         install.Click += async (s, e) => {
             if (progress.Value == 100) { Close(); return; }
+            bool installService = service.Checked;
+            service.Enabled = false;
             install.Enabled = false;
             progress.Style = ProgressBarStyle.Marquee;
             status.Text = "Загружаем и проверяем файлы. Это может занять несколько минут…";
             try {
-                await Task.Run((Action)RunInstaller);
+                await Task.Run(() => RunInstaller(installService));
                 progress.Style = ProgressBarStyle.Blocks;
                 progress.Value = 100;
                 status.Text = "Готово! Ищите значок mihomo-lite рядом с часами или в списке скрытых значков.";
@@ -44,13 +50,14 @@ class Setup : Form
             } catch (Exception ex) {
                 progress.Style = ProgressBarStyle.Blocks;
                 status.Text = "Не удалось завершить установку.";
+                service.Enabled = true;
                 install.Text = "Повторить";
                 MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
             } finally { install.Enabled = true; }
         };
     }
 
-    static void RunInstaller()
+    static void RunInstaller(bool installService)
     {
         // Read the bundled script from this executable without writing an executable script to TEMP.
         string command = @"
@@ -60,6 +67,7 @@ class Setup : Form
             $reader = [IO.StreamReader]::new($assembly.GetManifestResourceStream('install.ps1'))
             try { $script = [scriptblock]::Create($reader.ReadToEnd()) } finally { $reader.Dispose() }
             & $script -Desktop";
+        if (installService) command += " -InstallService";
 #if DEVELOP
         command += " -WindowsPreview";
 #endif
@@ -83,7 +91,7 @@ class Setup : Form
     static int Main(string[] args)
     {
         if (args.Length == 1 && args[0] == "/quiet") {
-            try { RunInstaller(); return 0; }
+            try { RunInstaller(false); return 0; }
             catch (Exception ex) { Console.Error.WriteLine(ex.Message); return 1; }
         }
         Application.EnableVisualStyles();

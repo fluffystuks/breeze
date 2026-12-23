@@ -1,4 +1,4 @@
-﻿param([switch]$Develop, [switch]$Desktop, [switch]$WindowsPreview)
+﻿param([switch]$Develop, [switch]$Desktop, [switch]$WindowsPreview, [switch]$InstallService)
 
 & {
 $ErrorActionPreference = "Stop"
@@ -8,6 +8,15 @@ $MihomoDir = Join-Path $env:LOCALAPPDATA "mihomo"
 $BinDir = Join-Path $MihomoDir "bin"
 $vpnExe = Join-Path $BinDir "vpn.exe"
 $coreExe = Join-Path $MihomoDir "mihomo.exe"
+$setupService = $InstallService -and !(Get-Service -Name mihomo-lite -ErrorAction SilentlyContinue)
+if ($setupService) {
+    if (Get-Process -Name mihomo,meowz -ErrorAction SilentlyContinue) {
+        throw 'Для установки службы сначала выключите VPN и повторите установку.'
+    }
+    if ($env:MIHOMO_DIR -and $env:MIHOMO_DIR -ne $MihomoDir) {
+        throw 'Служба поддерживает только стандартный профиль Windows.'
+    }
+}
 $cpu = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
 switch ($cpu) {
     "ARM64" {
@@ -106,9 +115,21 @@ public static extern bool MoveFileEx(string source, string destination, uint fla
             } catch { Write-Warning $_.Exception.Message }
         }
     }
-    if ($env:MIHOMO_INSTALL_MEOWZ -eq '1') {
+    $needMeowZ = $setupService -and (!(Test-Path -LiteralPath "$MihomoDir\meowz.exe") -or
+                                     !(Test-Path -LiteralPath "$MihomoDir\wintun.dll"))
+    if ($needMeowZ -or $env:MIHOMO_INSTALL_MEOWZ -eq '1') {
         & $vpnExe upgrade meowz
         if ($LASTEXITCODE -ne 0) { throw 'MeowZ installation failed' }
+    }
+    if ($setupService) {
+        & $vpnExe service install
+        if ($LASTEXITCODE -ne 0) { throw 'Не удалось установить службу VPN. Проверьте права администратора и подтвердите запрос UAC.' }
+    }
+    if ($InstallService) {
+        & $vpnExe service status
+        if ($LASTEXITCODE -ne 0 -or !(Get-Service -Name mihomo-lite -ErrorAction SilentlyContinue)) {
+            throw 'Не удалось подтвердить установку службы VPN.'
+        }
     }
 } finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force
