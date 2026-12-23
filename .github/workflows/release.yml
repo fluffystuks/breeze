@@ -76,9 +76,24 @@ jobs:
           path: dist/mihomo-lite-windows-setup.exe
           if-no-files-found: error
 
+  defender:
+    needs: [windows, setup]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mihomo-lite-windows-*.exe
+          merge-multiple: true
+          path: dist
+      - name: Scan Windows release files with Microsoft Defender
+        shell: powershell
+        run: ./windows/scan-release.ps1
+
   windows-preview:
     if: github.ref == 'refs/heads/develop'
-    needs: [windows, setup]
+    needs: [windows, setup, defender]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -138,7 +153,7 @@ jobs:
     permissions:
       contents: write
     name: Publish GitHub Release
-    needs: [build, windows, setup]
+    needs: [build, windows, setup, defender]
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     concurrency:

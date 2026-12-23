@@ -63,8 +63,7 @@ class Setup : Form
         string command = @"
             $ErrorActionPreference = 'Stop'
             [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-            $assembly = [Reflection.Assembly]::LoadFile($env:MIHOMO_SETUP_EXE)
-            $reader = [IO.StreamReader]::new($assembly.GetManifestResourceStream('install.ps1'))
+            $reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8)
             try { $script = [scriptblock]::Create($reader.ReadToEnd()) } finally { $reader.Dispose() }
             & $script -Desktop";
         if (installService) command += " -InstallService";
@@ -74,14 +73,18 @@ class Setup : Form
         var start = new ProcessStartInfo {
             FileName = System.IO.Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
             Arguments = "-NoProfile -NonInteractive -Command \"" + command + "\"",
-            UseShellExecute = false, CreateNoWindow = true,
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
             RedirectStandardError = true, StandardErrorEncoding = Encoding.UTF8
         };
-        start.EnvironmentVariables["MIHOMO_SETUP_EXE"] = Assembly.GetExecutingAssembly().Location;
+        // Read from the running assembly. LoadFile can reject downloaded installers.
+        using (var script = Assembly.GetExecutingAssembly().GetManifestResourceStream("install.ps1"))
         using (var child = Process.Start(start)) {
             // The tray can keep an inherited pipe open after PowerShell exits.
             // Drain errors concurrently, but never require EOF for success.
             var errors = child.StandardError.ReadToEndAsync();
+            using (var input = child.StandardInput.BaseStream) {
+                script.CopyTo(input);
+            }
             child.WaitForExit();
             if (child.ExitCode != 0) {
                 string error = errors.Wait(2000) ? errors.Result : null;

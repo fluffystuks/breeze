@@ -49,10 +49,20 @@ switch ($cpu) {
     default { throw "Unsupported architecture: $cpu" }
 }
 
+function Get-InstallerHash($path) {
+    try {
+        $digest = (Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash
+        if (!$digest) { throw 'Файл недоступен.' }
+        return $digest
+    } catch {
+        throw "Не удалось прочитать $path для проверки SHA-256. Проверьте журнал защиты Windows. $($_.Exception.Message)"
+    }
+}
+
 function Get-VerifiedFile($url, $path, $hash) {
     Write-Host "Скачиваю $([IO.Path]::GetFileName($url))..."
     Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -Uri $url -OutFile $path
-    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $hash) {
+    if ((Get-InstallerHash $path) -ne $hash) {
         throw "SHA-256 mismatch: $url"
     }
 }
@@ -96,7 +106,7 @@ public static extern bool MoveFileEx(string source, string destination, uint fla
     $restart = $false
     try {
         Copy-Item -LiteralPath "$tmp\vpn.exe" -Destination $stage
-        if ((Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ne $clientHash) {
+        if ((Get-InstallerHash $stage) -ne $clientHash) {
             throw 'Staged vpn.exe checksum mismatch'
         }
         $candidateVersion = & $stage version

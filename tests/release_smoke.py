@@ -73,10 +73,21 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPReq
     if develop:
         install.append("-Develop" if windows else "--develop")
     if windows:
+        # A blocked read must stop installation before replacing the client.
+        blocked = subprocess.run([
+            "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+            "function Get-FileHash { return $null }; "
+            "try { & $env:BREEZE_TEST_SCRIPT } catch { "
+            "if ($_.Exception.Message -like '*журнал защиты Windows*') { exit 42 }; throw }"
+        ], env={**os.environ, "BREEZE_TEST_SCRIPT": str(script)}, timeout=100)
+        assert blocked.returncode == 42 and not vpn.exists()
         # Exercise the GUI install path against this runner's local release mirror.
         run("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
             "windows/build-setup.ps1", "-Script", script)
         setup = asset.parent / "mihomo-lite-windows-setup.exe"
+        # Reproduce the Internet zone marker attached by Windows browsers.
+        with open(f"{setup}:Zone.Identifier", "wb") as zone:
+            zone.write(b"[ZoneTransfer]\r\nZoneId=3\r\n")
         # WinExe needs an explicit stderr handle for /quiet diagnostics.
         with (asset.parent / "setup-error.log").open("wb") as errors:
             try:
