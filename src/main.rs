@@ -192,7 +192,12 @@ fn main() {
         "service" => system::core_switch::windows_backend::cmd_service(&paths, &args[1..]),
         "uninstall" => cmd_uninstall(&paths),
         "completions" => cmd_completions(args.get(1).map(|s| s.as_str()).unwrap_or("")),
-        "version" | "-v" | "--version" => {
+        "-v" | "--version" => {
+            println!("Breeze v{VERSION}");
+            0
+        }
+        // Older updaters verify this exact string before replacing vpn.
+        "version" => {
             println!("mihomo-lite v{VERSION}");
             0
         }

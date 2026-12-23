@@ -47,7 +47,7 @@ pub(crate) fn control_mihomo(paths: &Paths, action: &str) -> Result<()> {
         return Err("Ядро изменилось. Повторите команду.".into());
     }
     if action == "start" && observed(paths)? == Some(Core::MeowZ) {
-        return Err("MeowZ уже запущен. Проверьте vpn core.".into());
+        return Err("Breeze Core уже запущен. Проверьте vpn core.".into());
     }
     control(action, Core::Mihomo)
 }

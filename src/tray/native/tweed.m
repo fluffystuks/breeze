@@ -71,7 +71,7 @@ static void label(NSAttributedString *s, CGFloat x, CGFloat y, CGFloat width) {
         NSAffineTransform *shift=[NSAffineTransform transform]; [shift translateXBy:-6 yBy:0]; [shift concat];
         drawLamp(33,on?0x7CAC65:err?0xB44E39:wait?0xCC9547:0x524E42);
         [NSGraphicsContext restoreGraphicsState];
-        label(line(@"mihomo-lite",brandFont(20),0xDEC59B,-.7),49,12,168);
+        label(line(@"Breeze",brandFont(20),0xDEC59B,-.7),49,12,168);
         label(line(title,tweedText(12),0xB6AA90,0),49,39,171);
         NSAttributedString *code=line(value,tweedStatus(),
             on?0x9ABA7A:err?0xD47C66:wait?0xDBB276:0xA19884,1);

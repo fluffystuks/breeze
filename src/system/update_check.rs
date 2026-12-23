@@ -98,7 +98,7 @@ pub fn fetch_remote_version(timeout_secs: u64) -> Option<String> {
         .build();
     let text = agent
         .get(&format!("https://github.com/{GITHUB_REPO}/releases/{RELEASE_CHANNEL}/VERSION"))
-        .set("User-Agent", "mihomo-lite")
+        .set("User-Agent", "Breeze")
         .call()
         .ok()?
         .into_string()
@@ -143,7 +143,7 @@ pub(super) fn show_update_hint(paths: &Paths) {
     let st = read_update_state(paths);
     if !st.latest_version.is_empty() && is_version_greater(&st.latest_version, VERSION) {
         println!(
-            "Доступно обновление mihomo-lite v{} (текущая v{}). Выполните: vpn upgrade client",
+            "Доступно обновление Breeze v{} (текущая v{}). Выполните: vpn upgrade client",
             st.latest_version, VERSION
         );
     }

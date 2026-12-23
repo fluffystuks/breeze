@@ -651,7 +651,7 @@ pub(super) fn show(tweed: bool) {
             SendMessageW(child, WM_SETFONT, face as usize, 1);
             child
         };
-        let brand = add(13, w!("STATIC"), "mihomo-lite", 0, 52, 6, 320, 26);
+        let brand = add(13, w!("STATIC"), "Breeze", 0, 52, 6, 320, 26);
         SendMessageW(brand, WM_SETFONT, BRAND.get() as usize, 1);
         add(14, w!("STATIC"), "", SS_OWNERDRAW, 52, 32, 338, 23);
         add(15, w!("STATIC"), "", 0, 401, 19, 43, 23);

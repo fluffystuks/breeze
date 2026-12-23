@@ -25,7 +25,7 @@ else
   expected=be9324ea079742cab85e63d561b60100065630639ac73c07c66d9e996f1b82cd
 fi
 [[ $(shasum -a 256 "$work/meowz" | cut -d ' ' -f1) == "$expected" ]] || {
-  echo "MeowZ: SHA-256 не совпадает" >&2
+  echo "Breeze Core: SHA-256 не совпадает" >&2
   exit 1
 }
 cat > "$work/meowz.plist" <<EOF
@@ -45,7 +45,7 @@ if [[ ${1:-} == --check ]]; then exit 0; fi
 require_stopped() {
   if /bin/launchctl print system/io.mihomo-lite.meowz >/dev/null 2>&1 ||
       /usr/bin/pgrep -x meowz >/dev/null; then
-    echo "Перед установкой остановите MeowZ" >&2
+    echo "Перед установкой остановите Breeze Core" >&2
     exit 1
   fi
 }

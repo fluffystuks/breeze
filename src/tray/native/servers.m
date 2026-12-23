@@ -90,7 +90,7 @@
 - (BOOL)isFlipped { return YES; }
 - (void)drawRect:(NSRect)dirty {
     drawLamp(28,self.on ? 0x7CAC65 : 0x766C57);
-    [line(@"mihomo-lite",brandFont(19),0xDEC59B,-.5) drawAtPoint:NSMakePoint(56,3)];
+    [line(@"Breeze",brandFont(19),0xDEC59B,-.5) drawAtPoint:NSMakePoint(56,3)];
     [line(self.on ? @"ON" : @"OFF",tweedStatus(),self.on ? 0xA6BC88 : 0xB6AA90,1)
         drawAtPoint:NSMakePoint(407,21)];
 }
@@ -287,7 +287,7 @@ static NSImage *probeIcon(void) {
         self.header=[[MLPickerHeader alloc] initWithFrame:NSMakeRect(0,608,460,56)];
         [win.contentView addSubview:self.header];
     } else {
-        [self label:@"mihomo-lite" frame:NSMakeRect(16,635,300,24)].font=[NSFont boldSystemFontOfSize:18];
+        [self label:@"Breeze" frame:NSMakeRect(16,635,300,24)].font=[NSFont boldSystemFontOfSize:18];
     }
     self.current=[self label:@"" frame:NSMakeRect(tweed ? 55 : 16,613,345,20)];
     self.search=tweed ? [[MLPickerSearch alloc] initWithFrame:NSMakeRect(17,566,426,36)]

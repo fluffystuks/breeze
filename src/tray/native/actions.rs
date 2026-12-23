@@ -269,9 +269,9 @@ fn upgrade(_paths: &Paths, reply: &Proxy) {
                         for line in BufReader::new(output).lines().map_while(Result::ok) {
                             let stage = match line.as_str() {
                                 "Проверяем клиент…" => "Проверяем клиент…",
-                                "Скачиваем MeowZ…" => "Скачиваем MeowZ…",
-                                "Проверяем MeowZ…" => "Проверяем MeowZ…",
-                                "Переподключаем MeowZ…" => "Переподключаем MeowZ…",
+                                "Скачиваем Breeze Core…" => "Скачиваем Breeze Core…",
+                                "Проверяем Breeze Core…" => "Проверяем Breeze Core…",
+                                "Переподключаем Breeze Core…" => "Переподключаем Breeze Core…",
                                 _ => continue,
                             };
                             let _ = events.send_event(UserEvent::Notice(stage, false));

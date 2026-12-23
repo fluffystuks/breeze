@@ -144,7 +144,7 @@ pub(crate) fn prepare_meowz_start(paths: &Paths, cached: bool) -> Result<fs::Fil
             if !paths.cfg_dir.join("meowz/config.yaml").is_file() {
                 return Err(error);
             }
-            eprintln!("Не удалось обновить подписку ({error}). Запускаю текущий профиль MeowZ.");
+            eprintln!("Не удалось обновить подписку ({error}). Запускаю текущий профиль Breeze Core.");
         }
     }
     Ok(lock)
@@ -401,7 +401,7 @@ rules:
         if let Err(reason) = crate::system::core_switch::preview(
             paths, &cfg_yaml, (!is_clash).then_some(raw_body.as_str()), remaining(),
         ) {
-            eprintln!("Не удалось подготовить профиль MeowZ ({reason}). Обновляется только mihomo.");
+            eprintln!("Не удалось подготовить профиль Breeze Core ({reason}). Обновляется только mihomo.");
         }
     }
 
@@ -432,7 +432,7 @@ rules:
             new_preset.filter(|p| *p != get_preset(paths)),
         )?;
         if let Some(path) = cache { let _ = fs::remove_file(path); }
-        println!("Профиль MeowZ обновлён");
+        println!("Профиль Breeze Core обновлён");
         return Ok(());
     }
     if !is_clash {

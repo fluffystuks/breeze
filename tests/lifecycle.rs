@@ -38,7 +38,7 @@ fn offline_start_and_service_failures() {
         stub("pgrep", r#"[ "$1" = -x ] && [ "$2" = meowz ]"#);
         let blocked = run(&["on"]);
         assert!(!blocked.status.success());
-        assert!(String::from_utf8_lossy(&blocked.stderr).contains("MeowZ уже запущен"));
+        assert!(String::from_utf8_lossy(&blocked.stderr).contains("Breeze Core уже запущен"));
         assert!(!dir.join("calls").exists());
         stub("pgrep", "exit 1");
     }
@@ -57,7 +57,7 @@ fn offline_start_and_service_failures() {
         #[cfg(target_os = "macos")]
         if mode == "on" && std::path::Path::new("/Library/LaunchDaemons/io.mihomo-lite.meowz.plist").exists() {
             assert!(!result.status.success());
-            assert!(String::from_utf8_lossy(&result.stderr).contains("Сначала отключите автозапуск MeowZ"));
+            assert!(String::from_utf8_lossy(&result.stderr).contains("Сначала отключите автозапуск Breeze Core"));
             continue;
         }
         assert!(result.status.success(), "{mode}: {:?}", result.stderr);

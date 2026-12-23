@@ -1,6 +1,6 @@
 # Installed by mihomo-lite
 [Unit]
-Description=MeowZ for mihomo-lite
+Description=Breeze Core
 After=network-online.target
 Wants=network-online.target
 Conflicts=mihomo.service

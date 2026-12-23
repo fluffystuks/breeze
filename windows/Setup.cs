@@ -6,8 +6,8 @@ using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
-[assembly: AssemblyTitle("Установка mihomo-lite")]
-[assembly: AssemblyProduct("mihomo-lite")]
+[assembly: AssemblyTitle("Установка Breeze")]
+[assembly: AssemblyProduct("Breeze")]
 
 class Setup : Form
 {
@@ -21,15 +21,15 @@ class Setup : Form
 
     Setup()
     {
-        Text = "Установка mihomo-lite";
+        Text = "Установка Breeze";
         Font = SystemFonts.MessageBoxFont;
         AutoScaleMode = AutoScaleMode.Font;
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         ClientSize = new Size(468, 254);
-        status.Text = "Клиент и ядро будут загружены из интернета. После установки mihomo-lite появится в системном трее.";
-        Controls.Add(new Label { Left = 22, Top = 18, AutoSize = true, Text = "mihomo-lite",
+        status.Text = "Клиент и ядро будут загружены из интернета. После установки Breeze появится в системном трее.";
+        Controls.Add(new Label { Left = 22, Top = 18, AutoSize = true, Text = "Breeze",
                                  Font = new Font(Font.FontFamily, 18, FontStyle.Bold) });
         Controls.AddRange(new Control[] { status, progress, service, install });
         AcceptButton = install;
@@ -45,7 +45,7 @@ class Setup : Form
                 await Task.Run(() => RunInstaller(installService));
                 progress.Style = ProgressBarStyle.Blocks;
                 progress.Value = 100;
-                status.Text = "Готово! Ищите значок mihomo-lite рядом с часами или в списке скрытых значков.";
+                status.Text = "Готово! Ищите значок Breeze рядом с часами или в списке скрытых значков.";
                 install.Text = "Закрыть";
             } catch (Exception ex) {
                 progress.Style = ProgressBarStyle.Blocks;

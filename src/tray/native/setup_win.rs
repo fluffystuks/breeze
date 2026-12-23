@@ -176,7 +176,7 @@ pub(super) fn show(tweed: bool, index: usize) {
         let hwnd = CreateWindowExW(
             0,
             class.lpszClassName,
-            w!("mihomo-lite"),
+            w!("Breeze"),
             style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -266,7 +266,7 @@ pub(super) fn show(tweed: bool, index: usize) {
         };
         let label = |id, text: &str, y, flags| add(id, w!("STATIC"), text, flags, 26, y, 384, 44);
         let heading = if tweed {
-            label(8, "mihomo-lite    ·    Настройка VPN", 22, 0)
+            label(8, "Breeze    ·    Настройка VPN", 22, 0)
         } else {
             label(8, "Добро пожаловать", 22, 1)
         };

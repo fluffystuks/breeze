@@ -94,7 +94,7 @@ static MLSetup *welcome;
 - (void)build:(NSArray *)data index:(size_t)index {
     NSWindow *win=self.window;
     win.delegate=self;
-    win.title=@"mihomo-lite";
+    win.title=@"Breeze";
     win.releasedWhenClosed=NO;
     if(self.tweed) {
         win.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
@@ -104,7 +104,7 @@ static MLSetup *welcome;
     }
     NSTextField *heading=[self label:@"Добро пожаловать" top:22 size:23];
     if(self.tweed) {
-        heading.stringValue=@"mihomo-lite";
+        heading.stringValue=@"Breeze";
         heading.textColor=color(0xDEC59B);
         [self label:@"Настройка VPN" top:46 size:13];
     } else heading.alignment=NSTextAlignmentCenter;

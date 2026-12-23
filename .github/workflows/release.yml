@@ -120,7 +120,7 @@ jobs:
           body: |
             [Установщик Windows (x64 и ARM64)](https://github.com/${{ github.repository }}/releases/download/develop-windows/mihomo-lite-windows-setup.exe)
 
-            Запустите EXE и нажмите «Установить». Архивы MeowZ клиент загрузит сам при выборе этого ядра.
+            Запустите EXE и нажмите «Установить». Архивы Breeze Core клиент загрузит сам при выборе этого ядра.
 
             Windows develop build from ${{ github.sha }}
           target_commitish: ${{ github.sha }}

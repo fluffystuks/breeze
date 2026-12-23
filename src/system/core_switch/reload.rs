@@ -15,7 +15,7 @@ use std::time::Duration;
 pub(crate) fn check_provider_session(paths: &Paths, preset: &str) -> Result<()> {
     if !tun_enabled(paths, preset) {
         return Err(format!(
-            "Пресет {preset} недоступен для MeowZ. Выполните vpn core mihomo, затем vpn preset {preset}"
+            "Пресет {preset} недоступен для Breeze Core. Выполните vpn core mihomo, затем vpn preset {preset}"
         ));
     }
     #[cfg(target_os = "macos")]
@@ -55,7 +55,7 @@ pub(crate) fn update_profile(
     let config = std::path::absolute(home.join("config.yaml")).map_err(|e| e.to_string())?;
     if service.running()? != Some(Core::MeowZ) {
         return Err(
-            "Для проверки выбора серверов при обновлении запустите управляемый MeowZ".into(),
+            "Для проверки выбора серверов при обновлении запустите управляемый Breeze Core".into(),
         );
     }
     let (staged, candidate) = prepare(paths, candidate, &Core::MeowZ.binary(paths), raw, timeout)?;
@@ -108,7 +108,7 @@ pub(super) fn install_profile(
     let rules = staged.0.join("rule-sets");
     let target = home.join("rule-sets");
     if home.is_symlink() || target.is_symlink() || rules.is_symlink() {
-        return Err("Недопустимая ссылка на каталог MeowZ".into());
+        return Err("Недопустимая ссылка на каталог Breeze Core".into());
     }
     let mut prepared = vec![(home.join("config.yaml"), staged.0.join("config.yaml"))];
     if staged.0.join("sub.txt").is_file() {
@@ -150,7 +150,7 @@ pub(super) fn install_profile(
         use serde_yaml_ng::Value;
         let groups_in = |file: &Path| -> Result<Value> {
             let yaml = fs::read_to_string(file).map_err(|e| e.to_string())?;
-            serde_yaml_ng::from_str(&yaml).map_err(|_| "Некорректный профиль MeowZ".into())
+            serde_yaml_ng::from_str(&yaml).map_err(|_| "Некорректный профиль Breeze Core".into())
         };
         let before = groups_in(&home.join("config.yaml"))?;
         let after = groups_in(&staged.0.join("config.yaml"))?;
@@ -173,7 +173,7 @@ pub(super) fn install_profile(
         Err(CommitError::Incomplete(cause)) => Err(cause),
         Err(CommitError::Unchanged(cause)) => {
             super::start_checked(service, Core::MeowZ, &original)
-                .map_err(|e| format!("{cause}. Не удалось вернуть MeowZ: {e}"))?;
+                .map_err(|e| format!("{cause}. Не удалось вернуть Breeze Core: {e}"))?;
             Err(format!("{cause}. Прежний профиль восстановлен"))
         }
     }
@@ -184,7 +184,7 @@ fn migrate_dashboard(active: &str) -> Result<Option<String>> {
         return Ok(None);
     }
     let mut cfg: serde_yaml_ng::Value = serde_yaml_ng::from_str(active)
-        .map_err(|_| "Некорректный профиль MeowZ".to_string())?;
+        .map_err(|_| "Некорректный профиль Breeze Core".to_string())?;
     if cfg["external-ui"] != "ui" {
         return Ok(None);
     }
@@ -215,14 +215,14 @@ pub(super) fn profile_update(
     candidate: &meowz::AdaptedProfile,
     subscription: Option<(&Path, &str)>,
 ) -> Result<Update> {
-    let after = candidate.document.as_mapping().ok_or("Некорректный профиль MeowZ")?;
+    let after = candidate.document.as_mapping().ok_or("Некорректный профиль Breeze Core")?;
     let new_rules = after
         .get("rules")
         .filter(|rules| rules.is_sequence())
-        .ok_or("В профиле MeowZ отсутствует список rules")?;
+        .ok_or("В профиле Breeze Core отсутствует список rules")?;
     if active != candidate.yaml {
         let mut before = serde_yaml_ng::from_str::<serde_yaml_ng::Mapping>(active)
-            .map_err(|_| "Некорректный профиль MeowZ")?;
+            .map_err(|_| "Некорректный профиль Breeze Core")?;
         let old_rules = before.remove("rules");
         // Only the candidate still has its rules key. Compare all other fields by name.
         if before.len() + 1 != after.len()

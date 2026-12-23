@@ -57,11 +57,11 @@ function Get-VerifiedFile($url, $path, $hash) {
     }
 }
 
-$base = "https://github.com/fluffystuks/mihomo-lite/releases/latest/download"
+$base = "https://github.com/fluffystuks/breeze/releases/latest/download"
 if ($WindowsPreview) {
-    $base = "https://github.com/fluffystuks/mihomo-lite/releases/download/develop-windows"
+    $base = "https://github.com/fluffystuks/breeze/releases/download/develop-windows"
 } elseif ($Develop) {
-    $base = "https://github.com/fluffystuks/mihomo-lite/releases/download/develop"
+    $base = "https://github.com/fluffystuks/breeze/releases/download/develop"
 }
 $asset = "mihomo-lite-windows-$arch.exe"
 $tmp = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
@@ -191,15 +191,19 @@ if ($PROFILE -and (!(Test-Path $PROFILE) -or !(Select-String -Path $PROFILE -Pat
 }
 if ($Desktop) {
     $launcher = Join-Path $MihomoDir 'vpn-launcher.exe'
-    if (!(Test-Path -LiteralPath $launcher)) { throw 'Не удалось установить лаунчер mihomo-lite.' }
-    $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'mihomo-lite.lnk'
+    if (!(Test-Path -LiteralPath $launcher)) { throw 'Не удалось установить лаунчер Breeze.' }
+    $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'Breeze.lnk'
     $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
     $shortcut.TargetPath = $launcher
     $shortcut.Arguments = 'tray "' + $vpnExe + '"'
     $shortcut.WorkingDirectory = $MihomoDir
     $shortcut.Save()
+    $legacyLink = Join-Path ([Environment]::GetFolderPath('Programs')) 'mihomo-lite.lnk'
+    if ((Test-Path -LiteralPath $legacyLink) -and ((New-Object -ComObject WScript.Shell).CreateShortcut($legacyLink).TargetPath -eq $launcher)) {
+        Remove-Item -LiteralPath $legacyLink
+    }
     if (!$restart -or $LASTEXITCODE -ne 0) { & $vpnExe tray on }
-    if ($LASTEXITCODE -ne 0) { throw 'Не удалось запустить трей. Откройте mihomo-lite через меню «Пуск».' }
+    if ($LASTEXITCODE -ne 0) { throw 'Не удалось запустить трей. Откройте Breeze через меню «Пуск».' }
     return
 }
 Write-Host "Installed $vpnExe. Запустите vpn tray on. При первом запуске настройте подписку в окне приложения."

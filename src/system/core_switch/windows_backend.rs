@@ -201,7 +201,7 @@ pub(in crate::system) fn check_architecture() -> Result<()> {
         || std::env::var("PROCESSOR_ARCHITECTURE")
             .is_ok_and(|arch| !arch.eq_ignore_ascii_case(native))
     {
-        return Err("Для MeowZ нужен клиент под архитектуру Windows".into());
+        return Err("Для Breeze Core нужен клиент под архитектуру Windows".into());
     }
     Ok(())
 }
@@ -229,7 +229,7 @@ pub(in crate::system) fn unpack_release(paths: &Paths, data: &[u8], hash: &str) 
     .status()
     .map_err(|e| e.to_string())?;
     if !status.success() {
-        return Err("Ошибка распаковки MeowZ".into());
+        return Err("Ошибка распаковки Breeze Core".into());
     }
     let source = unpack;
     let binary = source.join("meowz.exe");
@@ -253,7 +253,7 @@ pub(in crate::system) fn apply_release(paths: &Paths, data: &[u8], hash: &str) -
     let protected = service::installed(paths)?;
     let dll_hash = service::hash(&source.join("wintun.dll"))?;
     if PlatformService(paths).running()? == Some(Core::MeowZ) {
-        return Err("MeowZ уже запущен".into());
+        return Err("Breeze Core уже запущен".into());
     }
     let files = RELEASE_FILES
         .into_iter()
@@ -272,14 +272,14 @@ pub(in crate::system) fn apply_release(paths: &Paths, data: &[u8], hash: &str) -
 pub(in crate::system) fn install_meowz_locked(paths: &Paths) -> Result<()> {
     check_core_update(paths)?;
     check_architecture()?;
-    println!("Скачиваю MeowZ и Wintun из релиза mihomo-lite…");
+    println!("Скачиваю Breeze Core и Wintun из релиза Breeze…");
     let (data, hash) = crate::system::upgrade::meowz::desktop_archive()?;
     let work = unpack_release(paths, &data, hash)?;
     let source = work.0.join("unpacked");
     let mut service = PlatformService(paths);
     let live = service.running()? == Some(Core::MeowZ);
     if live && managed(paths)? != Core::MeowZ {
-        return Err("Запущен неуправляемый MeowZ".into());
+        return Err("Запущен неуправляемый Breeze Core".into());
     }
     let files = RELEASE_FILES
         .into_iter()
@@ -290,14 +290,14 @@ pub(in crate::system) fn install_meowz_locked(paths: &Paths) -> Result<()> {
     } else {
         crate::config::commit_files(work, files)?;
     }
-    println!("Установлены MeowZ и Wintun из релиза mihomo-lite");
+    println!("Установлены Breeze Core и Wintun из релиза Breeze");
     Ok(())
 }
 
 pub(crate) fn check_trial(paths: &Paths) -> Result<()> {
     check_architecture()?;
     if !tun_enabled(paths, &get_preset(paths)) {
-        return Err(format!("Пресеты для экспериментального запуска MeowZ: {MEOWZ_PRESETS}."));
+        return Err(format!("Пресеты для экспериментального запуска Breeze Core: {MEOWZ_PRESETS}."));
     }
     for path in [Core::MeowZ.binary(paths), paths.cfg_dir.join("wintun.dll")] {
         check_native_pe(&path)?;
@@ -310,7 +310,7 @@ pub(crate) fn check_trial(paths: &Paths) -> Result<()> {
     .map_err(|e| e.to_string())?;
     match status.code() {
         Some(0) => Ok(()),
-        Some(3) => Err("Для ручного запуска требуется удалить SCM-службу MeowZ".into()),
+        Some(3) => Err("Для ручного запуска требуется удалить SCM-службу Breeze Core".into()),
         _ => Err("Не удалось проверить автозапуск и службы Windows".into()),
     }
 }

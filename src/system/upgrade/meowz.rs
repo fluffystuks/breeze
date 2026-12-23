@@ -11,7 +11,7 @@ use std::{fs, io::Read, path::Path, process::Command, time::Duration};
 
 pub(in crate::system) fn artifact(source: &str, sha: &str) -> Result<Vec<u8>, String> {
     if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("Нужен SHA-256 бинарника MeowZ".into());
+        return Err("Нужен SHA-256 бинарника Breeze Core".into());
     }
     let mut bytes = Vec::new();
     if source.starts_with("https://") {
@@ -26,7 +26,7 @@ pub(in crate::system) fn artifact(source: &str, sha: &str) -> Result<Vec<u8>, St
             .read_to_end(&mut bytes)
             .map_err(|e| e.to_string())?;
         if bytes.len() > 256 * 1024 * 1024 {
-            return Err("Размер загрузки MeowZ превысил 256 МиБ".into());
+            return Err("Размер загрузки Breeze Core превысил 256 МиБ".into());
         }
     } else {
         bytes = fs::read(source).map_err(|e| e.to_string())?;
@@ -45,7 +45,7 @@ pub(in crate::system) fn desktop_archive() -> Result<(Vec<u8>, &'static str), St
         option_env!("MEOWZ_ARCHIVE_SHA256"),
         BINARY_HASH,
     ) else {
-        return Err("Для этой сборки клиента не задан пакет MeowZ. Используйте vpn upgrade meowz <файл> <SHA256>".into());
+        return Err("Для этой сборки клиента не задан пакет Breeze Core. Используйте vpn upgrade breeze <файл> <SHA256>".into());
     };
     let file = if tag == "meowz-packages" {
         format!("{archive}.zip")
@@ -56,9 +56,9 @@ pub(in crate::system) fn desktop_archive() -> Result<(Vec<u8>, &'static str), St
         "https://github.com/{}/releases/download/{tag}/{file}",
         crate::paths::GITHUB_REPO
     );
-    println!("Скачиваем MeowZ…");
+    println!("Скачиваем Breeze Core…");
     let bytes = artifact(&url, archive)?;
-    println!("Проверяем MeowZ…");
+    println!("Проверяем Breeze Core…");
     Ok((bytes, binary))
 }
 
@@ -120,7 +120,7 @@ fn desktop(paths: &Paths, next_start: bool) -> Result<(), String> {
         .output()
         .map_err(|e| e.to_string())?;
     if !result.status.success() {
-        return Err("Ошибка распаковки MeowZ".into());
+        return Err("Ошибка распаковки Breeze Core".into());
     }
     super::verify_sha256(&result.stdout, hash)?;
     install_bytes(paths, &result.stdout, hash, true, next_start)
@@ -156,7 +156,7 @@ pub(super) fn official(paths: &Paths) -> Result<(), String> {
             "aarch64-unknown-linux-musl",
             "1716002747b161886ee29e4ed3fbc9ccca715a43ccc47f44632812ebf37afd5f",
         ),
-        _ => return Err("Нет сборки MeowZ для этой платформы".into()),
+        _ => return Err("Нет сборки Breeze Core для этой платформы".into()),
     };
     check_home(paths)?;
     let folder = format!("meowz-v1.4.1-{target}");
@@ -173,7 +173,7 @@ pub(super) fn official(paths: &Paths) -> Result<(), String> {
         .output()
         .map_err(|e| e.to_string())?;
     if !result.status.success() || result.stdout.is_empty() {
-        return Err("Ошибка распаковки MeowZ".into());
+        return Err("Ошибка распаковки Breeze Core".into());
     }
     let digest = ring::digest::digest(&ring::digest::SHA256, &result.stdout);
     let hash: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
@@ -204,7 +204,7 @@ fn install_bytes(paths: &Paths, bytes: &[u8], sha: &str, official: bool, _next_s
     let _lock = if official { None } else { Some(update_lock(paths)?) };
     let live = core_switch::observed(paths)? == Some(Core::MeowZ);
     if live && !(official && cfg!(target_os = "macos") && core_switch::managed(paths)? == Core::MeowZ) {
-        return Err("Сначала остановите MeowZ через vpn off".into());
+        return Err("Сначала остановите Breeze Core через vpn off".into());
     }
     let dir = PrivateDir::new(&paths.cfg_dir).map_err(|e| e.to_string())?;
     let binary = std::path::absolute(
@@ -239,7 +239,7 @@ fn install_bytes(paths: &Paths, bytes: &[u8], sha: &str, official: bool, _next_s
         String::from_utf8_lossy(&version.stderr)
     );
     if !version.status.success() || !text.to_lowercase().contains("meowz") {
-        return Err("Бинарник не подтвердил версию MeowZ".into());
+        return Err("Бинарник не подтвердил версию Breeze Core".into());
     }
     if core_switch::managed(paths)? == Core::MeowZ {
         core_switch::validate(
@@ -296,7 +296,7 @@ end run"#, script]);
     if status.success() {
         Ok(())
     } else {
-        Err("Ошибка установки службы MeowZ".into())
+        Err("Ошибка установки службы Breeze Core".into())
     }
 }
 
@@ -335,7 +335,7 @@ mv -fT "$stage/meowz" /usr/local/bin/meowz
     if status.success() {
         Ok(())
     } else {
-        Err("Ошибка установки MeowZ для systemd".into())
+        Err("Ошибка установки Breeze Core для systemd".into())
     }
 }
 
@@ -354,7 +354,7 @@ fn remember(paths: &Paths, hash: &str) -> Result<(), String> {
         let work = PrivateDir::new(&paths.cfg_dir).map_err(|e| e.to_string())?;
         let tmp = work.0.join("sha");
         fs::write(&tmp, hash).and_then(|_| fs::rename(tmp, paths.cfg_dir.join("meowz-release.sha256")))
-            .map_err(|e| format!("Не удалось сохранить SHA-256 MeowZ: {e}"))?;
+            .map_err(|e| format!("Не удалось сохранить SHA-256 Breeze Core: {e}"))?;
     }
     Ok(())
 }
@@ -384,7 +384,7 @@ pub(super) fn sync(paths: &Paths, previous: &str) -> Result<(), String> {
     if recognized(&actual, previous, &known) {
         remember(paths, &actual)?;
     } else {
-        let prompt = "Установлена неизвестная сборка MeowZ. Заменить её официальной? Работающий MeowZ перейдёт на новую версию при следующем запуске.";
+        let prompt = "Установлена неизвестная сборка Breeze Core. Заменить её официальной? Работающий Breeze Core перейдёт на новую версию при следующем запуске.";
         let accepted = if std::env::var("MIHOMO_TRAY_UPGRADE").as_deref() == Ok("1") {
             crate::tray::kernel_dialog(prompt, true)?
         } else if std::io::stdin().is_terminal() {
@@ -394,7 +394,7 @@ pub(super) fn sync(paths: &Paths, previous: &str) -> Result<(), String> {
             matches!(answer.trim(), "y" | "Y" | "да" | "Да")
         } else { false };
         if !accepted {
-            println!("Сохранена текущая сборка MeowZ");
+            println!("Сохранена текущая сборка Breeze Core");
             return Ok(());
         }
     }
@@ -414,7 +414,7 @@ fn install_or_defer(paths: &Paths, _actual: &str, target: &str) -> Result<bool, 
         let (archive, _) = desktop_archive()?;
         if running {
             if core_switch::managed(paths)? != Core::MeowZ {
-                return Err("Запущен неуправляемый MeowZ".into());
+                return Err("Запущен неуправляемый Breeze Core".into());
             }
             core_switch::windows_backend::unpack_release(paths, &archive, target)?;
             pending::save(paths, _actual, target, &archive)?;
@@ -424,7 +424,7 @@ fn install_or_defer(paths: &Paths, _actual: &str, target: &str) -> Result<bool, 
         }
     }
     if running {
-        println!("Проверенный MeowZ будет использован при следующем запуске");
+        println!("Проверенный Breeze Core будет использован при следующем запуске");
     }
     Ok(!running)
 }
@@ -432,8 +432,8 @@ fn install_or_defer(paths: &Paths, _actual: &str, target: &str) -> Result<bool, 
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn checked_install(paths: &Paths) -> Result<bool, String> {
     let _lock = update_lock(paths)?;
-    let target = BINARY_HASH.ok_or("Нет сборки MeowZ")?;
-    let actual = installed_hash(&Core::MeowZ.binary(paths))?.ok_or("MeowZ не установлен")?;
+    let target = BINARY_HASH.ok_or("Нет сборки Breeze Core")?;
+    let actual = installed_hash(&Core::MeowZ.binary(paths))?.ok_or("Breeze Core не установлен")?;
     if actual.eq_ignore_ascii_case(target) {
         return Ok(true);
     }
@@ -443,7 +443,7 @@ pub(crate) fn checked_install(paths: &Paths) -> Result<bool, String> {
 #[cfg(windows)]
 pub(crate) fn apply_pending_locked(paths: &Paths) {
     if let Err(e) = pending::apply(paths) {
-        eprintln!("Не удалось применить обновление MeowZ: {e}. Пробую запустить установленную версию.");
+        eprintln!("Не удалось применить обновление Breeze Core: {e}. Пробую запустить установленную версию.");
     }
 }
 

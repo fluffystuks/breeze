@@ -10,6 +10,13 @@ pub enum Core {
 }
 
 impl Core {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Mihomo => "mihomo",
+            Self::MeowZ => "Breeze Core",
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Mihomo => "mihomo",
@@ -59,7 +66,7 @@ impl Core {
         if self == Self::MeowZ && !cfg!(any(unix, all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "MeowZ доступен на Linux, macOS и Windows amd64/ARM64",
+                "Breeze Core доступен на Linux, macOS и Windows amd64/ARM64",
             ));
         }
         write_utf8_file(&paths.core_txt(), &format!("{}\n", self.name()))
@@ -77,11 +84,12 @@ pub fn cmd_core(paths: &Paths, args: &[String]) -> i32 {
         },
         _ => {
             let parsed = match args {
+                [name] if name == "breeze" => Some(Core::MeowZ),
                 [name] => Core::parse(name),
                 _ => None,
             };
             let Some(core) = parsed else {
-                eprintln!("Использование: vpn core [mihomo|meowz]");
+                eprintln!("Использование: vpn core [mihomo|breeze]");
                 return 1;
             };
             let result = crate::system::core_switch::select(paths, core);
@@ -99,21 +107,21 @@ pub fn cmd_core(paths: &Paths, args: &[String]) -> i32 {
             return 1;
         }
     };
-    println!("Ядро клиента: {}", managed.name());
-    println!("Предпочтение: {}", choice.name());
+    println!("Ядро клиента: {}", managed.display_name());
+    println!("Предпочтение: {}", choice.display_name());
     match crate::system::core_switch::observed(paths) {
         Ok(Some(core)) => println!("Обнаружен процесс: {}", core.name()),
         Ok(None) => println!("Процессы ядер не обнаружены."),
         Err(e) => eprintln!("Не удалось определить процесс ({e})."),
     }
     if choice == Core::MeowZ && managed != choice {
-        println!("Сохранено предпочтение MeowZ. Команда vpn on сейчас запускает mihomo.");
+        println!("Сохранено предпочтение Breeze Core. Команда vpn on сейчас запускает mihomo.");
         if !paths.config_yaml().is_file() {
-            println!("Создайте профиль через vpn add или vpn update и повторите vpn core meowz.");
+            println!("Создайте профиль через vpn add или vpn update и повторите vpn core breeze.");
         } else if !choice.binary(paths).is_file() {
-            println!("Установите MeowZ через vpn upgrade meowz и повторите vpn core meowz.");
+            println!("Установите Breeze Core через vpn upgrade breeze и повторите vpn core breeze.");
         } else {
-            println!("Чтобы проверить текущий профиль и применить выбор, выполните vpn core meowz.");
+            println!("Чтобы проверить текущий профиль и применить выбор, выполните vpn core breeze.");
         }
     }
     0

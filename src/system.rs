@@ -49,14 +49,15 @@ use crate::paths::Paths;
 
 pub fn show_help() {
     println!(
-        r#"Использование: vpn <команда>
+        r#"Breeze
+Использование: vpn <команда>
 
 Основные команды:
   on [--no-update]            Обновить подписку и запустить VPN (mihomo TUN)
   off                         Остановить VPN
   restart                     Перезапустить VPN (сброс памяти)
   status [--ping]             Статус и память. --ping измеряет задержку активного узла
-  core [mihomo|meowz]         Показать или выбрать ядро (MeowZ экспериментально на Linux, macOS и Windows amd64/ARM64 с smart-ru-lite, на macOS и Windows также smart-ru, custom и provider)
+  core [mihomo|breeze]         Показать или выбрать ядро (Breeze Core экспериментально на Linux, macOS и Windows amd64/ARM64 с smart-ru-lite, на macOS и Windows также smart-ru, custom и provider)
   add <URL>                   Добавить или заменить HTTPS-ссылку подписки
   update                      Обновить подписку и перезагрузить конфиг
   ui                          Открыть веб-панель (с автоподстановкой токена)
@@ -84,12 +85,12 @@ pub fn show_help() {
   update-check [on|off|status]         Автопроверка обновлений клиента при запуске VPN или трея
   tray mode [native|tweed]             Интерфейс трея (macOS, Windows)
   tray [on|off|status|autostart]       Иконка в системном трее / Menu Bar
-  upgrade [client|core]                Обновить клиент (включая установленный MeowZ на macOS и Windows) или ядро
-  upgrade meowz                        Установить MeowZ из релиза клиента (Linux: официальный)
-  upgrade meowz <файл|HTTPS-URL> <SHA256>  Установить или заменить MeowZ
+  upgrade [client|core]                Обновить клиент (включая установленный Breeze Core на macOS и Windows) или ядро
+  upgrade breeze                        Установить Breeze Core из релиза клиента (Linux: официальный)
+  upgrade breeze <файл|HTTPS-URL> <SHA256>  Установить или заменить Breeze Core
   uninstall                            Удалить задачи, конфиги и автозапуск
   completions <zsh|bash|powershell>    Вывести скрипт автодополнения
-  version                              Показать версию клиента
+  --version                            Показать версию клиента
   help                                 Показать эту справку"#,
         max_hours = autoupdate::MAX_HOURS
     );
@@ -214,7 +215,7 @@ fn brew_plist(bin: &std::path::Path) -> Option<crate::paths::PrivateDir> {
 #[cfg(target_os = "macos")]
 fn mac_can_start_mihomo() -> Result<(), String> {
     if is_core_running(Core::MeowZ) {
-        return Err("MeowZ уже запущен. Остановите его перед запуском mihomo.".into());
+        return Err("Breeze Core уже запущен. Остановите его перед запуском mihomo.".into());
     }
     Ok(())
 }
@@ -345,14 +346,14 @@ pub fn cmd_on(paths: &Paths, no_update: bool) -> i32 {
 pub(crate) fn start_with_feedback(paths: &Paths, no_update: bool) -> Result<bool, LifecycleError> {
     #[cfg(unix)]
     if let Some(result) = unix_lifecycle(
-        paths, || core_switch::start_meowz(paths, false, no_update), "VPN включён (MeowZ)",
+        paths, || core_switch::start_meowz(paths, false, no_update), "VPN включён (Breeze Core)",
     ) {
         return result;
     }
 
     #[cfg(target_os = "linux")]
     if is_core_running(Core::MeowZ) {
-        return Err(LifecycleError::Other("MeowZ уже запущен. Проверьте vpn core.".into()));
+        return Err(LifecycleError::Other("Breeze Core уже запущен. Проверьте vpn core.".into()));
     }
     #[cfg(windows)]
     if managed_core_running(paths)? {
@@ -451,7 +452,7 @@ pub fn cmd_restart(paths: &Paths) -> i32 {
     if let Some(result) = unix_lifecycle(
         paths,
         || core_switch::start_meowz(paths, true, true).map(|_| ()),
-        "VPN перезапущен (MeowZ)",
+        "VPN перезапущен (Breeze Core)",
     ) {
         if result.is_ok() {
             update_check::check_on_start(paths);
@@ -485,7 +486,7 @@ pub fn cmd_autostart(paths: &Paths, arg: &str) -> i32 {
             Err(e) => { eprintln!("{e}"); return 1; }
         }
         if sub == "on" && core_switch::meowz_autostart() {
-            eprintln!("Сначала отключите автозапуск MeowZ");
+            eprintln!("Сначала отключите автозапуск Breeze Core");
             return 1;
         }
         if paths.mihomo_bin == std::path::Path::new(crate::paths::MAC_CORE) {
@@ -630,7 +631,7 @@ pub fn cmd_uninstall(paths: &Paths) -> i32 {
     }
 
     print!(
-        "Удалить mihomo-lite (автозапуск и конфиги в {})? [y/N]: ",
+        "Удалить Breeze (автозапуск и конфиги в {})? [y/N]: ",
         paths.cfg_dir.display()
     );
     let _ = io::stdout().flush();
@@ -714,11 +715,13 @@ pub fn cmd_uninstall(paths: &Paths) -> i32 {
                 if (Test-Path -LiteralPath $dir) {
                     Remove-Item -LiteralPath $dir -Recurse -Force
                 }
-                $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'mihomo-lite.lnk'
-                if (Test-Path -LiteralPath $link) {
-                    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
-                    if ($shortcut.TargetPath -eq (Join-Path $dir 'vpn-launcher.exe')) {
-                        Remove-Item -LiteralPath $link -Force
+                foreach ($filename in 'Breeze.lnk', 'mihomo-lite.lnk') {
+                    $link = Join-Path ([Environment]::GetFolderPath('Programs')) $filename
+                    if (Test-Path -LiteralPath $link) {
+                        $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
+                        if ($shortcut.TargetPath -eq (Join-Path $dir 'vpn-launcher.exe')) {
+                            Remove-Item -LiteralPath $link -Force
+                        }
                     }
                 }
                 $bin = Join-Path $dir 'bin'
@@ -730,9 +733,9 @@ pub fn cmd_uninstall(paths: &Paths) -> i32 {
                         [Environment]::SetEnvironmentVariable('Path', ($remaining -join ';'), 'User')
                     }
                 }
-                Write-Host 'mihomo-lite удалён.'
+                Write-Host 'Breeze удалён.'
             } catch {
-                Write-Error "Не удалось удалить mihomo-lite: $_"
+                Write-Error "Не удалось удалить Breeze: $_"
                 exit 1
             }
         "#;
@@ -743,10 +746,10 @@ pub fn cmd_uninstall(paths: &Paths) -> i32 {
             .env("MIHOMO_UNINSTALL_PID", std::process::id().to_string())
             .spawn()
         {
-            eprintln!("Не удалось запустить удаление mihomo-lite: {e}");
+            eprintln!("Не удалось запустить удаление Breeze: {e}");
             return 1;
         }
-        println!("Удаление mihomo-lite завершится после выхода vpn.");
+        println!("Удаление Breeze завершится после выхода vpn.");
     }
     #[cfg(not(windows))]
     {
@@ -764,7 +767,7 @@ pub fn cmd_uninstall(paths: &Paths) -> i32 {
             eprintln!("Не удалось завершить удаление: {e}");
             return 1;
         }
-        println!("mihomo-lite удалён.");
+        println!("Breeze удалён.");
     }
     0
 }

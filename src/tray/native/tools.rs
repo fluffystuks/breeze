@@ -73,13 +73,13 @@ pub(super) fn mutating(id: &str) -> bool {
 fn profile_error(e: String) -> &'static str {
     if e.contains("Откат не завершён")
         || e.contains("не удалось подтвердить")
-        || e.contains("Не удалось вернуть MeowZ")
+        || e.contains("Не удалось вернуть Breeze Core")
     {
         "Проверьте профиль и подключение. Не удалось подтвердить откат"
     } else if e.contains("не содержит раздела rules") {
         "В профиле нет раздела rules. Выберите пресет с правилами"
-    } else if e.contains("недоступен для MeowZ") {
-        "Пресет недоступен для MeowZ. Сначала выберите mihomo"
+    } else if e.contains("недоступен для Breeze Core") {
+        "Пресет недоступен для Breeze Core. Сначала выберите mihomo"
     } else if e.starts_with("Правила изменились") {
         "Правила изменились. Откройте редактор заново"
     } else if e.starts_with("Не найден файл со ссылкой") {
@@ -95,13 +95,13 @@ fn profile_error(e: String) -> &'static str {
     } else if e.starts_with("Ядро отклонило конфигурацию")
         || e.starts_with("При проверке ядро потеряло группу")
     {
-        "Профиль MeowZ не прошёл проверку"
-    } else if e.starts_with("Истекло время подготовки MeowZ")
+        "Профиль Breeze Core не прошёл проверку"
+    } else if e.starts_with("Истекло время подготовки Breeze Core")
         || e.starts_with("Не удалось дождаться проверки конфигурации")
     {
-        "Истекло время проверки профиля MeowZ"
+        "Истекло время проверки профиля Breeze Core"
     } else if e.contains("Прежний профиль восстановлен") {
-        "MeowZ не применил новый профиль. Прежний профиль восстановлен"
+        "Breeze Core не применил новый профиль. Прежний профиль восстановлен"
     } else {
         super::subscription_error_reason(&e).unwrap_or(FAILED)
     }
@@ -213,19 +213,19 @@ pub(super) fn offer_meowz(paths: &Paths) {
         if !crate::system::pending_meowz(paths)? {
             return Ok(());
         }
-        let prompt = "Обновить MeowZ из релиза клиента? Работающий MeowZ перейдёт на новую версию при следующем запуске. Собственная сборка будет заменена.";
+        let prompt = "Обновить Breeze Core из релиза клиента? Работающий Breeze Core перейдёт на новую версию при следующем запуске. Собственная сборка будет заменена.";
         if dialog("confirm", prompt, "")?.is_some() && crate::system::pending_meowz(paths)? {
             let message = if crate::system::checked_install(paths)? {
-                "Установлена сборка MeowZ из текущего релиза mihomo-lite."
+                "Установлена сборка Breeze Core из текущего релиза Breeze."
             } else {
-                "Обновление готово. Новая версия MeowZ запустится при следующем включении VPN."
+                "Обновление готово. Новая версия Breeze Core запустится при следующем включении VPN."
             };
-            window("Обновление MeowZ", message, false)?;
+            window("Обновление Breeze Core", message, false)?;
         }
         Ok(())
     })();
     if let Err(message) = result {
-        let _ = window("Обновление MeowZ", &message, false);
+        let _ = window("Обновление Breeze Core", &message, false);
     }
 }
 
@@ -257,11 +257,11 @@ fn core(paths: &Paths, id: &str) -> Result<Option<&'static str>> {
         .map_err(|_| "Проверьте managed-core.txt")?
         .name();
     if id == "upgrade" && info.managed != Ok(crate::core::Core::Mihomo) {
-        return Err("Для MeowZ выберите «Проверить обновления»");
+        return Err("Для Breeze Core выберите «Проверить обновления»");
     }
     let question = match id {
         "upgrade" => format!("Обновить ядро {managed}? VPN может ненадолго отключиться."),
-        "core:install" => "Установить MeowZ из релиза mihomo-lite? Выбор ядра сохранится.".into(),
+        "core:install" => "Установить Breeze Core из релиза Breeze? Выбор ядра сохранится.".into(),
         _ => return Err("Неизвестное действие"),
     };
     if dialog("confirm", &question, "")?.is_none() {
@@ -291,13 +291,13 @@ fn apply_core(paths: &Paths, target: &str) -> Result<Option<&'static str>> {
         return Ok(None);
     }
     if target == "install" {
-        return Ok(Some("MeowZ установлен"));
+        return Ok(Some("Breeze Core установлен"));
     }
     if CoreInfo::read(paths).managed.as_ref().map(|c| c.name()) == Ok(target) {
         Ok(Some(if target == "mihomo" {
             "Выбрано mihomo"
         } else {
-            "Выбрано MeowZ"
+            "Выбрано Breeze Core"
         }))
     } else {
         window("Сохранено только предпочтение", &core_info(paths), false)?;
@@ -316,7 +316,7 @@ fn core_info(paths: &Paths) -> String {
     } else {
         "не установлен"
     };
-    format!("{}\nПроцесс: {status}\nПресет: {}\nMeowZ: {installed}\nПресеты MeowZ с TUN: {}\n\nДля возврата выберите mihomo в меню ядра.",info.summary(), presets::get_preset(paths), core_switch::MEOWZ_PRESETS)
+    format!("{}\nПроцесс: {status}\nПресет: {}\nBreeze Core: {installed}\nПресеты Breeze Core с TUN: {}\n\nДля возврата выберите mihomo в меню ядра.",info.summary(), presets::get_preset(paths), core_switch::MEOWZ_PRESETS)
 }
 
 pub(super) fn change(paths: &Paths, id: &str) -> Result<Option<&'static str>> {

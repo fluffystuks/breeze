@@ -60,8 +60,8 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPReq
     develop = os.environ.get("GITHUB_REF") == "refs/heads/develop"
     if windows:
         source = Path("windows/install.ps1").read_text(encoding="utf-8-sig")
-        source = source.replace("https://github.com/fluffystuks/mihomo-lite/releases/latest/download", url)
-        source = source.replace("https://github.com/fluffystuks/mihomo-lite/releases/download/develop", url)
+        source = source.replace("https://github.com/fluffystuks/breeze/releases/latest/download", url)
+        source = source.replace("https://github.com/fluffystuks/breeze/releases/download/develop", url)
         script = Path(os.environ["RUNNER_TEMP"]) / "setup.ps1"
         script.write_text(source, encoding="utf-8-sig")
         install = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script]
@@ -84,11 +84,11 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPReq
             except subprocess.SubprocessError:
                 print((asset.parent / "setup-error.log").read_text(errors="replace"), file=sys.stderr)
                 raise
-        shortcut = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/mihomo-lite.lnk"
+        shortcut = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Breeze.lnk"
         assert shortcut.is_file()
         run("powershell.exe", "-NoProfile", "-Command",
             "$link = (New-Object -ComObject WScript.Shell).CreateShortcut($env:APPDATA + "
-            r"'\Microsoft\Windows\Start Menu\Programs\mihomo-lite.lnk'); "
+            r"'\Microsoft\Windows\Start Menu\Programs\Breeze.lnk'); "
             r"if ($link.TargetPath -ne ($env:LOCALAPPDATA + '\mihomo\vpn-launcher.exe')) { exit 1 }; "
             """if (!(Get-CimInstance Win32_Process -Filter "Name='vpn.exe'" |
                 Where-Object { $_.CommandLine -like '*tray run*' })) { exit 1 }""")

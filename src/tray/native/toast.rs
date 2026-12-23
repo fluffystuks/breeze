@@ -172,7 +172,7 @@ impl Toast {
     #[cfg(any(windows, target_os = "macos"))]
     pub(super) fn switch(request: super::tools::SwitchRequest) -> Self {
         let (title, detail) = match request.target {
-            super::Core::MeowZ => ("Переключиться на MeowZ?", format!(
+            super::Core::MeowZ => ("Переключиться на Breeze Core?", format!(
                 "Экспериментальное ядро · {}. Связь может прерваться. Если запуск недоступен, сохранится только выбор ядра.", request.preset)),
             super::Core::Mihomo => ("Вернуться к mihomo?", "VPN может ненадолго отключиться.".into()),
         };
@@ -460,7 +460,7 @@ impl Dialog {
         let _ = tweed;
         match self {
             Self::Upgrade(v) => {
-                let text = format!("{VERSION} → {v}\nОбновить mihomo-lite сейчас?");
+                let text = format!("{VERSION} → {v}\nОбновить Breeze сейчас?");
                 #[cfg(target_os = "linux")]
                 return super::notify::confirm_upgrade(&text);
                 #[cfg(not(target_os = "linux"))]

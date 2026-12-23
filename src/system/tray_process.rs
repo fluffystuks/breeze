@@ -151,7 +151,7 @@ pub fn cmd_tray(paths: &Paths, args: &[String]) -> i32 {
             }
             match spawn_tray_detached() {
                 Ok(_) => {
-                    println!("Иконка mihomo-lite запущена в трее");
+                    println!("Иконка Breeze запущена в трее");
                     0
                 }
                 Err(e) => {
@@ -318,7 +318,7 @@ fn linux_autostart(action: &str) -> io::Result<()> {
             let quoted = exe.replace('\\', r"\\\\").replace('"', r#"\\""#)
                 .replace('$', r"\\$").replace('`', r"\\`").replace('%', "%%");
             fs::create_dir_all(dir)?;
-            fs::write(file, format!("[Desktop Entry]\nType=Application\nName=mihomo-lite\nExec=\"{quoted}\" tray on\nTerminal=false\n"))
+            fs::write(file, format!("[Desktop Entry]\nType=Application\nName=Breeze\nExec=\"{quoted}\" tray on\nTerminal=false\n"))
         }
         "off" if !file.try_exists()? => Ok(()),
         "off" => fs::remove_file(file),

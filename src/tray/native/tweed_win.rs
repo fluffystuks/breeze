@@ -261,7 +261,7 @@ impl Popup {
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | if root { 0 } else { WS_EX_NOACTIVATE },
             CLASS,
-            w!("mihomo-lite"),
+            w!("Breeze"),
             WS_POPUP | WS_CLIPCHILDREN,
             x.clamp(work.left, work.right - w),
             y.clamp(work.top, work.bottom - h),
@@ -547,7 +547,7 @@ impl Popup {
                 toast::draw_lamp(dc, p(33), self.scale, lamp, true);
                 SetViewportOrgEx(dc, r.left, r.top, null_mut());
                 SetTextCharacterExtra(dc, (-0.7 * self.scale).round() as i32);
-                label("mihomo-lite", 1, 0xDEC59B, 49, 11, 218, 24, false);
+                label("Breeze", 1, 0xDEC59B, 49, 11, 218, 24, false);
                 SetTextCharacterExtra(dc, 0);
                 // Measure the short status at the current DPI. Leave room for
                 // glyph overhang instead of clipping it to a fixed label box.

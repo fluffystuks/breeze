@@ -624,7 +624,7 @@ fn provider_update_keeps_configuration_and_rolls_back_on_failure() {
 }
 
 #[test]
-#[ignore = "requires a local MeowZ binary and loopback; never enables TUN"]
+#[ignore = "requires a local Breeze Core binary and loopback; never enables TUN"]
 fn local_provider_rollback() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};

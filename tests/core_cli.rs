@@ -33,7 +33,7 @@ fn core_selection_only_changes_preference() {
     let status = run(&["core"]);
     let text = String::from_utf8_lossy(&status.stdout);
     assert!(text.contains("Ядро клиента: mihomo"));
-    assert!(text.contains("Предпочтение: meowz"));
+    assert!(text.contains("Предпочтение: Breeze Core"));
     assert!(run(&["core", "mihomo"]).status.success());
     assert_eq!(fs::read_to_string(&choice).unwrap(), "mihomo\n");
     let mut files: Vec<_> = fs::read_dir(&dir)
@@ -73,7 +73,7 @@ rules: [INVALID-RULE]";
         .replace(", filter: sample", "")
         .replace("INVALID-RULE", "'MATCH,group'");
     fs::write(&config, &valid).unwrap();
-    assert!(select("meowz").status.success());
+    assert!(select("breeze").status.success());
     assert_eq!(fs::read_to_string(&choice).unwrap(), "meowz\n");
     assert!(select("mihomo").status.success());
     assert_eq!(fs::read_to_string(&choice).unwrap(), "mihomo\n");
@@ -94,10 +94,10 @@ fn managed_meowz_cannot_trigger_mihomo_operations() {
         (&["on", "--no-update"][..], "TUN пока недоступен"),
         (&["restart"][..], "TUN пока недоступен"),
         (&["off"][..], "Каталог профиля"),
-        (&["update"][..], "недоступен для MeowZ"),
+        (&["update"][..], "недоступен для Breeze Core"),
         (&["autostart", "on"][..], "Каталог профиля"),
         (&["upgrade", "core"][..], "Каталог профиля"),
-        (&["rule", "apply"][..], "недоступен для MeowZ"),
+        (&["rule", "apply"][..], "недоступен для Breeze Core"),
         (&["uninstall"][..], "Каталог профиля"),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_vpn"))
@@ -126,7 +126,7 @@ fn managed_meowz_cannot_trigger_mihomo_operations() {
         #[cfg(target_os = "macos")]
         (&["preset", "custom"][..], "Каталог профиля"),
         #[cfg(not(target_os = "macos"))]
-        (&["preset", "custom"][..], "недоступен для MeowZ"),
+        (&["preset", "custom"][..], "недоступен для Breeze Core"),
         #[cfg(target_os = "macos")]
         (&["preset", "provider"][..], "Каталог профиля"),
     ] {

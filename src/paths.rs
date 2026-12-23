@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASE_CHANNEL: &str = "latest/download";
-pub const GITHUB_REPO: &str = "fluffystuks/mihomo-lite";
+pub const GITHUB_REPO: &str = "fluffystuks/breeze";
 
 // Homebrew removes old Cellar versions. LaunchAgents and the tray must follow opt.
 #[cfg(target_os = "macos")]

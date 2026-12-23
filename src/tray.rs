@@ -113,7 +113,7 @@ mod native {
         if confirm {
             return Ok(preferences::dialog("confirm", prompt, "")?.is_some());
         }
-        report::window("Обновление MeowZ", prompt, false).map_err(str::to_string)?;
+        report::window("Обновление Breeze Core", prompt, false).map_err(str::to_string)?;
         Ok(false)
     }
     #[cfg(any(windows, target_os = "macos"))]
@@ -274,7 +274,7 @@ mod native {
 
         fn indicator(&self) -> (Indicator, String) {
             let status = self.status();
-            let text = format!("mihomo-lite: {}", self.status_text(&status));
+            let text = format!("Breeze: {}", self.status_text(&status));
             (status, text)
         }
     }
@@ -290,7 +290,7 @@ mod native {
         state.server = "Test".into();
         assert_eq!(
             state.indicator(),
-            (Indicator::Active, "mihomo-lite: Test".into())
+            (Indicator::Active, "Breeze: Test".into())
         );
         state.mode = "direct".into();
         assert_eq!(state.indicator().0, Indicator::Direct);
@@ -619,7 +619,7 @@ mod native {
         assert_eq!(selected.managed, Ok(Core::Mihomo));
         assert_eq!(
             selected.summary(),
-            "Ядро клиента: mihomo | Предпочтение: meowz"
+            "Ядро клиента: mihomo | Предпочтение: Breeze Core"
         );
         assert_eq!(selected.running(None), Ok(None));
         assert_eq!(selected.running(Some(Core::Mihomo)), Ok(Some(Core::Mihomo)));
@@ -686,7 +686,7 @@ mod native {
         for reason in [
             "Не удалось заблокировать обновление", "Ошибка launchctl bootstrap",
             "Ошибка launchctl bootout", "не подтвердил готовность API",
-            "Не подтверждён запуск ядра", "Не найден файл службы MeowZ",
+            "Не подтверждён запуск ядра", "Не найден файл службы Breeze Core",
             "Ядро изменилось", "Обнаружены два ядра", "mihomo ещё запущен",
             "Не удалось подключиться к серверу подписки", "Проверка не прошла",
             "Истекло время", "config.yaml:", "Каталог профиля не соответствует системной службе",

@@ -191,7 +191,7 @@ pub fn cmd_status(paths: &Paths, measure: bool) -> i32 {
         return 0;
     };
 
-    println!("Статус: ВКЛЮЧЁН ({})", core.name());
+    println!("Статус: ВКЛЮЧЁН ({})", core.display_name());
     show_status_memory(Some(core));
 
     let mode = match api_get(paths, "/configs", 2) {
@@ -298,7 +298,7 @@ pub fn cmd_doctor(paths: &Paths) -> i32 {
     let preset = crate::presets::Preset::parse(&preset).map_or("неизвестен", |p| p.name());
     let sec = get_secret(paths);
 
-    println!("=== mihomo-lite doctor (v{VERSION}) ===");
+    println!("=== Breeze doctor (v{VERSION}) ===");
     println!("Платформа: {} / {}", std::env::consts::OS, std::env::consts::ARCH);
     if !paths.subscription_url().metadata().is_ok_and(|m| m.len() > 0) {
         println!("[WARN] Адрес подписки отсутствует или недоступен. Обновление невозможно.");
@@ -311,7 +311,7 @@ pub fn cmd_doctor(paths: &Paths) -> i32 {
         }
         if info.preferred == Ok(Core::MeowZ) || info.installed {
             let state = if info.installed { "найден" } else { "не установлен" };
-            println!("MeowZ: {state}");
+            println!("Breeze Core: {state}");
             if info.preferred != info.managed {
                 println!("[WARN] Выбор ядра не применён. Проверьте результат vpn core.");
             }

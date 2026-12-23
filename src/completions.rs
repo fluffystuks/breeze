@@ -1,8 +1,8 @@
 pub fn cmd_completions(shell: &str) -> i32 {
-    let cores = if cfg!(any(unix, all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))) { "mihomo meowz" } else { "mihomo" };
+    let cores = if cfg!(any(unix, all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))) { "mihomo breeze meowz" } else { "mihomo" };
     let hours = "2 6 12 24 48 168";
     let service = if cfg!(windows) { " service" } else { "" };
-    let upgrades = "client core meowz";
+    let upgrades = "client core breeze meowz";
     match shell.to_lowercase().as_str() {
         "zsh" => {
             println!(

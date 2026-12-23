@@ -5,7 +5,7 @@ OS="$(uname -s)"
 ARCH="$(uname -m)"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
-GITHUB_REPO="fluffystuks/mihomo-lite"
+GITHUB_REPO="fluffystuks/breeze"
 
 check_sha() {
   local actual

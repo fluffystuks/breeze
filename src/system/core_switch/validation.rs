@@ -90,7 +90,7 @@ pub(super) fn prepare(
                 Err(e) if e.kind() == io::ErrorKind::NotFound)
             {
                 if home.is_symlink() {
-                    return Err("Недопустимая ссылка на каталог MeowZ".into());
+                    return Err("Недопустимая ссылка на каталог Breeze Core".into());
                 }
                 source = home.join(safe);
             }
@@ -128,7 +128,7 @@ pub(super) fn prepare(
     write_utf8_file(&dir.0.join("config.yaml"), &yaml).map_err(|e| e.to_string())?;
     let remaining = deadline
         .checked_duration_since(Instant::now())
-        .ok_or("Истекло время подготовки MeowZ")?;
+        .ok_or("Истекло время подготовки Breeze Core")?;
     validate(binary, &dir.0, remaining)?;
     write_utf8_file(&dir.0.join(".managed-by-vpn"), "meowz\n").map_err(|e| e.to_string())?;
     Ok((dir, yaml))

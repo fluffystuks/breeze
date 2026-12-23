@@ -33,7 +33,7 @@
     [color(0x26241E) setFill];
     [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,1,1) xRadius:14 yRadius:14] fill];
     drawLamp(NSHeight(self.bounds)-31, ((MLConfirmPanel *)self.window).critical ? 0xB44E39 : 0xCC9547);
-    [line(@"mihomo-lite",brandFont(20),0xDEC59B,-.7) drawAtPoint:NSMakePoint(51,NSHeight(self.bounds)-44)];
+    [line(@"Breeze",brandFont(20),0xDEC59B,-.7) drawAtPoint:NSMakePoint(51,NSHeight(self.bounds)-44)];
 }
 @end
 

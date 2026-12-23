@@ -32,7 +32,7 @@ try {
         if ((Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash -ne $entry.Value) { throw 'File changed during installation' }
     }
     $bin = '"{0}" service "{1}"' -f (Join-Path $root 'vpn-launcher.exe'), $homeDir
-    New-Service -Name $name -BinaryPathName $bin -StartupType Manual -DisplayName 'mihomo-lite VPN' | Out-Null
+    New-Service -Name $name -BinaryPathName $bin -StartupType Manual -DisplayName 'Breeze VPN' | Out-Null
     $created = $true
     # Owner can query/start/stop, never change the executable or service ACL.
     $acl = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWRPWPLO;;;$sid)"

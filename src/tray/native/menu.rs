@@ -54,12 +54,12 @@ fn append_cores(menu: &mut Vec<Entry>, state: &TrayState) {
     let name = info
         .managed
         .as_ref()
-        .map(|core| core.name())
+        .map(|core| core.display_name())
         .unwrap_or("ошибка чтения");
     let mut choices = Vec::new();
     for (core, label) in [
         (Core::Mihomo, "mihomo (рекомендуется)"),
-        (Core::MeowZ, "MeowZ (экспериментально)"),
+        (Core::MeowZ, "Breeze Core (экспериментально)"),
     ] {
         let checked = info.preferred == Ok(core);
         choices.push(check(
@@ -71,9 +71,9 @@ fn append_cores(menu: &mut Vec<Entry>, state: &TrayState) {
     }
     if !info.installed {
         let label = if cfg!(windows) {
-            "Установить MeowZ и Wintun"
+            "Установить Breeze Core и Wintun"
         } else {
-            "Установить MeowZ"
+            "Установить Breeze Core"
         };
         choices.push(item("core:install", label, true));
     }
@@ -94,15 +94,15 @@ fn append_cores(menu: &mut Vec<Entry>, state: &TrayState) {
     } else if info.managed == Ok(Core::MeowZ) {
         match (state.running, state.tun_enabled) {
             (_, Some(true)) => None,
-            (_, Some(false)) => Some("MeowZ: TUN выключен"),
-            (true, None) => Some("MeowZ запущен. Статус TUN неизвестен"),
-            (false, None) if state.process_error.is_some() => Some("Статус MeowZ неизвестен"),
-            (false, None) => Some("Выбран MeowZ. VPN выключен"),
+            (_, Some(false)) => Some("Breeze Core: TUN выключен"),
+            (true, None) => Some("Breeze Core запущен. Статус TUN неизвестен"),
+            (false, None) if state.process_error.is_some() => Some("Статус Breeze Core неизвестен"),
+            (false, None) => Some("Выбран Breeze Core. VPN выключен"),
         }
     } else if !info.installed {
-        Some("MeowZ не установлен")
+        Some("Breeze Core не установлен")
     } else {
-        available = format!("MeowZ с TUN: {}", crate::system::core_switch::MEOWZ_PRESETS);
+        available = format!("Breeze Core с TUN: {}", crate::system::core_switch::MEOWZ_PRESETS);
         Some(available.as_str())
     };
     if let Some(note) = note {

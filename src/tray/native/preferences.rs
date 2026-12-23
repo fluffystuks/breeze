@@ -42,7 +42,7 @@ pub fn startup() -> Option<bool> {
         _ => None,
     };
     #[cfg(target_os = "macos")]
-    crate::system::macos_launch_agent_path("com.mihomo-lite.tray.plist")
+    crate::system::macos_launch_agent_path("com.Breeze.tray.plist")
         .try_exists()
         .ok()
 }
@@ -75,10 +75,10 @@ set msg to (vars's objectForKey:"ML_PROMPT") as text
 activate
 try
     if k is "confirm" then
-        display dialog msg with title "mihomo-lite" buttons {"Отмена", "OK"} default button 1 cancel button 1
+        display dialog msg with title "Breeze" buttons {"Отмена", "OK"} default button 1 cancel button 1
         return "OK"
     end if
-    return text returned of (display dialog msg with title "mihomo-lite" default answer ((vars's objectForKey:"ML_INITIAL") as text) buttons {"Отмена", "OK"} default button 2 cancel button 1)
+    return text returned of (display dialog msg with title "Breeze" default answer ((vars's objectForKey:"ML_INITIAL") as text) buttons {"Отмена", "OK"} default button 2 cancel button 1)
 on error number -128
     return ""
 end try"#]);
@@ -93,9 +93,9 @@ $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Windows.Forms
 switch ($env:ML_KIND) {
  'clipboard' { [Windows.Forms.Clipboard]::GetText() }
- 'confirm' { if ([Windows.Forms.MessageBox]::Show($env:ML_PROMPT,'mihomo-lite','OKCancel','Question','Button2') -eq 'OK') { 'OK' } }
+ 'confirm' { if ([Windows.Forms.MessageBox]::Show($env:ML_PROMPT,'Breeze','OKCancel','Question','Button2') -eq 'OK') { 'OK' } }
  default { Add-Type -AssemblyName Microsoft.VisualBasic
- [Microsoft.VisualBasic.Interaction]::InputBox($env:ML_PROMPT,'mihomo-lite',$env:ML_INITIAL) }
+ [Microsoft.VisualBasic.Interaction]::InputBox($env:ML_PROMPT,'Breeze',$env:ML_INITIAL) }
 }"#]);
         c
     };
@@ -294,7 +294,7 @@ pub fn handle(paths: &Paths, id: &str) -> Result<()> {
                 #[cfg(target_os = "macos")]
                 if let Some(hours) = crate::paths::read_trimmed(&paths.autoupdate_hours()) {
                     let plist =
-                        crate::system::macos_launch_agent_path("com.mihomo-lite.autoupdate.plist");
+                        crate::system::macos_launch_agent_path("com.Breeze.autoupdate.plist");
                     if fs::read_to_string(plist).is_ok_and(|s| !s.contains("MIHOMO_SCHEDULED"))
                         && crate::system::cmd_autoupdate(paths, &[hours]) != 0
                     {

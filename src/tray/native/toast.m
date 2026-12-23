@@ -29,7 +29,7 @@ static void (*sendInput)(int);
 - (void)nativeLines {
     unsigned main=self.dark ? 0xF2F1ED : 0x292A28;
     NSMutableArray *lines=[NSMutableArray arrayWithObjects:
-        line(@"mihomo-lite",[NSFont systemFontOfSize:12 weight:NSFontWeightSemibold],main,0),
+        line(@"Breeze",[NSFont systemFontOfSize:12 weight:NSFontWeightSemibold],main,0),
         line(self.headline,[NSFont systemFontOfSize:14 weight:NSFontWeightMedium],main,0),nil];
     if (self.detail.length) [lines addObject:line(self.detail,[NSFont systemFontOfSize:12],self.dark?0xA8A8A9:0x74726E,0)];
     self.lines=lines;
@@ -104,7 +104,7 @@ static CGFloat configureToast(MLToastView *view, const char *title, const char *
     }
     NSFont *brand = brandFont(17);
     NSMutableArray *lines = [NSMutableArray arrayWithObjects:
-        line(@"mihomo-lite",brand,0xDEC59B,-.7),
+        line(@"Breeze",brand,0xDEC59B,-.7),
         line(@(title),tweedText(15),0xEEE0BF,-.2),nil];
     if (*detail) [lines addObject:line(@(detail),tweedText(12),0xB6AA90,0)];
     view.lines = lines;

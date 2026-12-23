@@ -47,7 +47,7 @@ pub(super) fn dialog(tweed: bool, critical: bool, message: &str) -> bool {
     let mut config: TASKDIALOGCONFIG = unsafe { std::mem::zeroed() };
     config.cbSize = std::mem::size_of_val(&config) as u32;
     config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION;
-    config.pszWindowTitle = w!("mihomo-lite");
+    config.pszWindowTitle = w!("Breeze");
     config.pszMainInstruction = if critical {
         w!("Не удалось запустить mihomo")
     } else {
@@ -68,7 +68,7 @@ pub(super) fn dialog(tweed: bool, critical: bool, message: &str) -> bool {
         )
     };
     if result < 0 {
-        eprintln!("Не удалось открыть диалог mihomo-lite");
+        eprintln!("Не удалось открыть диалог Breeze");
         return false;
     }
     choice == IDYES
@@ -84,7 +84,7 @@ pub(super) fn confirm_upgrade(message: &str) -> bool {
             "--question",
             "--no-markup",
             "--default-cancel",
-            "--title=mihomo-lite",
+            "--title=Breeze",
             "--ok-label=Обновить",
             "--cancel-label=Позже",
             "--text",
@@ -105,7 +105,7 @@ pub(super) fn confirm_upgrade(message: &str) -> bool {
 #[cfg(target_os = "linux")]
 pub(super) fn show(message: &str) {
     let mut cmd = Command::new("notify-send");
-    cmd.args(["--app-name=mihomo-lite", "--", "mihomo-lite", message]);
+    cmd.args(["--app-name=Breeze", "--", "Breeze", message]);
     std::thread::spawn(move || {
         let _ = cmd.status();
     });

@@ -110,7 +110,7 @@ impl CoreInfo {
         let name = |value: &Result<Core>| {
             value
                 .as_ref()
-                .map(|core| core.name())
+                .map(|core| core.display_name())
                 .unwrap_or("ошибка чтения")
         };
         format!(
@@ -213,7 +213,7 @@ pub(crate) fn configure_autostart(paths: &Paths, action: &str) -> Result<()> {
     match action {
         "status" => {
             println!(
-                "Автозапуск MeowZ: {}",
+                "Автозапуск Breeze Core: {}",
                 if meowz_autostart() {
                     "включён"
                 } else {
@@ -231,7 +231,7 @@ pub(crate) fn configure_autostart(paths: &Paths, action: &str) -> Result<()> {
                 || !Path::new(PLIST).is_file()
                 || !paths.cfg_dir.join("meowz/config.yaml").is_file()
             {
-                return Err("Не найдены установленное ядро, служба или конфигурация MeowZ".into());
+                return Err("Не найдены установленное ядро, служба или конфигурация Breeze Core".into());
             }
             startup::set_mac(Core::MeowZ, true)
         }
@@ -277,7 +277,7 @@ pub(crate) fn uninstall_helper(paths: &Paths) -> Result<()> {
         AUTOSTART,
         "/Library/PrivilegedHelperTools/mihomo-lite/meowz.previous",
         PLIST,
-        binary.to_str().ok_or("Некорректный путь MeowZ")?,
+        binary.to_str().ok_or("Некорректный путь Breeze Core")?,
     ])
 }
 
@@ -292,7 +292,7 @@ pub(crate) fn start_meowz(paths: &Paths, restart: bool, cached: bool) -> Result<
         return Err("Ядро изменилось. Повторите команду.".into());
     }
     if !tun_enabled(paths, &get_preset(paths)) {
-        return Err("Запуск MeowZ через TUN пока недоступен для этого профиля.".into());
+        return Err("Запуск Breeze Core через TUN пока недоступен для этого профиля.".into());
     }
     fs::metadata(paths.config_yaml()).map_err(|e| format!("config.yaml: {e}"))?;
     #[cfg(target_os = "macos")]
@@ -313,7 +313,7 @@ pub(crate) fn start_meowz(paths: &Paths, restart: bool, cached: bool) -> Result<
     if let Err(cause) = start_checked(&mut service, Core::MeowZ, &groups) {
         return match service.stop(Core::MeowZ) {
             Ok(()) => Err(cause),
-            Err(error) => Err(format!("{cause}. Не удалось остановить MeowZ: {error}")),
+            Err(error) => Err(format!("{cause}. Не удалось остановить Breeze Core: {error}")),
         };
     }
     Ok(true)
@@ -356,19 +356,19 @@ pub(crate) fn select(paths: &Paths, target: Core) -> Result<()> {
             windows_backend::check_trial(paths)?;
         }
         if !binary.is_file() {
-            eprintln!("MeowZ не установлен. Проверены только группы профиля.");
+            eprintln!("Breeze Core не установлен. Проверены только группы профиля.");
             return target.save_preference(paths).map_err(|e| e.to_string());
         }
         let (work, _) = prepare(paths, adapted, &binary, None, Duration::from_secs(15))?;
         if !tun_enabled(paths, &get_preset(paths)) {
-            eprintln!("Пресеты для экспериментального запуска MeowZ: {MEOWZ_PRESETS}.");
+            eprintln!("Пресеты для экспериментального запуска Breeze Core: {MEOWZ_PRESETS}.");
             return target.save_preference(paths).map_err(|e| e.to_string());
         }
         #[cfg(target_os = "macos")]
         let (plist, _) = runtime_service(paths)?;
         #[cfg(target_os = "macos")]
         if !Path::new(plist).is_file() {
-            return Err("Не найден файл службы MeowZ. Выполните vpn upgrade meowz.".into());
+            return Err("Не найден файл службы Breeze Core. Выполните vpn upgrade breeze.".into());
         }
         Some(work)
     } else {
@@ -403,7 +403,7 @@ fn replace_running_files(
     files: Vec<(std::path::PathBuf, std::path::PathBuf)>,
 ) -> Result<()> {
     let groups = service.groups()?;
-    println!("Переподключаем MeowZ…");
+    println!("Переподключаем Breeze Core…");
     service.stop(Core::MeowZ)?;
     let result = crate::config::commit_checked(work, files, || {
         if let Err(e) = start_checked(service, Core::MeowZ, &groups) {
@@ -419,8 +419,8 @@ fn replace_running_files(
         Err(crate::config::CommitError::Incomplete(e)) => return Err(e),
         Err(crate::config::CommitError::Unchanged(e)) => {
             start_checked(service, Core::MeowZ, &groups)
-                .map_err(|r| format!("{e}. Ошибка отката MeowZ: {r}"))?;
-            return Err(format!("{e}. Прежний MeowZ восстановлен"));
+                .map_err(|r| format!("{e}. Ошибка отката Breeze Core: {r}"))?;
+            return Err(format!("{e}. Прежний Breeze Core восстановлен"));
         }
     }
     Ok(())
@@ -471,7 +471,7 @@ fn handover(
     let backup = paths.cfg_dir.join("meowz.previous");
     if candidate.is_some() && (backup.try_exists().map_err(|e| e.to_string())? || home.is_symlink())
     {
-        return Err("Проверьте каталог MeowZ и резервную копию до переключения".into());
+        return Err("Проверьте каталог Breeze Core и резервную копию до переключения".into());
     }
     if candidate.is_some() && home.exists() && !home.join(".managed-by-vpn").is_file() {
         return Err("Каталог meowz не принадлежит клиенту".into());
@@ -818,7 +818,7 @@ impl PlatformService<'_> {
             && std::env::var("MIHOMO_VM_FAIL_READY").as_deref() == Ok("1")
             && disposable_vm_trial()
         {
-            return Err("VM trial: injected MeowZ readiness failure".into());
+            return Err("VM trial: injected Breeze Core readiness failure".into());
         }
         self.wait_ready(core)
     }
@@ -848,7 +848,7 @@ pub(super) fn replace_live(paths: &Paths, binary: &Path, sha: &str, next_start: 
     use super::upgrade::meowz::privileged;
     let mut service = PlatformService(paths);
     if runtime_service(paths)?.1 != JOB || !job_registered(JOB)? {
-        return Err("MeowZ запущен вне штатной службы".into());
+        return Err("Breeze Core запущен вне штатной службы".into());
     }
     if next_start {
         // launchd may start before the client. Publish the new inode without
@@ -857,13 +857,13 @@ pub(super) fn replace_live(paths: &Paths, binary: &Path, sha: &str, next_start: 
     }
     let groups = service.groups()?;
     let old_hash = super::upgrade::meowz::installed_hash(&Core::MeowZ.binary(paths))?
-        .ok_or("Не найден установленный MeowZ")?;
+        .ok_or("Не найден установленный Breeze Core")?;
     let script = include_str!("core_switch/replace-macos.sh");
     let ready = |service: &mut PlatformService<'_>| {
         service.wait_ready(Core::MeowZ)?;
         restore_groups(service, &groups)
     };
-    println!("Переподключаем MeowZ…");
+    println!("Переподключаем Breeze Core…");
     if let Err(e) = privileged(script, binary, sha) {
         if service.running()? == Some(Core::MeowZ) {
             ready(&mut service)?;
@@ -873,8 +873,8 @@ pub(super) fn replace_live(paths: &Paths, binary: &Path, sha: &str, next_start: 
     if let Err(e) = ready(&mut service) {
         privileged(script, Path::new("rollback"), &old_hash)
             .and_then(|_| ready(&mut service))
-            .map_err(|r| format!("{e}. Ошибка отката MeowZ: {r}"))?;
-        return Err(format!("{e}. Прежний MeowZ восстановлен"));
+            .map_err(|r| format!("{e}. Ошибка отката Breeze Core: {r}"))?;
+        return Err(format!("{e}. Прежний Breeze Core восстановлен"));
     }
     Ok(())
 }

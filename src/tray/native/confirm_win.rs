@@ -95,7 +95,7 @@ impl Prompt {
         if !region.is_null() && SetWindowRgn(hwnd, region, 0) == 0 {
             DeleteObject(region);
         }
-        SetWindowTextW(hwnd, w!("mihomo-lite"));
+        SetWindowTextW(hwnd, w!("Breeze"));
         let face = |size, weight| {
             CreateFontW(
                 -p(size),
@@ -135,7 +135,7 @@ impl Prompt {
             w!("Обновить")
         };
         for (id, text, x, y, width, height, font) in [
-            (101, w!("mihomo-lite"), 51, 18, 312, 29, 0),
+            (101, w!("Breeze"), 51, 18, 312, 29, 0),
             (102, heading, 22, 60, 350, 26, 1),
             (103, self.message.as_ptr(), 22, 93, 350, 62, 2),
             (IDCANCEL, cancel, 144, 164, 110, 35, 2),

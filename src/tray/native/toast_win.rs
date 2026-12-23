@@ -220,7 +220,7 @@ unsafe fn render(hwnd: HWND, t: &Toast, dpi: u32, lamp: u32) -> (HBITMAP, i32, i
     let tracking = if tweed() { scale } else { 0. };
     let mut lines = rows(
         dc,
-        "mihomo-lite",
+        "Breeze",
         brand,
         -0.7 * tracking,
         if tweed() { 0xDEC59B } else { primary },

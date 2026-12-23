@@ -87,7 +87,7 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
     let remote = fetch_remote_version(5)
         .ok_or_else(|| "Не удалось проверить последнюю версию на GitHub".to_string())?;
     if !is_version_greater(&remote, VERSION) {
-        println!("У вас уже установлена последняя версия mihomo-lite (v{VERSION})");
+        println!("У вас уже установлена последняя версия Breeze (v{VERSION})");
         #[cfg(any(windows, target_os = "macos"))]
         meowz::sync(paths, "")?;
         return Ok(false);
@@ -113,7 +113,7 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
                 let status = Command::new(&brew).args(args).status()
                     .map_err(|e| format!("Не удалось запустить Homebrew: {e}"))?;
                 if !status.success() {
-                    return Err("Не удалось обновить mihomo-lite через Homebrew".into());
+                    return Err("Не удалось обновить Breeze через Homebrew".into());
                 }
             }
             check_client_version(&client, &remote)
@@ -127,7 +127,7 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
     let tag = format!("v{remote}");
     let base = format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}");
     let url = format!("{base}/{asset}");
-    println!("Скачиваю mihomo-lite v{remote} ({asset})...");
+    println!("Скачиваю Breeze v{remote} ({asset})...");
 
     let agent = ureq::AgentBuilder::new()
         .https_only(true)
@@ -140,7 +140,7 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
     let expected = client_hash(&sums, asset)?;
     let resp = agent
         .get(&url)
-        .set("User-Agent", "mihomo-lite")
+        .set("User-Agent", "Breeze")
         .call()
         .map_err(|e| format!("Ошибка скачивания {url}: {e}"))?;
 
@@ -239,7 +239,7 @@ fn finish_client_upgrade(
         },
     );
 
-    println!("Клиент mihomo-lite обновлён: v{VERSION} -> v{remote}");
+    println!("Клиент Breeze обновлён: v{VERSION} -> v{remote}");
     if tray_was_running {
         if let Err(e) = spawn_tray_at(current_exe) {
             eprintln!("Не удалось вернуть значок трея: {e}");
@@ -247,7 +247,7 @@ fn finish_client_upgrade(
     }
     #[cfg(any(windows, target_os = "macos"))]
     if !kernel.is_ok_and(|s| s.success()) && env::var("MIHOMO_TRAY_UPGRADE").as_deref() != Ok("1") {
-        return Err("Клиент обновлён. Повторите обновление MeowZ через vpn upgrade client".into());
+        return Err("Клиент обновлён. Повторите обновление Breeze Core через vpn upgrade client".into());
     }
     Ok(true)
 }
@@ -466,7 +466,7 @@ pub fn upgrade_core(paths: &Paths) -> i32 {
 
         let rel: MihomoRelease = match agent
             .get("https://api.github.com/repos/MetaCubeX/mihomo/releases/latest")
-            .set("User-Agent", "mihomo-lite")
+            .set("User-Agent", "Breeze")
             .call()
             .and_then(|r| r.into_json().map_err(|e| ureq::Error::from(std::io::Error::other(e))))
         {
@@ -514,7 +514,7 @@ pub fn upgrade_core(paths: &Paths) -> i32 {
             }
         };
         println!("Скачиваю mihomo {tag} ({asset_name})...");
-        let resp = match agent.get(&dl_url).set("User-Agent", "mihomo-lite").call() {
+        let resp = match agent.get(&dl_url).set("User-Agent", "Breeze").call() {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("Ошибка скачивания {dl_url}: {e}");
@@ -648,7 +648,7 @@ pub fn cmd_upgrade(paths: &Paths, args: &[String]) -> i32 {
                 Err(e) => {
                     eprintln!("{e}");
                     if env::var("MIHOMO_TRAY_UPGRADE").as_deref() == Ok("1") {
-                        let _ = crate::tray::kernel_dialog(&format!("Клиент обновлён. MeowZ: {e}"), false);
+                        let _ = crate::tray::kernel_dialog(&format!("Клиент обновлён. Breeze Core: {e}"), false);
                     }
                     1
                 }
@@ -656,13 +656,14 @@ pub fn cmd_upgrade(paths: &Paths, args: &[String]) -> i32 {
         }
     }
     let target = args.first().map(String::as_str).unwrap_or("");
+    let target = if target == "breeze" { "meowz" } else { target };
     if matches!(target, "meowz" | "core") && args.len() > 1 {
         let [_, source, sha] = args else {
-            eprintln!("Использование: vpn upgrade meowz <файл|HTTPS-URL> <SHA256>");
+            eprintln!("Использование: vpn upgrade breeze <файл|HTTPS-URL> <SHA256>");
             return 1;
         };
         if target == "core" && !matches!(super::core_switch::managed(paths), Ok(crate::core::Core::MeowZ)) {
-            eprintln!("Для установки MeowZ используйте vpn upgrade meowz");
+            eprintln!("Для установки Breeze Core используйте vpn upgrade breeze");
             return 1;
         }
         return match meowz::install(paths, source, sha) {
@@ -671,7 +672,7 @@ pub fn cmd_upgrade(paths: &Paths, args: &[String]) -> i32 {
         };
     }
     if args.len() > 1 {
-        eprintln!("Использование: vpn upgrade [client|core|meowz]");
+        eprintln!("Использование: vpn upgrade [client|core|breeze]");
         return 1;
     }
     let mode = if target.is_empty() { "all" } else { target };
@@ -693,7 +694,7 @@ pub fn cmd_upgrade(paths: &Paths, args: &[String]) -> i32 {
             }
             if matches!(super::core_switch::managed(paths), Ok(crate::core::Core::MeowZ)) {
                 #[cfg(target_os = "linux")]
-                println!("Для установки MeowZ выполните vpn upgrade core");
+                println!("Для установки Breeze Core выполните vpn upgrade core");
                 return rc;
             }
             if upgrade_core(paths) != 0 {
@@ -702,7 +703,7 @@ pub fn cmd_upgrade(paths: &Paths, args: &[String]) -> i32 {
             rc
         }
         _ => {
-            eprintln!("Использование: vpn upgrade [client|core|meowz]");
+            eprintln!("Использование: vpn upgrade [client|core|breeze]");
             1
         }
     }
