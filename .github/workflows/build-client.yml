@@ -109,30 +109,14 @@ jobs:
             kernel-src/target/${{ inputs.target }}/release/meowz
             kernel-src/target/${{ inputs.target }}/release/meowz.exe
             kernel-src/wintun
-          key: meowz-${{ inputs.os }}-${{ inputs.target }}-${{ steps.kernel.outputs.rust }}-${{ hashFiles('meowz/revision', 'meowz/desktop.patch', '.github/workflows/build-client.yml') }}
+          key: meowz-${{ inputs.os }}-${{ inputs.target }}-${{ steps.kernel.outputs.rust }}-${{ hashFiles('meowz/revision', 'meowz/desktop.patch', 'meowz/build.sh') }}
 
       - name: Build patched MeowZ
         if: runner.os != 'Linux' && steps.kernel-cache.outputs.cache-hit != 'true'
         shell: bash
         env:
           MEOWZ_TARGET: ${{ inputs.target }}
-        run: |
-          cd kernel-src
-          git apply --index --whitespace=error ../meowz/desktop.patch
-          if [[ "$MEOWZ_TARGET" == aarch64-pc-windows-msvc ]]; then
-            # BoringSSL's assembly sources fail to link with the ARM64 VS generator.
-            toolchain="$(mktemp)"
-            trap 'rm -f "$toolchain"' EXIT
-            cat > "$toolchain" <<'CMAKE'
-          set(OPENSSL_NO_ASM YES CACHE BOOL "Disable BoringSSL assembly")
-          set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreadedDLL CACHE STRING "Use the release CRT")
-          CMAKE
-            export CMAKE_TOOLCHAIN_FILE="$(cygpath -m "$toolchain")"
-          fi
-          cargo +stable build --release --locked --target "$MEOWZ_TARGET" --bin meowz
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            "$BASH" scripts/fetch-wintun.sh --target "$MEOWZ_TARGET" --outdir wintun
-          fi
+        run: bash meowz/build.sh
 
       - name: Verify and package MeowZ
         if: runner.os != 'Linux'
