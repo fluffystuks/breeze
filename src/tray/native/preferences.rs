@@ -42,7 +42,7 @@ pub fn startup() -> Option<bool> {
         _ => None,
     };
     #[cfg(target_os = "macos")]
-    crate::system::macos_launch_agent_path("com.Breeze.tray.plist")
+    crate::system::macos_launch_agent_path("com.mihomo-lite.tray.plist")
         .try_exists()
         .ok()
 }
@@ -294,7 +294,7 @@ pub fn handle(paths: &Paths, id: &str) -> Result<()> {
                 #[cfg(target_os = "macos")]
                 if let Some(hours) = crate::paths::read_trimmed(&paths.autoupdate_hours()) {
                     let plist =
-                        crate::system::macos_launch_agent_path("com.Breeze.autoupdate.plist");
+                        crate::system::macos_launch_agent_path("com.mihomo-lite.autoupdate.plist");
                     if fs::read_to_string(plist).is_ok_and(|s| !s.contains("MIHOMO_SCHEDULED"))
                         && crate::system::cmd_autoupdate(paths, &[hours]) != 0
                     {
