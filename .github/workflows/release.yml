@@ -111,7 +111,8 @@ jobs:
         run: |
           cp VERSION dist/
           cd dist
-          clients=(mihomo-lite-windows-setup.exe mihomo-lite-windows-{amd64,arm64}.exe{,.meowz.zip})
+          cp mihomo-lite-windows-setup.exe breeze-windows-setup.exe
+          clients=(breeze-windows-setup.exe mihomo-lite-windows-setup.exe mihomo-lite-windows-{amd64,arm64}.exe{,.meowz.zip})
           for client in "${clients[@]}"; do test -s "$client"; done
           sha256sum "${clients[@]}" > SHA256SUMS.txt
 
@@ -133,7 +134,7 @@ jobs:
           make_latest: false
           fail_on_unmatched_files: true
           body: |
-            [Установщик Windows (x64 и ARM64)](https://github.com/${{ github.repository }}/releases/download/develop-windows/mihomo-lite-windows-setup.exe)
+            [Установщик Windows (x64 и ARM64)](https://github.com/${{ github.repository }}/releases/download/develop-windows/breeze-windows-setup.exe)
 
             Запустите EXE и нажмите «Установить». Архивы Breeze Core клиент загрузит сам при выборе этого ядра.
 
@@ -184,7 +185,8 @@ jobs:
         run: |
           cp VERSION dist/
           cd dist
-          clients=(
+          cp mihomo-lite-windows-setup.exe breeze-windows-setup.exe
+          clients=(breeze-windows-setup.exe
             mihomo-lite-windows-setup.exe
             mihomo-lite-darwin-arm64{,.meowz.zip}
             mihomo-lite-linux-{amd64,arm64}{,-tray}
@@ -194,7 +196,7 @@ jobs:
           if [[ "$GITHUB_REF" == refs/heads/develop ]]; then
             sha256sum "${clients[@]}" > SHA256SUMS.txt
           else
-            sha256sum mihomo-lite-* | grep -v '[.]meowz[.]zip$' > SHA256SUMS.txt
+            sha256sum breeze-windows-setup.exe mihomo-lite-* | grep -v '[.]meowz[.]zip$' > SHA256SUMS.txt
           fi
 
       - name: Publish complete release
@@ -218,12 +220,12 @@ jobs:
               exit 1
             fi
           fi
-          bash meowz/publish.sh
+          bash breeze-core/publish.sh
           repo="https://github.com/$GITHUB_REPOSITORY"
           cat > install.md <<EOF
           ## Установка
 
-          **Windows** · [Скачать установщик EXE для x64 и ARM64]($repo/releases/download/$TAG/mihomo-lite-windows-setup.exe)
+          **Windows** · [Скачать установщик EXE для x64 и ARM64]($repo/releases/download/$TAG/breeze-windows-setup.exe)
 
           Запустите файл и нажмите «Установить». Программа сама выберет версию для вашего компьютера.
 
@@ -235,7 +237,8 @@ jobs:
           EOF
           # GitHub displays the label after # and keeps the original download URL.
           assets=(
-            'dist/mihomo-lite-windows-setup.exe#Windows · Установщик EXE (x64 и ARM64)'
+            'dist/breeze-windows-setup.exe#Windows · Установщик EXE (x64 и ARM64)'
+            'dist/mihomo-lite-windows-setup.exe#Windows · Копия для старых ссылок'
             'dist/mihomo-lite-windows-amd64.exe#Windows x64 · Клиент для ручной установки'
             'dist/mihomo-lite-windows-arm64.exe#Windows ARM64 · Клиент для ручной установки'
             'dist/mihomo-lite-darwin-arm64#macOS Apple Silicon · Клиент для ручной установки'
@@ -268,7 +271,7 @@ jobs:
           make_latest: false
           fail_on_unmatched_files: true
           body: |
-            [Установщик Windows (x64 и ARM64)](https://github.com/${{ github.repository }}/releases/download/develop-windows/mihomo-lite-windows-setup.exe)
+            [Установщик Windows (x64 и ARM64)](https://github.com/${{ github.repository }}/releases/download/develop-windows/breeze-windows-setup.exe)
 
             [Установка предрелиза для macOS и Linux](https://github.com/${{ github.repository }}/blob/develop/README.md#предварительная-сборка-из-develop)
 

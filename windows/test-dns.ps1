@@ -1,6 +1,6 @@
 # Exercise the embedded helper without invoking any Windows networking cmdlet.
 $ErrorActionPreference = 'Stop'
-$source = Get-Content -Raw -LiteralPath "$PSScriptRoot/../meowz/windows-dns.ps1"
+$source = Get-Content -Raw -LiteralPath "$PSScriptRoot/../breeze-core/windows-dns.ps1"
 $helper = [scriptblock]::Create($source.Replace('[void][Console]::In.ReadLine()', 'Wait-TestDisconnect'))
 function Get-NetAdapter([switch]$IncludeHidden) {
     [pscustomobject]@{ InterfaceGuid = 'abc00000-0000-0000-0000-000000000001'; ifIndex = 7 }

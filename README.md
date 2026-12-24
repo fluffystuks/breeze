@@ -46,7 +46,7 @@ curl -fsSL https://raw.githubusercontent.com/fluffystuks/breeze/main/install.sh 
 
 ### Windows (x64 и ARM64)
 
-1. [Скачайте установщик для Windows](https://github.com/fluffystuks/breeze/releases/latest/download/mihomo-lite-windows-setup.exe).
+1. [Скачайте установщик для Windows](https://github.com/fluffystuks/breeze/releases/latest/download/breeze-windows-setup.exe).
 2. Откройте файл и нажмите **Установить**. Нужен интернет. Установщик сам выберет x64 или ARM64.
 3. В окне «Добро пожаловать» добавьте подписку. Значок приложения появится рядом с часами, иногда он скрыт под стрелкой **∧**. Для повторного запуска откройте **Пуск → Breeze**.
 
@@ -336,7 +336,7 @@ MIHOMO_TOAST_PREVIEW=check cargo run --offline
 
 ## Сборка Breeze Core для релиза
 
-CI для macOS и Windows собирает Breeze Core из репозитория `BryanHeBY/MeowZ` по [закреплённому коммиту](meowz/revision) и применяет [патч клиента](meowz/desktop.patch). После изменений в соседнем репозитории MeowZ выполните `bash meowz/sync.sh` из корня Breeze, проверьте патч и включите его в коммит клиента. Скрипт экспортирует изменения отслеживаемых Rust-файлов в `crates/`. Новые файлы и изменения зависимостей нужно учесть отдельно.
+CI для macOS и Windows собирает Breeze Core из репозитория `BryanHeBY/MeowZ` по [закреплённому коммиту](breeze-core/revision) и применяет [патч клиента](breeze-core/desktop.patch). После изменений в соседнем репозитории MeowZ выполните `bash breeze-core/sync.sh` из корня Breeze, проверьте патч и включите его в коммит клиента. Скрипт экспортирует изменения отслеживаемых Rust-файлов в `crates/`. Новые файлы и изменения зависимостей нужно учесть отдельно.
 
 Для стабильных версий CI публикует архивы в техническом предрелизе `meowz-packages`. Имя архива содержит его SHA-256. Старые архивы нужны выпущенным клиентам.
 

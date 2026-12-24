@@ -11,7 +11,7 @@ while read -r run commit; do
   source_tree=$(gh api "$repo/git/commits/$commit" --jq .tree.sha)
   [[ "$source_tree" == "$tree" ]] || continue
   gh run download "$run" --name macos-stable-candidate --dir dist
-  python3 meowz/package.py --verify "$asset"
+  python3 breeze-core/package.py --verify "$asset"
   grep -aqF meowz-packages "dist/$asset"
   echo "Reusing macOS from develop run $run ($commit, tree $tree)"
   echo "found=true" >> "$GITHUB_OUTPUT"

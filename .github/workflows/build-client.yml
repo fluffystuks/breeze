@@ -80,7 +80,7 @@ jobs:
         id: kernel
         shell: bash
         run: |
-          echo "revision=$(cat meowz/revision)" >> "$GITHUB_OUTPUT"
+          echo "revision=$(cat breeze-core/revision)" >> "$GITHUB_OUTPUT"
           echo "rust=$(rustc +stable -V | cut -d ' ' -f2)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
@@ -109,19 +109,19 @@ jobs:
             kernel-src/target/${{ inputs.target }}/release/meowz
             kernel-src/target/${{ inputs.target }}/release/meowz.exe
             kernel-src/wintun
-          key: meowz-${{ inputs.os }}-${{ inputs.target }}-${{ steps.kernel.outputs.rust }}-${{ hashFiles('meowz/revision', 'meowz/desktop.patch', 'meowz/windows-dns.*', 'meowz/build.sh') }}
+          key: meowz-${{ inputs.os }}-${{ inputs.target }}-${{ steps.kernel.outputs.rust }}-${{ hashFiles('breeze-core/revision', 'breeze-core/desktop.patch', 'breeze-core/windows-dns.*', 'breeze-core/build.sh') }}
 
       - name: Build patched MeowZ
         if: runner.os != 'Linux' && steps.kernel-cache.outputs.cache-hit != 'true'
         shell: bash
         env:
           MEOWZ_TARGET: ${{ inputs.target }}
-        run: bash meowz/build.sh
+        run: bash breeze-core/build.sh
 
       - name: Verify and package MeowZ
         if: runner.os != 'Linux'
         shell: bash
-        run: python meowz/package.py "${{ inputs.target }}" "${{ inputs.asset }}"
+        run: python breeze-core/package.py "${{ inputs.target }}" "${{ inputs.asset }}"
 
       - name: Build release binary
         env:
@@ -137,7 +137,7 @@ jobs:
 
       - name: Verify client and MeowZ package match
         if: runner.os != 'Linux'
-        run: python meowz/package.py --verify "${{ inputs.asset }}"
+        run: python breeze-core/package.py --verify "${{ inputs.asset }}"
 
       - name: Build Linux desktop client
         if: runner.os == 'Linux'
@@ -164,7 +164,7 @@ jobs:
             echo "::error::Stable client still matches preview"
             exit 1
           fi
-          python3 meowz/package.py --verify "$ASSET"
+          python3 breeze-core/package.py --verify "$ASSET"
 
       - name: Upgrade to the candidate artifact
         if: runner.os == 'macOS' || (runner.os == 'Linux' && github.ref != 'refs/heads/develop')

@@ -5,14 +5,14 @@
 ```bash
 set -eo pipefail
 bench=$(mktemp -d)
-git -C ../MeowZ archive "$(cat meowz/revision)" | tar -xf - -C "$bench"
-git -C "$bench" apply "$PWD/meowz/desktop.patch"
+git -C ../MeowZ archive "$(cat breeze-core/revision)" | tar -xf - -C "$bench"
+git -C "$bench" apply "$PWD/breeze-core/desktop.patch"
 (cd "$bench" && cargo +stable build --release --locked --bin meowz)
 cp "$bench/target/release/meowz" "$bench/baseline"
 git -C "$bench" apply "$PWD/tests/memprof/diagnostic.patch"
 (cd "$bench" && cargo +stable build --release --locked --bin meowz)
 diag="$bench/target/release/meowz"
-shasum -a 256 meowz/desktop.patch tests/memprof/diagnostic.patch
+shasum -a 256 breeze-core/desktop.patch tests/memprof/diagnostic.patch
 ```
 
 Диагностический бинарник предназначен только для стенда. Он добавляет в хранилище тестовый CA из переменной MEMPROF_CA и пишет события кеша в stderr. Не устанавливать его и не включать диагностический патч в desktop.patch. После эксперимента временную копию сборки можно удалить.
