@@ -2,3 +2,5 @@ meowz/revision text eol=lf
 meowz/desktop.patch text eol=lf whitespace=-blank-at-eol
 meowz/sync.sh text eol=lf
 meowz/build.sh text eol=lf
+meowz/windows-dns.patch text eol=lf whitespace=-blank-at-eol
+meowz/windows-dns.ps1 text eol=lf

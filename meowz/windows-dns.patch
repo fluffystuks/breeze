@@ -73,7 +73,7 @@ index d7b710c4..0941dab8 100644
          #[cfg(target_os = "macos")]
          {
 @@ -322,291 +300,27 @@ impl Drop for DnsGuard {
-
+ 
  #[cfg(target_os = "windows")]
  mod windows {
 -    use std::process::Command;
@@ -384,7 +384,7 @@ index d7b710c4..0941dab8 100644
 +        Err(io::Error::other("Windows DNS helper failed to initialize"))
      }
  }
-
+ 
 diff --git a/crates/meowz-listener/src/tun/mod.rs b/crates/meowz-listener/src/tun/mod.rs
 index 921b9c6e..63a0c43c 100644
 --- a/crates/meowz-listener/src/tun/mod.rs
