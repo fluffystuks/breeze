@@ -1987,6 +1987,50 @@ index ae00c0608772a2578e4b9150de8309aa649fb4c4..42654883368f65f6fc0ac53c46e089d7
      // A vision node whose configured mux pool is `only-tcp` has no
      // accepted wire shape — the pool declines UDP, the transient
      // session is skipped (a configured pool wins), and strict servers
+diff --git a/crates/meowz-transport/src/reality_hello.rs b/crates/meowz-transport/src/reality_hello.rs
+index e094b5179dc330c542599c0918e21003dbff7178..c54cd63f2dc55f1c62a0759e1a3aec0b8a1c1c47 100644
+--- a/crates/meowz-transport/src/reality_hello.rs
++++ b/crates/meowz-transport/src/reality_hello.rs
+@@ -506,6 +506,8 @@ pub(crate) fn build_client_hello(
+                     (grease.extension2, vec![0])
+                 }
+             }
++            // RFC 6066 §3 excludes IP literals from the SNI HostName.
++            Ext::ServerName if params.server_name.parse::<std::net::IpAddr>().is_ok() => continue,
+             Ext::ServerName => (0, server_name_data(params.server_name)?),
+             Ext::ExtendedMasterSecret => (23, Vec::new()),
+             Ext::RenegotiationInfo => (0xff01, vec![0]),
+@@ -724,10 +726,14 @@ mod tests {
+     }
+ 
+     fn build(profile: HelloProfile, alpn: &[String]) -> Vec<u8> {
++        build_for_host(profile, alpn, "example.com")
++    }
++
++    fn build_for_host(profile: HelloProfile, alpn: &[String], server_name: &str) -> Vec<u8> {
+         build_client_hello(
+             profile,
+             &HelloParams {
+-                server_name: "example.com",
++                server_name,
+                 alpn,
+                 random: &[7u8; 32],
+                 x25519_public: &[3u8; 32],
+@@ -1018,6 +1024,14 @@ mod tests {
+         assert_eq!(ext(&parsed, 16), b"\x00\x03\x02h2");
+     }
+ 
++    #[test]
++    fn ip_literals_omit_server_name() {
++        for host in ["192.0.2.1", "2001:db8::1"] {
++            let parsed = parse(&build_for_host(HelloProfile::Edge, &[], host));
++            assert!(!ext_ids(&parsed).contains(&0));
++        }
++    }
++
+     #[test]
+     fn server_name_extension_carries_the_host() {
+         let parsed = parse(&build(HelloProfile::Safari, &[]));
 diff --git a/crates/meowz-tunnel/src/rule_ir.rs b/crates/meowz-tunnel/src/rule_ir.rs
 index a983957b07a9e75e177f752fdaddcc2b5819735c..3ee87ae9d692566d4e2b6de97f2f8916e8119eac 100644
 --- a/crates/meowz-tunnel/src/rule_ir.rs
