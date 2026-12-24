@@ -6,7 +6,36 @@ use crate::paths::{write_utf8_file, Paths};
 use std::fs;
 
 pub const CONNECT: &str = "tray-connect.on";
-pub const MUTED: &str = "tray-muted.on";
+const MUTED: &str = "tray-muted.on";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Notifications {
+    All,
+    Quiet,
+    Errors,
+}
+
+impl Notifications {
+    pub(super) fn load(paths: &Paths) -> Self {
+        let file = paths.cfg_dir.join(MUTED);
+        // Older clients used the presence of this file to mute ordinary messages.
+        if !file.exists() {
+            Self::All
+        } else if crate::paths::read_trimmed(&file).as_deref() == Some("quiet") {
+            Self::Quiet
+        } else {
+            Self::Errors
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::All => "Все",
+            Self::Quiet => "Тихие",
+            Self::Errors => "Только ошибки",
+        }
+    }
+}
 
 #[cfg(windows)]
 static STARTUP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -148,7 +177,17 @@ fn clipboard_requires_one_https_url() {
 pub fn handle(paths: &Paths, id: &str) -> Result<()> {
     match id {
         "connect" => return toggle(paths, CONNECT).map_err(|_| FAILED),
-        "mute" => return toggle(paths, MUTED).map_err(|_| FAILED),
+        "notifications:all" => {
+            let file = paths.cfg_dir.join(MUTED);
+            if file.try_exists().map_err(|_| FAILED)? {
+                fs::remove_file(file).map_err(|_| FAILED)?;
+            }
+            return Ok(());
+        }
+        "notifications:quiet" | "notifications:errors" => {
+            let value = if id == "notifications:quiet" { "quiet\n" } else { "1\n" };
+            return write_utf8_file(&paths.cfg_dir.join(MUTED), value).map_err(|_| FAILED);
+        }
         "startup" => {
             let mode = if startup().ok_or(FAILED)? {
                 "off"
@@ -364,14 +403,27 @@ fn settings_survive_client_replacement() {
         cfg_dir: home.0.clone(),
         mihomo_bin: home.0.join("missing"),
     };
-    for (action, file) in [("connect", CONNECT), ("mute", MUTED)] {
-        handle(&paths, action).unwrap();
-        let other = Paths {
-            cfg_dir: home.0.clone(),
-            mihomo_bin: home.0.join("replacement"),
-        };
-        assert!(other.cfg_dir.join(file).exists());
-        handle(&other, action).unwrap();
-        assert!(!paths.cfg_dir.join(file).exists());
+    let other = Paths {
+        cfg_dir: home.0.clone(),
+        mihomo_bin: home.0.join("replacement"),
+    };
+    handle(&paths, "connect").unwrap();
+    assert!(other.cfg_dir.join(CONNECT).exists());
+    handle(&other, "connect").unwrap();
+    assert!(!paths.cfg_dir.join(CONNECT).exists());
+
+    use Notifications::*;
+    assert_eq!(Notifications::load(&paths), All);
+    fs::write(paths.cfg_dir.join(MUTED), "1\n").unwrap();
+    assert_eq!(Notifications::load(&other), Errors);
+    for (action, expected) in [
+        ("notifications:quiet", Quiet),
+        ("notifications:errors", Errors),
+        ("notifications:all", All),
+    ] {
+        for _ in 0..2 {
+            handle(&paths, action).unwrap();
+            assert_eq!(Notifications::load(&other), expected);
+        }
     }
 }

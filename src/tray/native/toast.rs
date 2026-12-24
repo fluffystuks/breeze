@@ -59,7 +59,15 @@ impl Toast {
             status,
         }
     }
-    pub(super) fn is_error(&self) -> bool { self.kind == Error }
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) fn visible_in(&self, mode: super::preferences::Notifications) -> bool {
+        use super::preferences::Notifications::*;
+        match self.kind {
+            Error | Pending | Switch | UpToDate => true,
+            Available | Warning => mode != Errors,
+            Success | Inactive => mode == All,
+        }
+    }
     #[cfg(any(windows, target_os = "macos"))]
     pub(super) fn settings_error(reason: &str) -> Self {
         Self::new(Error, "Не удалось выполнить действие", reason, "ERR")
@@ -800,5 +808,19 @@ mod tests {
             c.handle(Input::Close);
             assert!(c.active.is_none());
         }
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn notification_modes_filter_routine_messages() {
+    use super::preferences::Notifications::*;
+    for mode in [All, Quiet, Errors] {
+        assert!(Toast::current().visible_in(mode));
+        assert!(Toast::connection_error("error").visible_in(mode));
+        assert_eq!(Toast::available("2").visible_in(mode), mode != Errors);
+        assert_eq!(Toast::off().visible_in(mode), mode == All);
+        assert_eq!(Toast::connected("", None).visible_in(mode), mode == All);
+        assert_eq!(Toast::subscription(None).visible_in(mode), mode == All);
     }
 }

@@ -837,11 +837,11 @@ mod native {
         assert!(waiting.indicator().1.contains("Подключение"));
     }
 
-    fn notifications(paths: &Paths) -> bool {
+    fn notifications(paths: &Paths, toast: &Toast) -> bool {
         #[cfg(any(windows, target_os = "macos"))]
-        return !paths.cfg_dir.join(preferences::MUTED).exists();
+        return toast.visible_in(preferences::Notifications::load(paths));
         #[cfg(target_os = "linux")]
-        { let _ = paths; true }
+        { let _ = (paths, toast); true }
     }
 
     #[cfg(any(windows, target_os = "macos"))]
@@ -1116,7 +1116,7 @@ mod native {
                         }
                     }
                     UserEvent::Toast(t) => {
-                        if notifications(&paths) || t.is_error() { center.show(t); }
+                        if notifications(&paths, &t) { center.show(t); }
                     }
                     #[cfg(any(windows, target_os = "macos"))]
                     UserEvent::PreferencesReady(error) => {
@@ -1194,9 +1194,10 @@ mod native {
                             if st.connection_ready() || expired {
                                 awaiting_connection = None;
                             }
-                            if notifications(&paths) && !expired && next == Indicator::Active {
+                            if !expired && next == Indicator::Active {
                                 let server = st.endpoint.as_deref().unwrap_or("");
-                                center.show(Toast::connected(server, st.delays.get(server).copied()));
+                                let toast = Toast::connected(server, st.delays.get(server).copied());
+                                if notifications(&paths, &toast) { center.show(toast); }
                             }
                         }
                         let target = if starting || awaiting_connection.is_some() { "WAIT" } else { st.light() };
@@ -1346,7 +1347,8 @@ mod native {
                                 thread::spawn(move || {
                                     let error = preferences::handle(&paths, &action).err();
                                     let _ = reply.send_event(UserEvent::PreferencesReady(error));
-                                    if action.contains(':') && !action.starts_with("hours:") {
+                                    if action.contains(':') && !action.starts_with("hours:")
+                                        && !action.starts_with("notifications:") {
                                         let state = fetch_state(&paths, &cached_update(&paths));
                                         if error.is_none() && action.starts_with("use:") {
                                             let _ = reply.send_event(UserEvent::Toast(Toast::subscription(state.server_count)));

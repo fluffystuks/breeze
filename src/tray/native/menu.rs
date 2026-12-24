@@ -427,6 +427,12 @@ fn subscriptions(paths: &Paths, ready: bool) -> (Entry, Option<[String; 2]>) {
 fn preferences(paths: &Paths) -> Vec<Entry> {
     use super::preferences::*;
     let startup = startup();
+    use Notifications::*;
+    let current = Notifications::load(paths);
+    let modes = [("all", All), ("quiet", Quiet), ("errors", Errors)]
+        .into_iter()
+        .map(|(id, mode)| check(format!("pref:notifications:{id}"), mode.label(), true, mode == current))
+        .collect();
     vec![
         check(
             "pref:startup",
@@ -440,12 +446,7 @@ fn preferences(paths: &Paths) -> Vec<Entry> {
             true,
             paths.cfg_dir.join(CONNECT).exists(),
         ),
-        check(
-            "pref:mute",
-            "Уведомления",
-            true,
-            !paths.cfg_dir.join(MUTED).exists(),
-        ),
+        Entry::Submenu(format!("Уведомления · {}", current.label()), modes),
     ]
 }
 
