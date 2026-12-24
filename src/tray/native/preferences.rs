@@ -186,21 +186,22 @@ pub fn handle(paths: &Paths, id: &str) -> Result<()> {
     }
     let (action, key) = id.split_once(':').ok_or(FAILED)?;
     let old = Accounts::load(paths).map_err(|_| FAILED)?;
+    let previous = old.entries.iter().find(|a| a.id() == key);
     let name = if action == "add" {
         String::new()
     } else {
-        old.entries
-            .iter()
-            .find(|a| a.id() == key)
-            .ok_or(BUSY)?
-            .name
-            .clone()
+        previous.ok_or(BUSY)?.name.clone()
     };
     let url = if matches!(action, "add" | "replace") {
         Some(clipboard()?)
     } else {
         None
     };
+    if action == "replace"
+        && previous.is_some_and(|a| Some(&a.url) == url.as_ref())
+    {
+        return Ok(());
+    }
     let new_name = match action {
         "add" | "rename" => {
             let initial = if action == "add" { "Авто" } else { &name };
@@ -242,7 +243,6 @@ pub fn handle(paths: &Paths, id: &str) -> Result<()> {
     let automatic = new_name
         .as_deref()
         .is_some_and(|s| s.to_lowercase() == "авто");
-    let previous = old.entries.iter().find(|a| a.id() == key);
     // Fetch before taking the update lock. Activation already downloads the profile.
     let preview_url = match action {
         "add" if automatic && old.active.is_some() => url.as_deref(),
