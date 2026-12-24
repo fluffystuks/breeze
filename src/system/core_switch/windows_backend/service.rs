@@ -207,7 +207,7 @@ pub(super) fn start(paths: &Paths, core: Core) -> Result<()> {
     if !status.status.success() {
         return Err("Не удалось запустить службу mihomo-lite".into());
     }
-    if !wait_for_api(paths) || PlatformService(paths).running()? != Some(core) {
+    if !wait_for_core_api(paths, core) || PlatformService(paths).running()? != Some(core) {
         let _ = stop();
         return Err(format!("{} не подтвердил готовность API", core.name()));
     }
@@ -219,7 +219,7 @@ pub(super) fn stop() -> Result<()> {
         r#"$s = Get-Service -Name 'mihomo-lite'
         if ($s.Status -ne 'Stopped') {
             $s.Stop()
-            $s.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(15))
+            $s.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(35))
         }"#,
     )?;
     Ok(())

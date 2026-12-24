@@ -20,7 +20,7 @@ extern "system" {
     fn ShowWindow(window: isize, command: i32) -> i32;
 }
 
-// MeowZ listens for Ctrl+C. Only signal its private console, never a user's shell.
+// Both cores listen for Ctrl+C. Only signal their private console, never a user's shell.
 fn interrupt(pid: u32) -> bool {
     let mut processes = [0u32; 2];
     // SAFETY: this short-lived GUI helper has no console. The buffer holds two PIDs.
@@ -111,7 +111,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     const CREATE_NO_WINDOW: u32 = 0x08000000;
-    if meowz {
+    if mode == "core" || mode == "core-config" {
         // SAFETY: the launcher owns this console. Its child inherits it until shutdown.
         unsafe {
             if AllocConsole() == 0 {

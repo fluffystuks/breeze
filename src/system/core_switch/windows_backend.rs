@@ -315,6 +315,22 @@ pub(crate) fn check_trial(paths: &Paths) -> Result<()> {
     }
 }
 
+// Cold PowerShell DNS setup can outlast the normal four-second API probe.
+fn wait_for_core_api(paths: &Paths, core: Core) -> bool {
+    let started = std::time::Instant::now();
+    loop {
+        if wait_for_api(paths) {
+            return true;
+        }
+        if core != Core::MeowZ
+            || started.elapsed() >= Duration::from_secs(30)
+            || windows_process::running() != Ok(Some(core))
+        {
+            return false;
+        }
+    }
+}
+
 pub(crate) fn lifecycle(paths: &Paths, start: bool) -> std::result::Result<(), LifecycleError> {
     paths.ensure_cfg_dir().map_err(|e| e.to_string())?;
     let _lock = update_lock(paths)?;
@@ -357,24 +373,19 @@ impl PlatformService<'_> {
             return Ok(());
         }
         let bin = literal(&absolute(&core.binary(self.0))?);
-        let stop = match core {
-            Core::Mihomo => "Stop-Process -InputObject $p[0] -Force".to_owned(),
-            Core::MeowZ => {
-                let launcher = install_launcher(self.0).map_err(|e| e.to_string())?;
-                format!(
-                    "$signal = Start-Process -FilePath {} -ArgumentList @('interrupt', $p[0].Id) -PassThru; \
-                     $signal.WaitForExit(); if ($signal.ExitCode -ne 0) {{ exit 4 }}",
-                    literal(&launcher)
-                )
-            }
-        };
+        let launcher = install_launcher(self.0).map_err(|e| e.to_string())?;
+        let stop = format!(
+            "$signal = Start-Process -FilePath {} -ArgumentList @('interrupt', $p[0].Id) -PassThru; \
+             $signal.WaitForExit(); if ($signal.ExitCode -ne 0) {{ exit 4 }}",
+            literal(&launcher)
+        );
         elevated(&format!(
             "$ErrorActionPreference = 'Stop'; \
              $p = @(Get-Process {} -ErrorAction SilentlyContinue); \
              if ($p.Count -eq 0) {{ exit 0 }}; \
              if ($p.Count -ne 1 -or $p[0].Path -ne {bin}) {{ exit 2 }}; \
              {stop}; \
-             if (!$p[0].WaitForExit(10000)) {{ exit 3 }}",
+             if (!$p[0].WaitForExit(30000)) {{ exit 3 }}",
             core.name(),
         ))?;
         if self.running()?.is_some() {
@@ -422,7 +433,7 @@ impl PlatformService<'_> {
             literal(&home),
             literal(&config),
         ))?;
-        if !wait_for_api(self.0) || self.running()? != Some(core) {
+        if !wait_for_core_api(self.0, core) || self.running()? != Some(core) {
             return Err(format!("{} не подтвердил готовность API", core.name()));
         }
         Ok(())

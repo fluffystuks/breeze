@@ -109,7 +109,7 @@ jobs:
             kernel-src/target/${{ inputs.target }}/release/meowz
             kernel-src/target/${{ inputs.target }}/release/meowz.exe
             kernel-src/wintun
-          key: meowz-${{ inputs.os }}-${{ inputs.target }}-${{ steps.kernel.outputs.rust }}-${{ hashFiles('meowz/revision', 'meowz/desktop.patch', 'meowz/build.sh') }}
+          key: meowz-${{ inputs.os }}-${{ inputs.target }}-${{ steps.kernel.outputs.rust }}-${{ hashFiles('meowz/revision', 'meowz/desktop.patch', 'meowz/windows-dns.*', 'meowz/build.sh') }}
 
       - name: Build patched MeowZ
         if: runner.os != 'Linux' && steps.kernel-cache.outputs.cache-hit != 'true'
@@ -231,6 +231,7 @@ jobs:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           & ./windows/test-update-service-meowz.ps1
+          & ./windows/test-dns.ps1
           & ./windows/test-service.ps1
 
       - name: Check Windows installer and launcher migration

@@ -57,7 +57,7 @@ fn report(handle: Handle, state: u32, error: u32) -> bool {
         error,
         detail: 0,
         checkpoint: u32::from(pending),
-        hint: if pending { 15000 } else { 0 },
+        hint: if pending { 35000 } else { 0 },
     };
     unsafe { SetServiceStatus(handle, &status) != 0 }
 }
@@ -127,7 +127,7 @@ fn supervise(handle: Handle, event: Handle, core: &[u8]) -> Result<(), u32> {
             // Install the ignore flag only after spawning the child.
             if super::SetConsoleCtrlHandler(0, 1) != 0 && super::GenerateConsoleCtrlEvent(0, 0) != 0
             {
-                WaitForMultipleObjects(1, handles[1..].as_ptr(), 0, 8000);
+                WaitForMultipleObjects(1, handles[1..].as_ptr(), 0, 30000);
             }
         }
         let _ = child.kill();

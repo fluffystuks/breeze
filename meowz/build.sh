@@ -3,6 +3,10 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../kernel-src"
 git apply --index --whitespace=error ../meowz/desktop.patch
+if [[ "$MEOWZ_TARGET" == *-windows-* ]]; then
+  git apply --index --whitespace=error ../meowz/windows-dns.patch
+  cp ../meowz/windows-dns.ps1 crates/meowz-listener/src/tun/
+fi
 if [[ "$MEOWZ_TARGET" == aarch64-pc-windows-msvc ]]; then
   # BoringSSL's assembly sources fail to link with the ARM64 VS generator.
   toolchain="$(mktemp)"
