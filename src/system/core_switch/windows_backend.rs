@@ -374,9 +374,18 @@ impl PlatformService<'_> {
         }
         let bin = literal(&absolute(&core.binary(self.0))?);
         let launcher = install_launcher(self.0).map_err(|e| e.to_string())?;
+        // Older mihomo builds may ignore Ctrl+C. Keep the validated process
+        // handle for the fallback, never terminate by name or recycled PID.
+        let finish = match core {
+            Core::Mihomo => {
+                "if ($signal.ExitCode -ne 0 -or !$p[0].WaitForExit(8000)) { \
+                    if (!$p[0].HasExited) { $p[0].Kill() } }"
+            }
+            Core::MeowZ => "if ($signal.ExitCode -ne 0) { exit 4 }",
+        };
         let stop = format!(
             "$signal = Start-Process -FilePath {} -ArgumentList @('interrupt', $p[0].Id) -PassThru; \
-             $signal.WaitForExit(); if ($signal.ExitCode -ne 0) {{ exit 4 }}",
+             $signal.WaitForExit(); {finish}",
             literal(&launcher)
         );
         elevated(&format!(
@@ -384,7 +393,7 @@ impl PlatformService<'_> {
              $p = @(Get-Process {} -ErrorAction SilentlyContinue); \
              if ($p.Count -eq 0) {{ exit 0 }}; \
              if ($p.Count -ne 1 -or $p[0].Path -ne {bin}) {{ exit 2 }}; \
-             {stop}; \
+             $null = $p[0].Handle; {stop}; \
              if (!$p[0].WaitForExit(30000)) {{ exit 3 }}",
             core.name(),
         ))?;

@@ -101,7 +101,7 @@ fn supervise(handle: Handle, event: Handle, core: &[u8]) -> Result<(), u32> {
     }
     // Private console for graceful Ctrl+C. Session 0 has no interactive desktop.
     unsafe {
-        if super::AllocConsole() == 0 {
+        if super::AllocConsole() == 0 || super::SetConsoleCtrlHandler(0, 0) == 0 {
             return Err(6);
         }
     }

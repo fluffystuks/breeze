@@ -114,7 +114,8 @@ fn main() -> ExitCode {
     if mode == "core" || mode == "core-config" {
         // SAFETY: the launcher owns this console. Its child inherits it until shutdown.
         unsafe {
-            if AllocConsole() == 0 {
+            // Clear the inherited Ctrl+C ignore flag before the core inherits it.
+            if AllocConsole() == 0 || SetConsoleCtrlHandler(0, 0) == 0 {
                 return ExitCode::FAILURE;
             }
             ShowWindow(GetConsoleWindow(), 0);
