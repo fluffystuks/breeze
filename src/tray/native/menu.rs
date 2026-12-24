@@ -235,6 +235,38 @@ fn update_available(st: &TrayState) -> bool {
     !st.available_update.is_empty() && is_version_greater(&st.available_update, VERSION)
 }
 
+#[cfg(any(windows, test))]
+fn service_item(installed: bool, state: &TrayState) -> Entry {
+    if installed {
+        item("service_status", "Служба VPN установлена", false)
+    } else if state.running {
+        item("service_status", "Для установки службы отключите VPN", false)
+    } else {
+        item(
+            "tool:install-service",
+            "Установить службу VPN для запуска без запроса прав…",
+            state.process_error.is_none(),
+        )
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn service_install_requires_stopped_vpn_and_missing_service() {
+    let mut state = TrayState::default();
+    let enabled = |installed, state: &TrayState| {
+        matches!(service_item(installed, state), Entry::Item { id, enabled: true, .. }
+            if id == "tool:install-service")
+    };
+    assert!(enabled(false, &state));
+    assert!(!enabled(true, &state));
+    state.running = true;
+    assert!(!enabled(false, &state));
+    state.running = false;
+    state.process_error = Some("unknown".into());
+    assert!(!enabled(false, &state));
+}
+
 fn build_settings(
     paths: &Paths,
     st: &TrayState,
@@ -268,6 +300,10 @@ fn build_settings(
         settings.push(item("section:connection", "ПОДКЛЮЧЕНИЕ", false));
     }
     append_cores(&mut settings, st);
+    #[cfg(windows)]
+    if let Some(installed) = crate::system::core_switch::windows_backend::service_menu_state(paths) {
+        settings.push(service_item(installed, st));
+    }
     #[cfg(any(windows, target_os = "macos"))]
     {
         settings.push(interval_menu(paths));

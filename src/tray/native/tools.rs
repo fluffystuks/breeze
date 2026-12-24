@@ -65,7 +65,8 @@ pub(super) fn reports(ready: bool) -> Entry {
     )
 }
 pub(super) fn mutating(id: &str) -> bool {
-    id.starts_with("preset:")
+    (cfg!(windows) && id == "install-service")
+        || id.starts_with("preset:")
         || id.starts_with("core:")
         || matches!(id, "direct" | "vpn" | "block" | "rules" | "upgrade")
 }
@@ -342,6 +343,18 @@ pub(super) fn change(paths: &Paths, id: &str) -> Result<Option<&'static str>> {
     }
     match id {
         "direct" | "vpn" | "block" | "rules" => edit(paths, id),
+        #[cfg(windows)]
+        "install-service" => {
+            let prompt = "Установить службу VPN? После подтверждения Windows подключение и отключение VPN не потребуют прав администратора.\n\nСлужба запускает установленные ядра от имени LocalSystem. Используйте только доверенные профили и подписки.";
+            if dialog("confirm", prompt, "")?.is_none() {
+                return Ok(None);
+            }
+            if let Err(error) = core_switch::windows_backend::install_service(paths) {
+                window("Не удалось установить службу VPN", &redact(&error), false)?;
+                return Ok(None);
+            }
+            Ok(Some("Служба VPN установлена"))
+        }
         _ => core(paths, id),
     }
 }

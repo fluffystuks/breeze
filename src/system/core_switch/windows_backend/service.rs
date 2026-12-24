@@ -8,7 +8,7 @@ fn location() -> Result<PathBuf> {
     )
 }
 
-fn default_home(paths: &Paths) -> bool {
+pub(super) fn default_home(paths: &Paths) -> bool {
     std::env::var_os("LOCALAPPDATA")
         .is_some_and(|p| PathBuf::from(p).join("mihomo") == paths.cfg_dir)
 }
@@ -60,7 +60,7 @@ pub(super) fn login(paths: &Paths, action: &str) -> Result<bool> {
         $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\Microsoft\Windows\CurrentVersion\Run')
         $name = 'mihomo-lite-service'
         {change}
-        if ($key.GetValue($name)) {{ 'on' }} else {{ 'off' }}
+        if ($null -ne $key.GetValue($name)) {{ 'on' }} else {{ 'off' }}
         $key.Close()"#
     ))?;
     match result.as_str() {
@@ -152,16 +152,20 @@ pub(super) fn configure(paths: &Paths, action: &str) -> Result<()> {
         literal(&paths.cfg_dir),
         include_str!("../../../../windows/service.ps1")
     );
-    if migrate {
+    // Keep an existing Run command intact until elevation succeeds.
+    let existing = migrate && login(paths, "status")?;
+    if migrate && !existing {
         login(paths, "on")?;
     }
     if let Err(e) = elevated(&code) {
-        if migrate {
+        if migrate && !existing {
             login(paths, "off")?;
         }
         return Err(e);
     }
-    if remove {
+    if existing {
+        login(paths, "on")?;
+    } else if remove {
         login(paths, "off")?;
     }
     if installed(paths)? == remove {

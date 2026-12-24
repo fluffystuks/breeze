@@ -14,8 +14,8 @@ class Setup : Form
     readonly Label status = new Label { Left = 24, Top = 65, Width = 420, Height = 50 };
     readonly ProgressBar progress = new ProgressBar { Left = 24, Top = 118, Width = 420, Height = 6 };
     readonly CheckBox service = new CheckBox {
-        Left = 24, Top = 136, Width = 420, Height = 44,
-        Text = "Установить службу VPN и оба ядра для переключения без повторных запросов прав администратора"
+        Left = 24, Top = 136, Width = 420, Height = 54, Checked = true,
+        Text = "Установить службу VPN и оба ядра. Служба запускает VPN с системными правами без повторных запросов UAC."
     };
     readonly Button install = new Button { Left = 310, Top = 199, Width = 134, Height = 34, Text = "Установить" };
 
@@ -64,7 +64,7 @@ class Setup : Form
             $ErrorActionPreference = 'Stop'
             [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
             $reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8)
-            try { $script = [scriptblock]::Create($reader.ReadToEnd()) } finally { $reader.Dispose() }
+            try { $script = [scriptblock]::Create($reader.ReadToEnd().TrimStart([char]0xFEFF)) } finally { $reader.Dispose() }
             & $script -Desktop";
         if (installService) command += " -InstallService";
 #if DEVELOP

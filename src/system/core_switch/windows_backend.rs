@@ -5,6 +5,17 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 
 mod service;
 
+pub(crate) fn service_menu_state(paths: &Paths) -> Option<bool> {
+    if !service::default_home(paths) {
+        return None;
+    }
+    service::installed(paths).ok()
+}
+
+pub(crate) fn install_service(paths: &Paths) -> Result<()> {
+    service::configure(paths, "install")
+}
+
 pub(crate) fn cmd_service(paths: &Paths, args: &[String]) -> i32 {
     let action = match args {
         [] => "status",
