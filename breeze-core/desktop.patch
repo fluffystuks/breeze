@@ -1929,6 +1929,37 @@ index 103ad2312bf6c1c86aafa50e5fa01bb1ee4b7ee2..6cf57b6022fcc3fbb80bb5a4b7a23b76
          assert!(
              metadata.host.is_empty(),
              "a remote pre-clearing shape must force clearing even when the \
+diff --git a/crates/meowz-listener/tests/http_connect.rs b/crates/meowz-listener/tests/http_connect.rs
+index 059b5e4a4c0470025afecb19d6727e40f701ed19..480ce4c17c95196daf6efe2742837d463bbbe36c 100644
+--- a/crates/meowz-listener/tests/http_connect.rs
++++ b/crates/meowz-listener/tests/http_connect.rs
+@@ -50,7 +50,7 @@ async fn http_connect_proxies_bytes_to_echo_server() {
+     });
+ 
+     // 4. Send HTTP CONNECT targeting the echo server's IP:port.
+-    let request = format!("CONNECT {echo_addr} HTTP/1.1\r\nHost: {echo_addr}\r\n\r\n");
++    let request = format!("CONNECT {echo_addr} HTTP/1.1\r\nHost: {echo_addr}\r\n\r\nearly");
+     client_stream.write_all(request.as_bytes()).await.unwrap();
+ 
+     // 5. Read until we see the response status line ("200 Connection established").
+@@ -71,6 +71,17 @@ async fn http_connect_proxies_bytes_to_echo_server() {
+         "expected 200 Connection established, got: {response_str}"
+     );
+ 
++    // Wait for the pipelined bytes before sending any further payload.
++    let mut early = [0; 5];
++    tokio::time::timeout(
++        std::time::Duration::from_secs(2),
++        client_stream.read_exact(&mut early),
++    )
++    .await
++    .expect("pipelined CONNECT data stalled")
++    .unwrap();
++    assert_eq!(&early, b"early");
++
+     // 6. Tunnel is live — write probe bytes and read the echo.
+     let probe = b"hello-http-connect";
+     client_stream.write_all(probe).await.unwrap();
 diff --git a/crates/meowz-proxy/src/health.rs b/crates/meowz-proxy/src/health.rs
 index 5bbc57f77a4e9bb4c06c0afd1d31e9066b37ebef..7801ad0f8b97d368904adef01560c0133022acf3 100644
 --- a/crates/meowz-proxy/src/health.rs
@@ -2155,7 +2186,7 @@ index 5013d2349477e693a8a877a9e5a9dbd04b4f17d0..02719265971c7858878739f5204f73e3
              &self.process_policy(),
          );
 diff --git a/crates/meowz-tunnel/src/tcp.rs b/crates/meowz-tunnel/src/tcp.rs
-index a5d8175c4a62f5a59dc52d09d5c15ef47c18c16b..1a3233d9908a159e82cc030571d4c842d28c1a06 100644
+index a5d8175c4a62f5a59dc52d09d5c15ef47c18c16b..7e21ee9c7a88f59f747ad33f534515b99b678703 100644
 --- a/crates/meowz-tunnel/src/tcp.rs
 +++ b/crates/meowz-tunnel/src/tcp.rs
 @@ -61,7 +61,10 @@ pub(crate) const MAX_CHAIN_HOPS: usize = 16;
@@ -2170,6 +2201,21 @@ index a5d8175c4a62f5a59dc52d09d5c15ef47c18c16b..1a3233d9908a159e82cc030571d4c842
      let mut chain: SmallVec<[Arc<str>; 1]> = smallvec![Arc::from(adapter.name())];
      let mut next = if adapter.balances_adaptively() {
          None
+@@ -620,7 +623,13 @@ async fn route_inbound_tcp_scoped<C>(
+                     // it to the caller instead of swallowing it at `debug`
+                     // (review M9).
+                     if !prefix.is_empty() {
+-                        if let Err(e) = remote.write_all(prefix).await {
++                        // The relay only flushes its own writes. The client may
++                        // be waiting for a response before sending anything else.
++                        let send_prefix = async {
++                            remote.write_all(prefix).await?;
++                            remote.flush().await
++                        };
++                        if let Err(e) = send_prefix.await {
+                             #[cfg(feature = "adaptive")]
+                             if let Some(transfer) = adaptive_transfer.as_ref() {
+                                 transfer.on_relay_error(&e, true);
 diff --git a/crates/meowz-tunnel/src/tunnel.rs b/crates/meowz-tunnel/src/tunnel.rs
 index 6a10fdc15ac0f00dd1f97849fd8e112de4f8ddb9..93eede69124133a3ab8c6472956188b674843468 100644
 --- a/crates/meowz-tunnel/src/tunnel.rs
@@ -2524,6 +2570,126 @@ index c6b94a1e9efe71fdcc391df20c49048c787b19c9..4dbaf9eaf544f6e8353072a83475a9cc
      #[tokio::test]
      async fn udp_port_53_obeys_reject_rule() {
          let tunnel = mk_tunnel();
+diff --git a/crates/meowz-tunnel/tests/route_inbound_tcp_test.rs b/crates/meowz-tunnel/tests/route_inbound_tcp_test.rs
+index 90a12e1b4fe52dea04b90ef8afe1e1665f16e703..7ba9c2da678bb6f0b06d0bb5f7cd6c4a2db34eb0 100644
+--- a/crates/meowz-tunnel/tests/route_inbound_tcp_test.rs
++++ b/crates/meowz-tunnel/tests/route_inbound_tcp_test.rs
+@@ -328,3 +328,115 @@ async fn route_inbound_tcp_drop_verdict_never_dials() {
+         "a routable destination must still reach GLOBAL's dial_tcp"
+     );
+ }
++
++// No further client writes or half-close to trigger a flush in the relay.
++fn buffered_tunnel() -> (Tunnel, tokio::io::DuplexStream) {
++    use meowz_common::{AdapterType, MeowZError, Proxy, ProxyAdapter, ProxyConn, ProxyPacketConn};
++    struct BufferedProxy {
++        stream: std::sync::Mutex<Option<tokio::io::DuplexStream>>,
++        health: meowz_common::ProxyHealth,
++    }
++
++    #[async_trait::async_trait]
++    impl ProxyAdapter for BufferedProxy {
++        fn name(&self) -> &str {
++            "buffered"
++        }
++        fn health(&self) -> &meowz_common::ProxyHealth {
++            &self.health
++        }
++        fn adapter_type(&self) -> AdapterType {
++            AdapterType::Direct
++        }
++        fn addr(&self) -> &str {
++            "buffered://local"
++        }
++        fn support_udp(&self) -> bool {
++            false
++        }
++        async fn dial_tcp(&self, _m: &Metadata) -> meowz_common::Result<Box<dyn ProxyConn>> {
++            let stream = self.stream.lock().unwrap().take().unwrap();
++            Ok(Box::new(meowz_proxy::StreamConn(Box::new(
++                tokio::io::BufWriter::new(stream),
++            ))))
++        }
++        async fn dial_udp(&self, _m: &Metadata) -> meowz_common::Result<Box<dyn ProxyPacketConn>> {
++            Err(MeowZError::UdpNotSupported)
++        }
++    }
++
++    impl Proxy for BufferedProxy {
++        fn alive(&self) -> bool {
++            true
++        }
++        fn alive_for_url(&self, _url: &str) -> bool {
++            true
++        }
++        fn last_delay(&self) -> u16 {
++            0
++        }
++        fn last_delay_for_url(&self, _url: &str) -> u16 {
++            0
++        }
++        fn delay_history(&self) -> Vec<meowz_common::DelayHistory> {
++            vec![]
++        }
++    }
++
++    let (stream, peer) = tokio::io::duplex(128);
++    let proxy = BufferedProxy {
++        stream: std::sync::Mutex::new(Some(stream)),
++        health: Default::default(),
++    };
++    let tunnel = direct_tunnel();
++    tunnel.set_mode(meowz_common::TunnelMode::Global);
++    tunnel.update_proxies(
++        std::collections::HashMap::from([("GLOBAL".into(), Arc::new(proxy) as Arc<dyn Proxy>)]),
++        Default::default(),
++    );
++    (tunnel, peer)
++}
++
++async fn route_prefix(tunnel: &Tunnel, mut inbound: tokio::io::DuplexStream) {
++    let metadata = Metadata {
++        network: Network::Tcp,
++        conn_type: ConnType::Https,
++        dst_ip: Some([127, 0, 0, 1].into()),
++        dst_port: 443,
++        ..Default::default()
++    };
++    route_inbound_tcp(tunnel.inner(), &mut inbound, metadata, b"hello").await;
++}
++
++#[tokio::test]
++async fn prefix_flush_reaches_peer_while_client_waits() {
++    let (tunnel, mut peer) = buffered_tunnel();
++    let (inbound, mut client) = tokio::io::duplex(128);
++    tokio::time::timeout(std::time::Duration::from_secs(2), async {
++        tokio::join!(route_prefix(&tunnel, inbound), async move {
++            let mut buf = [0; 5];
++            peer.read_exact(&mut buf).await.unwrap();
++            assert_eq!(&buf, b"hello");
++            peer.write_all(b"!").await.unwrap();
++            assert_eq!(client.read_u8().await.unwrap(), b'!');
++        });
++    })
++    .await
++    .unwrap();
++    assert_eq!(tunnel.statistics().snapshot(), (5, 1));
++}
++
++#[tokio::test]
++async fn prefix_flush_failure_stops_before_relay() {
++    let (tunnel, peer) = buffered_tunnel();
++    drop(peer);
++    let (inbound, _client) = tokio::io::duplex(128);
++    tokio::time::timeout(
++        std::time::Duration::from_secs(2),
++        route_prefix(&tunnel, inbound),
++    )
++    .await
++    .unwrap();
++    assert_eq!(tunnel.statistics().snapshot(), (0, 0));
++    assert_eq!(tunnel.statistics().active_connection_count(), 0);
++}
 diff --git a/crates/meowz/src/main.rs b/crates/meowz/src/main.rs
 index c860d3c0992d43f94621cd7aa6477eb1a41c108c..32ddc5a99a7ff2a9d93d23d254fcf1ef525d274d 100644
 --- a/crates/meowz/src/main.rs
