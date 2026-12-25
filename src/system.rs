@@ -1,6 +1,7 @@
 mod autoupdate;
 pub(crate) mod core_switch;
 mod diagnostics;
+pub(crate) mod panel;
 mod tray_process;
 mod update_check;
 mod upgrade;
@@ -60,7 +61,7 @@ pub fn show_help() {
   core [mihomo|breeze]         Показать или выбрать ядро (Breeze Core экспериментально на Linux, macOS и Windows amd64/ARM64 с smart-ru-lite, на macOS и Windows также smart-ru, custom и provider)
   add <URL>                   Добавить или заменить HTTPS-ссылку подписки
   update                      Обновить подписку и перезагрузить конфиг
-  ui                          Открыть веб-панель (с автоподстановкой токена)
+  ui                          Открыть панель Breeze с маршрутами и правилами
 
 Управление в терминале:
   ping [группа]               Пинг серверов группы (от быстрого к медленному)
@@ -154,10 +155,20 @@ fn dashboard_routes_and_fragments() {
 }
 
 pub fn open_web_ui(paths: &Paths) -> i32 {
-    let url = web_ui_url(&get_secret(paths));
+    match panel::start(paths) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("Не удалось открыть Breeze ({e}), открываю панель ядра");
+            launch_ui(&web_ui_url(&get_secret(paths)))
+        }
+    }
+}
 
+fn launch_ui(url: &str) -> i32 {
     #[cfg(target_os = "macos")]
-    let _ = Command::new("open").arg(&url).status();
+    if !Command::new("open").arg(url).status().is_ok_and(|s| s.success()) {
+        return 1;
+    }
 
     #[cfg(target_os = "linux")]
     let _ = Command::new("xdg-open")

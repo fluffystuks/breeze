@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Маршруты · Breeze</title>
+<link rel="stylesheet" href="/style.css">
+<script defer src="/app.js"></script>
+<body data-layout="pair">
+<header>
+<svg width="35" height="32" viewBox="0 0 36 32" aria-hidden="true"><circle cx="27" cy="8" r="6" fill="#fc9160"/><path fill="var(--blue)" d="M0 23C12 23 10 5 24 11C13 11 19 25 36 20Q30 28 16 22Q9 20 0 23M1 27Q10 22 17 26T35 25Q29 32 17 29T1 27"/></svg><b>Breeze</b><div id="tabs"><button id="routes">Правила</button><button id="nodes">Серверы</button></div>
+  <button id="options"><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M2 6h16M2 14h16"/><circle cx="7" cy="6" r="2" fill="var(--card)"/><circle cx="13" cy="14" r="2" fill="var(--card)"/></svg>Настройки</button>
+</header>
+<main>
+
+<div role="status" id="toast" hidden></div>
+<div id="policy">
+<p id="notice"></p>
+<div>
+<div class="line"><h2>Маршруты</h2><small id="profile"></small><button id="refresh" title="Обновить маршруты">↻ Обновить</button></div>
+<div class="headings"><span>Группа</span><span>Маршрут</span><span>Сервер</span><span>Пинг</span></div>
+<div id="banner"></div>
+<div id="services"></div></div><div>
+<div class="line"><h2>Мои правила</h2><button class="primary" id="add" disabled>＋ Добавить</button></div>
+<p class="intro">Ваши правила имеют приоритет. Срабатывает первое совпадение сверху.</p>
+<div id="custom"></div></div>
+</div>
+<dialog id="picker" class="guided" aria-labelledby="forGroup">
+<div class="line"><h2 id="forGroup"></h2><button id="back" aria-label="Закрыть">✕</button></div>
+<label id="switchGroup" hidden>Группа<select id="groupSelect"></select></label>
+<div id="routeContext"><span id="routeStatus" role="status"></span><small id="scope"></small></div>
+<div id="pinned"></div>
+<strong id="manualChoice">Или выберите конкретный сервер</strong>
+<div id="browser"><div class="search"><input type="search" id="findNode" placeholder="Страна, город или сервер" aria-label="Найти сервер"></div>
+<div class="tools"><span id="matches"></span><label><input id="onlyFav" type="checkbox">Избранные</label><button id="pingAll">Пинг всех</button></div>
+<div id="grid"></div></div><p role="status" id="result"></p>
+</dialog>
+<dialog id="editor">
+<form id="form">
+<div class="line"><h2 id="heading"></h2><button type="button" id="cancel" aria-label="Закрыть">✕</button></div>
+<label>Условие<select id="type"><option>Домен и поддомены</option><option>Только этот домен</option><option>IP или сеть IPv4</option><option>Имя процесса</option><option>Правило Clash</option></select></label>
+<input id="value" aria-label="Значение условия" required maxlength="4096" autocomplete="off">
+<input type="search" id="targetSearch" placeholder="Найти группу или сервер" aria-label="Поиск маршрута">
+<label id="targetRow">Маршрут<select id="target"></select></label>
+<p id="explain"></p>
+<div class="line"><button type="button" id="remove">Удалить</button><button class="primary" id="save">Сохранить</button></div>
+</form>
+</dialog>
+</main>
+<dialog id="settings">
+<div class="line"><h2>Настройки</h2><button id="close" aria-label="Закрыть">✕</button></div>
+<h3>Маршрутизация</h3>
+<label>Режим<select id="mode"><option>По правилам</option><option>Всё через VPN</option><option>Напрямую</option></select></label>
+<p id="hint"></p>
+<h3>Вид панели</h3>
+<label>Тема<select id="theme"><option value="system">Системная</option><option value="light">Светлая</option><option value="dark">Тёмная</option></select></label>
+<label>Показывать протокол<input type="checkbox" id="protocol"></label>
+<h3>Как работает выбор</h3>
+<p>Выбор действует для новых соединений в указанной группе. Правила определяют, какие сайты её используют. Пинг показан по последнему замеру ядра.</p>
+<button id="advanced">Панель ядра ↗</button>
+<p>Соединения, журналы и диагностика</p>
+</dialog>
+</body></html>

@@ -33,6 +33,9 @@ fn main() {
         return;
     }
     let paths = Paths::detect();
+    if args.is_empty() && env::var_os("BREEZE_PANEL_CHILD").is_some() {
+        process::exit(system::panel::serve(&paths));
+    }
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("status");
 
     #[cfg(windows)]
