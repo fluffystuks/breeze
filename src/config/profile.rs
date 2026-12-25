@@ -201,10 +201,12 @@ fn transform_clash(
         sniffer.as_mapping_mut().ok_or("Некорректный раздел sniffer")?
             .insert("enable".into(), true.into());
     }
-    for key in ["unified-delay", "tcp-concurrent"] {
-        if let Some(value) = root.get_mut(key) {
-            *value = false.into();
-        }
+    if let Some(value) = root.get_mut("unified-delay") {
+        *value = false.into();
+    }
+    // Preserve the subscription's dial policy. Leave an omitted key to the core.
+    if let Some(value) = root.get_mut("tcp-concurrent") {
+        *value = value.as_bool().unwrap_or(false).into();
     }
     root.insert("log-level".into(), "error".into());
     let rules = root.remove("rules");

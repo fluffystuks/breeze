@@ -59,6 +59,27 @@ fn fixture(preset: &str, clash: bool) -> Value {
 }
 
 #[test]
+fn tcp_concurrent_survives_profile_generation_and_breeze_adaptation() {
+    for preset in ["smart-ru", "smart-ru-lite", "custom", "provider"] {
+        let baseline = transform_clash_yaml(NODE, "rule", "sample", preset).unwrap();
+        let base: Value = serde_yaml_ng::from_str(&baseline).unwrap();
+        assert!(base.get("tcp-concurrent").is_none());
+        let breeze = adapt_fixture(base.clone()).unwrap();
+        assert!(breeze.get("tcp-concurrent").is_none());
+        for enabled in [true, false] {
+            let raw = format!("tcp-concurrent: {enabled}\n{NODE}");
+            let yaml = transform_clash_yaml(&raw, "rule", "sample", preset).unwrap();
+            let mut cfg: Value = serde_yaml_ng::from_str(&yaml).unwrap();
+            let mut adapted = adapt_fixture(cfg.clone()).unwrap();
+            for (profile, expected) in [(&mut cfg, &base), (&mut adapted, &breeze)] {
+                assert_eq!(profile.as_mapping_mut().unwrap().remove("tcp-concurrent"), Some(enabled.into()));
+                assert_eq!(profile, expected, "{preset}");
+            }
+        }
+    }
+}
+
+#[test]
 fn preset_matrix() {
     assert_eq!(fixture("provider", false), fixture("smart-ru", false));
     assert_eq!(
