@@ -1,5 +1,5 @@
 diff --git a/crates/meowz-listener/src/tun/dns.rs b/crates/meowz-listener/src/tun/dns.rs
-index d7b710c4..0941dab8 100644
+index d7b710c4..5264eb4a 100644
 --- a/crates/meowz-listener/src/tun/dns.rs
 +++ b/crates/meowz-listener/src/tun/dns.rs
 @@ -67,7 +67,7 @@ impl GuardAddrs {
@@ -34,7 +34,7 @@ index d7b710c4..0941dab8 100644
                      None
                  }
              }
-@@ -262,33 +258,15 @@ fn dns_skip_and_uncertain_setup_stay_distinct_at_cleanup() {
+@@ -262,33 +258,18 @@ fn dns_skip_and_uncertain_setup_stay_distinct_at_cleanup() {
  // awaits the aborted task, so a config-reload disable→enable cannot start a
  // new backup until this restore has finished; offloading to another thread
  // would open that race, and the process-exit path must block anyway or the
@@ -66,13 +66,25 @@ index d7b710c4..0941dab8 100644
 -                );
 +            // Child::wait closes stdin before waiting for the rollback.
 +            if !self.helper.wait().is_ok_and(|status| status.success()) {
-+                warn!("tun dns-guard: Windows DNS restore failed");
++                warn!("tun dns-guard: Windows DNS helper failed; retrying recovery");
++                if let Err(e) = windows::recover() {
++                    warn!("tun dns-guard: Windows DNS recovery failed: {e}");
++                }
              }
 -            windows::clear_dns_cache();
          }
          #[cfg(target_os = "macos")]
          {
-@@ -322,291 +300,27 @@ impl Drop for DnsGuard {
+@@ -308,7 +289,7 @@ impl Drop for DnsGuard {
+ // ---------------------------------------------------------------------------
+ // Windows backend — local DNS server on loopback
+ //
+-// Sets IPv4 DNS to 127.0.0.1 and IPv6 DNS to ::1 on all adapters.
++// Sets IPv4 DNS to 127.0.0.1 and IPv6 DNS to ::1 on active physical uplinks.
+ // A local DNS server (tun/local_dns.rs) bound to these addresses
+ // answers queries using the same DnsServer::handle_query pipeline as
+ // the TUN dns-hijack path, returning fake IPs.
+@@ -322,291 +303,42 @@ impl Drop for DnsGuard {
  
  #[cfg(target_os = "windows")]
  mod windows {
@@ -274,10 +286,31 @@ index d7b710c4..0941dab8 100644
 -                "tun dns-guard: restoring DNS on '{iface}' -> [{}]",
 -                servers.join(", ")
 -            );
--        }
++    use std::io::{self, BufRead, BufReader};
++    use std::os::windows::process::CommandExt;
++    use std::process::{Child, Command, Stdio};
++
++    fn command(restore_only: bool) -> io::Result<Command> {
++        // A separate console prevents the launcher's Ctrl+C reaching the helper.
++        let root = std::env::var_os("SystemRoot").ok_or_else(|| io::Error::other("no SystemRoot"))?;
++        let exe = std::path::PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
++        let mut cmd = Command::new(exe);
++        let script = include_str!("windows-dns.ps1");
++        cmd.creation_flags(0x08000000) // CREATE_NO_WINDOW
++            .args(["-NoProfile", "-NonInteractive", "-Command"])
++            .arg(format!("$restoreOnly = ${restore_only};\n{script}"));
++        Ok(cmd)
++    }
++
++    pub(super) fn recover() -> io::Result<()> {
++        if command(true)?.stdin(Stdio::null()).status()?.success() {
++            Ok(())
++        } else {
++            Err(io::Error::other("DNS journal restore failed"))
+         }
 -        script
--    }
--
+     }
+ 
 -    fn check_ps_output(output: &std::process::Output) -> std::io::Result<()> {
 -        if !output.status.success() {
 -            let stderr = String::from_utf8_lossy(&output.stderr);
@@ -360,18 +393,8 @@ index d7b710c4..0941dab8 100644
 -                    "adapter line must be 'InterfaceAlias|servers': {line:?}"
 -                );
 -            }
--        }
-+    use std::io::{self, BufRead, BufReader};
-+    use std::os::windows::process::CommandExt;
-+    use std::process::{Child, Command, Stdio};
-+
 +    pub(super) fn start() -> io::Result<Child> {
-+        // A separate console prevents the launcher's Ctrl+C reaching the helper.
-+        let root = std::env::var_os("SystemRoot").ok_or_else(|| io::Error::other("no SystemRoot"))?;
-+        let exe = std::path::PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-+        let mut helper = Command::new(exe)
-+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
-+            .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("windows-dns.ps1")])
++        let mut helper = command(false)?
 +            .stdin(Stdio::piped())
 +            .stdout(Stdio::piped())
 +            .spawn()?;
@@ -379,14 +402,14 @@ index d7b710c4..0941dab8 100644
 +        let mut output = BufReader::new(helper.stdout.take().unwrap());
 +        if output.read_line(&mut line).is_ok() && line.trim() == "READY" {
 +            return Ok(helper);
-+        }
+         }
 +        let _ = helper.wait();
 +        Err(io::Error::other("Windows DNS helper failed to initialize"))
      }
  }
  
 diff --git a/crates/meowz-listener/src/tun/mod.rs b/crates/meowz-listener/src/tun/mod.rs
-index 921b9c6e..63a0c43c 100644
+index dba69341..d176321f 100644
 --- a/crates/meowz-listener/src/tun/mod.rs
 +++ b/crates/meowz-listener/src/tun/mod.rs
 @@ -1119,6 +1119,10 @@ impl TunListener {
