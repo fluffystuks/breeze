@@ -155,6 +155,50 @@ def udp_echo(mixed, block=False, same_socket=False):
         print("SOCKS5 UDP echo OK")
 
 
+def invalid_transports(original):
+    node = next(line for line in original.splitlines() if "type: vless" in line)
+    bad_trojan = (r'  - {name: node, type: trojan, server: 127.0.0.1, port: 1443, '
+                  r'password: sample, sni: "bad\0name"}')
+    cases = [(original.replace(node, bad_trojan), b"sni")]
+    for protocol in ("smux", "yamux", "h2mux", "muxcool"):
+        extra = ", only-tcp: true" if protocol == "muxcool" else ""
+        mux = f"smux: {{enabled: true, protocol: {protocol}{extra}}}"
+        cases.append((original.replace("type: vless", f"type: vless, {mux}"),
+                      b"only-tcp" if extra else b"sing-mux"))
+    return cases
+
+
+def reject_invalid_reload(home, api):
+    """Keep the live Vision route while testing both PUT modes."""
+    path = home / "config.yaml"
+    original = path.read_text()
+    for candidate, expected in invalid_transports(original):
+        payload = base64.b64encode(candidate.encode()).decode()
+        for query in ("", "?force=true"):
+            with contextlib.closing(http.client.HTTPConnection(IP, api, timeout=3)) as control:
+                control.request("PUT", "/configs" + query, json.dumps({"payload": payload}),
+                                {"Content-Type": "application/json"})
+                response = control.getresponse()
+                assert response.status == 400 and expected in response.read().lower()
+                assert path.read_text() == original
+    print("Invalid Trojan and Vision reloads rejected")
+
+
+def reject_invalid_provider(home, api, node):
+    path = home / "sub.txt"
+    original = path.read_text()
+    try:
+        for candidate, _ in invalid_transports("proxies:\n" + node + "\n"):
+            path.write_text(candidate)
+            with contextlib.closing(http.client.HTTPConnection(IP, api, timeout=3)) as control:
+                control.request("PUT", "/providers/proxies/sub")
+                response = control.getresponse()
+                assert response.status == 503, (response.status, response.read())
+    finally:
+        path.write_text(original)
+    print("Invalid Trojan and Vision provider updates rejected")
+
+
 def validate_mux(root, cfg):
     for protocol, padding, only_tcp, expected in [
         ("smux", "false", False, "incompatible with sing-mux"),
@@ -360,6 +404,7 @@ rules: ["IP-CIDR,127.0.0.1/32,group,no-resolve", "MATCH,REJECT"]
                         if binary == MEOWZ and not uri and not options.mux:
                             validate_mux(root, cfg)
                         if uri:
+                            provider_node = next(line for line in cfg.splitlines() if "type: vless" in line)
                             link = (f"vless://{uid}@{IP}:{relay}?security=reality&type=tcp&"
                                     f"fp=edge&flow=xtls-rprx-vision&sni=cover.invalid&pbk={raw('-pubout')}&sid={sid}#node")
                             link = link.replace("fp=edge", "fp=" + options.fp)
@@ -412,6 +457,14 @@ rules: ["IP-CIDR,127.0.0.1/32,group,no-resolve", "MATCH,REJECT"]
                                         print(f"post-restart attempt {retry + 1}: {type(exc).__name__}", flush=True)
                                         time.sleep(.25)
                                 if not attempt:
+                                    if binary == MEOWZ and not (options.mux or options.faults):
+                                        if uri:
+                                            reject_invalid_provider(home, api, provider_node)
+                                        else:
+                                            reject_invalid_reload(home, api)
+                                        conn.request("GET", "/")
+                                        response = conn.getresponse()
+                                        assert response.status == 200 and b"s_server" in response.read()
                                     if options.faults:
                                         stack.close()
                                         try:
