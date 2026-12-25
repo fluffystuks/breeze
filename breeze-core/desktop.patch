@@ -2229,6 +2229,97 @@ index 5bbc57f77a4e9bb4c06c0afd1d31e9066b37ebef..7801ad0f8b97d368904adef01560c013
          .try_collect()
          .await?;
      let reached = found
+diff --git a/crates/meowz-proxy/src/trojan.rs b/crates/meowz-proxy/src/trojan.rs
+index ddfd36e2ec73079a6a64708f0525b3eb7ed929b7..a5632745085031b28f33f81647e457fbb830b164 100644
+--- a/crates/meowz-proxy/src/trojan.rs
++++ b/crates/meowz-proxy/src/trojan.rs
+@@ -85,7 +85,7 @@ impl TrojanAdapter {
+         skip_verify: bool,
+         udp: bool,
+         dialer: Arc<dyn crate::dialer::TcpDialer>,
+-    ) -> Self {
++    ) -> Result<Self> {
+         // Config resolves effective SNI: explicit sni if set, else server hostname.
+         let effective_sni = if sni.is_empty() {
+             server.to_string()
+@@ -99,11 +99,11 @@ impl TrojanAdapter {
+         };
+ 
+         let tls_layer = TlsLayer::new(&tls_config)
+-            .expect("TrojanAdapter: failed to build TlsLayer — check SNI/cert config");
++            .map_err(|err| MeowZError::Proxy(format!("Trojan TLS configuration: {err}")))?;
+ 
+         let mut chain = TransportChain::empty();
+         chain.push(Box::new(tls_layer));
+-        Self::with_transport_chain(
++        Ok(Self::with_transport_chain(
+             name,
+             server,
+             port,
+@@ -112,7 +112,7 @@ impl TrojanAdapter {
+             chain,
+             TrojanTransportMode::Tcp,
+             dialer,
+-        )
++        ))
+     }
+ 
+     /// Construct a Trojan adapter over an already validated transport chain.
+@@ -896,6 +896,34 @@ mod tests {
+         assert_eq!(&buf[2..2 + "example.com".len()], b"example.com");
+     }
+ 
++    #[test]
++    fn invalid_effective_sni_returns_an_error_before_dial() {
++        let build = |server: &str, sni: &str| {
++            TrojanAdapter::new(
++                "test",
++                server,
++                443,
++                "sample",
++                sni,
++                false,
++                false,
++                std::sync::Arc::new(crate::dialer::DirectDialer),
++            )
++        };
++        for sni in ["bad\0name", &"x".repeat(256)] {
++            let Err(err) = build("127.0.0.1", sni) else {
++                panic!("invalid SNI accepted");
++            };
++            let message = err.to_string();
++            assert!(message.contains("SNI"));
++            assert!(!message.contains(sni));
++        }
++        assert!(build("", "").is_err());
++        assert!(build("example.test", "").is_ok());
++        assert!(build("[::1]", "").is_ok());
++        assert!(build("127.0.0.1", "example.test").is_ok());
++    }
++
+     #[test]
+     fn build_header_accepts_max_length_domain() {
+         let adapter = TrojanAdapter::new(
+@@ -907,7 +935,8 @@ mod tests {
+             true,
+             false,
+             std::sync::Arc::new(crate::dialer::DirectDialer),
+-        );
++        )
++        .unwrap();
+         let md = Metadata {
+             host: "a".repeat(MAX_DOMAIN_LEN).into(),
+             dst_port: 443,
+@@ -934,7 +963,8 @@ mod tests {
+             true,
+             false,
+             std::sync::Arc::new(crate::dialer::DirectDialer),
+-        );
++        )
++        .unwrap();
+         let md = Metadata {
+             host: "a".repeat(MAX_DOMAIN_LEN + 1).into(),
+             dst_port: 443,
 diff --git a/crates/meowz-proxy/src/vless_adapter.rs b/crates/meowz-proxy/src/vless_adapter.rs
 index ae00c0608772a2578e4b9150de8309aa649fb4c4..42654883368f65f6fc0ac53c46e089d741ce8781 100644
 --- a/crates/meowz-proxy/src/vless_adapter.rs
@@ -2285,8 +2376,106 @@ index ae00c0608772a2578e4b9150de8309aa649fb4c4..42654883368f65f6fc0ac53c46e089d7
      // A vision node whose configured mux pool is `only-tcp` has no
      // accepted wire shape — the pool declines UDP, the transient
      // session is skipped (a configured pool wins), and strict servers
+diff --git a/crates/meowz-proxy/tests/trojan_integration.rs b/crates/meowz-proxy/tests/trojan_integration.rs
+index cd9de4bde74dce5ba93185fbf06a9295268b3aa3..56c1f892d704cb453387185cede1cbb7839a954b 100644
+--- a/crates/meowz-proxy/tests/trojan_integration.rs
++++ b/crates/meowz-proxy/tests/trojan_integration.rs
+@@ -337,7 +337,8 @@ async fn test_trojan_tcp_relay() {
+         true,        // skip_verify
+         false,       // udp
+         std::sync::Arc::new(meowz_proxy::dialer::DirectDialer),
+-    );
++    )
++    .unwrap();
+ 
+     // Build metadata pointing to the echo server
+     let metadata = Metadata {
+@@ -393,7 +394,8 @@ async fn test_trojan_tcp_large_payload() {
+         true,
+         false,
+         std::sync::Arc::new(meowz_proxy::dialer::DirectDialer),
+-    );
++    )
++    .unwrap();
+ 
+     let metadata = Metadata {
+         network: Network::Tcp,
+@@ -457,7 +459,8 @@ async fn test_trojan_udp_echo() {
+         true,
+         true,
+         std::sync::Arc::new(meowz_proxy::dialer::DirectDialer),
+-    );
++    )
++    .unwrap();
+ 
+     // The CMD=0x03 header carries a placeholder destination (the echo server),
+     // but every actual datagram below targets `echo_addr` independently.
+@@ -518,7 +521,8 @@ async fn test_trojan_udp_multi_destination() {
+         true,
+         true,
+         std::sync::Arc::new(meowz_proxy::dialer::DirectDialer),
+-    );
++    )
++    .unwrap();
+ 
+     let metadata = Metadata {
+         network: Network::Udp,
+@@ -569,7 +573,8 @@ async fn test_trojan_udp_disabled_returns_not_supported() {
+         true,
+         false,
+         std::sync::Arc::new(meowz_proxy::dialer::DirectDialer),
+-    );
++    )
++    .unwrap();
+ 
+     let metadata = Metadata {
+         network: Network::Udp,
+@@ -606,7 +611,8 @@ async fn test_trojan_connect_over_runs_tls_and_handshake() {
+         true,
+         false,
+         std::sync::Arc::new(meowz_proxy::dialer::DirectDialer),
+-    );
++    )
++    .unwrap();
+ 
+     // Relay hop-0 leg: plain TCP already connected to the Trojan server.
+     let upstream = TcpStream::connect(trojan_addr).await.unwrap();
+diff --git a/crates/meowz-transport/src/lib.rs b/crates/meowz-transport/src/lib.rs
+index 317f6c4b5b29e59eeb9d7e104b78b3156824493c..d67fc5fc5c5c95e8acba37f80a1fae9b300034f4 100644
+--- a/crates/meowz-transport/src/lib.rs
++++ b/crates/meowz-transport/src/lib.rs
+@@ -36,6 +36,29 @@ pub const MAX_EXTRA_HEADERS: usize = 64;
+ 
+ mod error;
+ 
++/// Fold a bracketed IP literal (`[::1]` — e.g. a `server:` display form
++/// propagated as the default SNI / verification name, issue #701) to the
++/// bare literal: SNI cannot carry it (RFC 6066 §3) and
++/// `X509_VERIFY_PARAM` must see the unbracketed form to take the
++/// `set1_ip`/`iPAddress` SAN path instead of a doomed DNS-name compare.
++/// A non-IP bracketed string stays verbatim.
++#[cfg(any(feature = "tls", feature = "simple-obfs"))]
++fn unbracket_ip_literal(name: &str) -> &str {
++    name.strip_prefix('[')
++        .and_then(|s| s.strip_suffix(']'))
++        .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
++        .unwrap_or(name)
++}
++
++/// RFC 6066 §3 excludes IP literals and empty HostName values.
++#[cfg(any(feature = "reality", feature = "restls", feature = "simple-obfs"))]
++fn should_send_sni(name: &str) -> bool {
++    !name.is_empty()
++        && unbracket_ip_literal(name)
++            .parse::<std::net::IpAddr>()
++            .is_err()
++}
++
+ #[cfg(feature = "tls")]
+ pub mod tls;
+ 
 diff --git a/crates/meowz-transport/src/reality_hello.rs b/crates/meowz-transport/src/reality_hello.rs
-index e094b5179dc330c542599c0918e21003dbff7178..c54cd63f2dc55f1c62a0759e1a3aec0b8a1c1c47 100644
+index e094b5179dc330c542599c0918e21003dbff7178..9ccf815e3a38979150e79a3159019f1a8cd24418 100644
 --- a/crates/meowz-transport/src/reality_hello.rs
 +++ b/crates/meowz-transport/src/reality_hello.rs
 @@ -506,6 +506,8 @@ pub(crate) fn build_client_hello(
@@ -2294,7 +2483,7 @@ index e094b5179dc330c542599c0918e21003dbff7178..c54cd63f2dc55f1c62a0759e1a3aec0b
                  }
              }
 +            // RFC 6066 §3 excludes IP literals from the SNI HostName.
-+            Ext::ServerName if params.server_name.parse::<std::net::IpAddr>().is_ok() => continue,
++            Ext::ServerName if !crate::should_send_sni(params.server_name) => continue,
              Ext::ServerName => (0, server_name_data(params.server_name)?),
              Ext::ExtendedMasterSecret => (23, Vec::new()),
              Ext::RenegotiationInfo => (0xff01, vec![0]),
@@ -2319,8 +2508,8 @@ index e094b5179dc330c542599c0918e21003dbff7178..c54cd63f2dc55f1c62a0759e1a3aec0b
      }
  
 +    #[test]
-+    fn ip_literals_omit_server_name() {
-+        for host in ["192.0.2.1", "2001:db8::1"] {
++    fn empty_and_ip_literals_omit_server_name() {
++        for host in ["", "192.0.2.1", "2001:db8::1", "[2001:db8::1]"] {
 +            let parsed = parse(&build_for_host(HelloProfile::Edge, &[], host));
 +            assert!(!ext_ids(&parsed).contains(&0));
 +        }
@@ -2329,6 +2518,328 @@ index e094b5179dc330c542599c0918e21003dbff7178..c54cd63f2dc55f1c62a0759e1a3aec0b
      #[test]
      fn server_name_extension_carries_the_host() {
          let parsed = parse(&build(HelloProfile::Safari, &[]));
+diff --git a/crates/meowz-transport/src/reality_tls.rs b/crates/meowz-transport/src/reality_tls.rs
+index a83bce8326781474e1acfef58b9d71d083162f21..6f7e1b32a0d62526bb55d7c915e0f14618fbc817 100644
+--- a/crates/meowz-transport/src/reality_tls.rs
++++ b/crates/meowz-transport/src/reality_tls.rs
+@@ -1280,9 +1280,9 @@ fn parse_certificate_verify(
+     let sig_len = take_u16(body, &mut pos)? as usize;
+     let signature = take(body, &mut pos, sig_len)?.to_vec();
+     if pos != body.len() || scheme != 0x0807 || signature.len() != 64 {
+-        return Err(TransportError::Tls(
+-            "Reality TLS: CertificateVerify is not a canonical Ed25519 signature".into(),
+-        ));
++        return Err(TransportError::Tls(format!(
++            "Reality TLS: expected canonical Ed25519 CertificateVerify, got scheme=0x{scheme:04x} len={sig_len}"
++        )));
+     }
+     Ok(ParsedCertificateVerify {
+         transcript_hash,
+@@ -1919,6 +1919,36 @@ pub(crate) fn put_u24(value: usize, out: &mut Vec<u8>) {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn certificate_verify_reports_received_scheme_and_size() {
++        let mut body = vec![0x04, 0x03, 0, 71];
++        body.resize(75, 0);
++        let Err(err) = parse_certificate_verify(&body, vec![]) else {
++            panic!("unexpected ECDSA acceptance");
++        };
++        assert!(err.to_string().contains("scheme=0x0403 len=71"));
++    }
++
++    #[test]
++    fn certificate_verify_requires_exact_ed25519_encoding_and_valid_signature() {
++        let mut body = vec![0x08, 0x07, 0, 64];
++        body.resize(68, 0);
++        let parsed = parse_certificate_verify(&body, vec![0; 32]).unwrap();
++        assert!(verify_certificate_verify_ed25519(
++            &[1; 32],
++            &parsed.transcript_hash,
++            &parsed.signature,
++        )
++        .is_err());
++        body.push(0);
++        assert!(parse_certificate_verify(&body, vec![]).is_err());
++        body[3] = 65;
++        assert!(parse_certificate_verify(&body, vec![]).is_err());
++        body.truncate(67);
++        body[3] = 63;
++        assert!(parse_certificate_verify(&body, vec![]).is_err());
++    }
++
+     #[test]
+     fn transport_io_error_preserves_io_payload() {
+         let io = transport_io_error(TransportError::Io(io::Error::from_raw_os_error(105)));
+diff --git a/crates/meowz-transport/src/restls/tls12.rs b/crates/meowz-transport/src/restls/tls12.rs
+index c7bc1651a31699a0d2ab1b7a755d3eb3b61de28c..f24cd73420e2097130da7c5ab2e880353d51e8cf 100644
+--- a/crates/meowz-transport/src/restls/tls12.rs
++++ b/crates/meowz-transport/src/restls/tls12.rs
+@@ -299,7 +299,7 @@ fn build_client_hello(
+     // supported_groups, ec_point_formats, signature_algorithms,
+     // renegotiation_info, ALPN, SCT, session_ticket, EMS.
+     let mut exts = Vec::new();
+-    tls13::push_ext(&mut exts, 0, &tls13::server_name_ext(&cfg.server_name)?);
++    tls13::push_server_name(&mut exts, &cfg.server_name)?;
+     // status_request — OCSP stapling, empty responder/extensions lists.
+     tls13::push_ext(&mut exts, 5, &[1, 0, 0, 0, 0]);
+     tls13::push_ext(
+@@ -314,7 +314,9 @@ fn build_client_hello(
+     tls13::push_ext(&mut exts, 18, &[]); // SCT
+     tls13::push_ext(&mut exts, 35, &[]); // session_ticket capability
+     tls13::push_ext(&mut exts, 23, &[]); // extended_master_secret
+-    put_u16(exts.len() as u16, &mut body);
++    let ext_len = u16::try_from(exts.len())
++        .map_err(|_| TransportError::Config("ClientHello extensions too long".into()))?;
++    put_u16(ext_len, &mut body);
+     body.extend_from_slice(&exts);
+ 
+     let mut hello = Vec::with_capacity(4 + body.len());
+diff --git a/crates/meowz-transport/src/restls/tls13.rs b/crates/meowz-transport/src/restls/tls13.rs
+index ad001ec0c8547f6065123810cacd47a92245ccf1..37259d195463e3c2b8ce6999e26102bf1374f138 100644
+--- a/crates/meowz-transport/src/restls/tls13.rs
++++ b/crates/meowz-transport/src/restls/tls13.rs
+@@ -235,7 +235,7 @@ pub(crate) fn build_client_hello(
+     body.extend_from_slice(&[1, 0]); // legacy compression
+ 
+     let mut exts = Vec::new();
+-    push_ext(&mut exts, 0, &server_name_ext(server_name)?);
++    push_server_name(&mut exts, server_name)?;
+     // supported_groups — exactly the groups we ship a share for.
+     let groups: Vec<u16> = shares.iter().map(|s| s.group).collect();
+     push_ext(&mut exts, 10, &u16_list_ext(&groups));
+@@ -251,7 +251,9 @@ pub(crate) fn build_client_hello(
+     push_ext(&mut exts, 45, &[1, 1]); // psk_key_exchange_modes: psk_dhe
+     push_ext(&mut exts, 51, &key_share_ext(shares));
+ 
+-    put_u16(exts.len() as u16, &mut body);
++    let ext_len = u16::try_from(exts.len())
++        .map_err(|_| TransportError::Config("ClientHello extensions too long".into()))?;
++    put_u16(ext_len, &mut body);
+     body.extend_from_slice(&exts);
+ 
+     let mut hello = Vec::with_capacity(4 + body.len());
+@@ -321,18 +323,22 @@ pub(crate) const SIG_ALGS: [u16; 8] = [
+     0x0806, // rsa_pss_rsae_sha512
+ ];
+ 
+-pub(crate) fn server_name_ext(server_name: &str) -> Result<Vec<u8>> {
+-    if server_name.len() > u16::MAX as usize {
++pub(super) fn push_server_name(exts: &mut Vec<u8>, server_name: &str) -> Result<()> {
++    if !crate::should_send_sni(server_name) {
++        return Ok(());
++    }
++    // The extension payload includes both the list length and the name header.
++    if server_name.len() > u16::MAX as usize - 5 {
+         return Err(TransportError::Config("tls13: SNI too long".into()));
+     }
+-    let mut name = Vec::new();
+-    name.push(0);
+-    put_u16(server_name.len() as u16, &mut name);
+-    name.extend_from_slice(server_name.as_bytes());
+-    let mut out = Vec::new();
+-    put_u16(name.len() as u16, &mut out);
+-    out.extend_from_slice(&name);
+-    Ok(out)
++    let len = server_name.len() as u16;
++    put_u16(0, exts);
++    put_u16(len + 5, exts);
++    put_u16(len + 3, exts);
++    exts.push(0);
++    put_u16(len, exts);
++    exts.extend_from_slice(server_name.as_bytes());
++    Ok(())
+ }
+ 
+ pub(crate) fn alpn_ext(alpn: &[&str]) -> Result<Vec<u8>> {
+@@ -1651,6 +1657,18 @@ where
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn sni_extension_encoding() {
++        let mut out = Vec::new();
++        for host in ["", "192.0.2.1", "2001:db8::1", "[2001:db8::1]"] {
++            push_server_name(&mut out, host).unwrap();
++            assert!(out.is_empty());
++        }
++        assert!(push_server_name(&mut out, &"a".repeat(65531)).is_err());
++        push_server_name(&mut out, "example.com").unwrap();
++        assert_eq!(out, b"\x00\x00\x00\x10\x00\x0e\x00\x00\x0bexample.com");
++    }
++
+     /// The 1.3 CV gate is exactly the offered list minus the PKCS#1
+     /// v1.5 schemes — stricter than upstream's default-list check, and
+     /// RFC 8446 §4.4.3-correct (CV must be a scheme we offered).
+diff --git a/crates/meowz-transport/src/simple_obfs/client.rs b/crates/meowz-transport/src/simple_obfs/client.rs
+index 79fdd57095e6633bd8658c49341b23995d19b934..c2ffa1b318bfa139ff93ca03186cb115eee7a953 100644
+--- a/crates/meowz-transport/src/simple_obfs/client.rs
++++ b/crates/meowz-transport/src/simple_obfs/client.rs
+@@ -575,19 +575,24 @@ fn build_client_hello(data: &[u8], server: &str) -> Vec<u8> {
+     let server_bytes = server.as_bytes();
+     let data_len = data.len();
+     let server_len = server_bytes.len();
++    let sni_len = if crate::should_send_sni(server) {
++        9 + server_len as u16
++    } else {
++        0
++    };
+ 
+     let mut buf = Vec::with_capacity(256 + data_len + server_len);
+ 
+     // Record header: handshake (0x16), TLS 1.0 version, length.
+     buf.push(0x16);
+     buf.extend_from_slice(&[0x03, 0x01]);
+-    let record_len = 212u16 + data_len as u16 + server_len as u16;
++    let record_len = 203u16 + data_len as u16 + sni_len;
+     buf.extend_from_slice(&record_len.to_be_bytes());
+ 
+     // Handshake header: ClientHello (1), uint24 length.
+     buf.push(0x01);
+     buf.push(0x00);
+-    let handshake_len = 208u16 + data_len as u16 + server_len as u16;
++    let handshake_len = 199u16 + data_len as u16 + sni_len;
+     buf.extend_from_slice(&handshake_len.to_be_bytes());
+ 
+     // client_version: TLS 1.2.
+@@ -617,7 +622,7 @@ fn build_client_hello(data: &[u8], server: &str) -> Vec<u8> {
+     buf.extend_from_slice(&[0x01, 0x00]);
+ 
+     // extensions length.
+-    let ext_len = 79u16 + data_len as u16 + server_len as u16;
++    let ext_len = 70u16 + data_len as u16 + sni_len;
+     buf.extend_from_slice(&ext_len.to_be_bytes());
+ 
+     // Extension: session_ticket (0x0023), length, data.
+@@ -626,12 +631,14 @@ fn build_client_hello(data: &[u8], server: &str) -> Vec<u8> {
+     buf.extend_from_slice(data);
+ 
+     // Extension: server_name (0x0000).
+-    buf.extend_from_slice(&[0x00, 0x00]);
+-    buf.extend_from_slice(&((server_len as u16) + 5).to_be_bytes());
+-    buf.extend_from_slice(&((server_len as u16) + 3).to_be_bytes());
+-    buf.push(0x00);
+-    buf.extend_from_slice(&(server_len as u16).to_be_bytes());
+-    buf.extend_from_slice(server_bytes);
++    if sni_len != 0 {
++        buf.extend_from_slice(&[0x00, 0x00]);
++        buf.extend_from_slice(&((server_len as u16) + 5).to_be_bytes());
++        buf.extend_from_slice(&((server_len as u16) + 3).to_be_bytes());
++        buf.push(0x00);
++        buf.extend_from_slice(&(server_len as u16).to_be_bytes());
++        buf.extend_from_slice(server_bytes);
++    }
+ 
+     // Extension: ec_point_formats.
+     buf.extend_from_slice(&[0x00, 0x0b, 0x00, 0x04, 0x03, 0x01, 0x00, 0x02]);
+@@ -753,6 +760,18 @@ mod tests {
+ 
+     // ---- TLS ClientHello layout ----
+ 
++    #[test]
++    fn tls_without_sni_preserves_lengths_and_ticket() {
++        for host in ["", "192.0.2.1", "2001:db8::1", "[2001:db8::1]"] {
++            let hello = build_client_hello(b"abc", host);
++            for offset in [3, 7, 136] {
++                let len = u16::from_be_bytes([hello[offset], hello[offset + 1]]);
++                assert_eq!(usize::from(len), hello.len() - offset - 2);
++            }
++            assert_eq!(&hello[138..147], &[0, 35, 0, 3, 97, 98, 99, 0, 11]);
++        }
++    }
++
+     #[test]
+     fn tls_client_hello_layout_matches_reference() {
+         let data = b"the secret payload";
+diff --git a/crates/meowz-transport/src/tls.rs b/crates/meowz-transport/src/tls.rs
+index e03384a76e59bfd2c86dedf99d1af901e34dab0e..a1cf1f908d1cc47f20037923baa0b53c07e6b7e6 100644
+--- a/crates/meowz-transport/src/tls.rs
++++ b/crates/meowz-transport/src/tls.rs
+@@ -195,6 +195,17 @@ pub struct TlsConfig {
+ }
+ 
+ impl TlsConfig {
++    /// Check the effective BoringSSL name before a lazy handshake or profile reload.
++    pub fn validate_server_name(sni: &str) -> Result<()> {
++        // Never echo a subscription-supplied name in the diagnostic.
++        if sni.is_empty() || sni.len() > 255 || sni.contains('\0') {
++            return Err(TransportError::Config(
++                "invalid TLS SNI: expected 1–255 bytes without NUL".into(),
++            ));
++        }
++        Ok(())
++    }
++
+     /// Convenience constructor: TLS enabled, SNI set, all other fields default.
+     pub fn new(sni: impl Into<String>) -> Self {
+         Self {
+@@ -278,7 +289,8 @@ impl TlsLayer {
+     ///
+     /// # Errors
+     ///
+-    /// * [`TransportError::Config`] — `sni` is `None`.
++    /// * [`TransportError::Config`] — missing `sni`, or an empty, overlong or
++    ///   NUL-containing effective name for BoringSSL.
+     /// * [`TransportError::Config`] — an ALPN id is empty or longer than 255 bytes.
+     /// * [`TransportError::Config`] — `reality` is set without the `reality` feature.
+     /// * [`TransportError::Config`] — a DER in `additional_roots` is malformed.
+@@ -317,7 +329,7 @@ impl TlsLayer {
+         // path. `BoringInner` repeats the fold for direct construction.
+         let mut config = config.clone();
+         if let Some(sni) = &mut config.sni {
+-            *sni = boring_backend::unbracket_ip_literal(sni).to_owned();
++            *sni = crate::unbracket_ip_literal(sni).to_owned();
+         }
+ 
+         #[cfg(feature = "reality")]
+diff --git a/crates/meowz-transport/src/tls/boring_backend.rs b/crates/meowz-transport/src/tls/boring_backend.rs
+index bdc5097233ef52daea7f88332bfc1bd65ece281f..e673b46e31bc6100d1796ba27943121059185576 100644
+--- a/crates/meowz-transport/src/tls/boring_backend.rs
++++ b/crates/meowz-transport/src/tls/boring_backend.rs
+@@ -13,6 +13,7 @@ use tracing::warn;
+ 
+ use super::boring_stream::BoringTlsStream;
+ use super::{ConnectTypedError, EchOpts, TlsConfig, TlsVersion};
++use crate::unbracket_ip_literal;
+ use crate::{Result, Stream, TransportError};
+ 
+ impl TlsVersion {
+@@ -537,19 +538,6 @@ fn shared_connector(
+     Ok(Arc::clone(map.entry(key).or_insert(built)))
+ }
+ 
+-/// Fold a bracketed IP literal (`[::1]` — e.g. a `server:` display form
+-/// propagated as the default SNI / verification name, issue #701) to the
+-/// bare literal: SNI cannot carry it (RFC 6066 §3) and
+-/// `X509_VERIFY_PARAM` must see the unbracketed form to take the
+-/// `set1_ip`/`iPAddress` SAN path instead of a doomed DNS-name compare.
+-/// A non-IP bracketed string stays verbatim.
+-pub(super) fn unbracket_ip_literal(name: &str) -> &str {
+-    name.strip_prefix('[')
+-        .and_then(|s| s.strip_suffix(']'))
+-        .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
+-        .unwrap_or(name)
+-}
+-
+ pub(super) struct BoringInner {
+     /// The shared `SSL_CTX` plus its client-session ticket store —
+     /// `Arc` so the connector cache can hand the pair to every
+@@ -591,11 +579,12 @@ impl BoringInner {
+     /// cache anyway; `curves` configs pay one extra `SSL_CTX` at startup
+     /// and nothing on the dial path.
+     pub(super) fn validate(config: &TlsConfig) -> Result<()> {
+-        if config.sni.is_none() {
++        let Some(sni) = config.sni.as_deref() else {
+             return Err(TransportError::Config(
+                 "TlsLayer requires sni to be Some; None is reserved for non-TLS paths.".into(),
+             ));
+-        }
++        };
++        TlsConfig::validate_server_name(sni)?;
+         if let Some(bad) = config
+             .alpn
+             .iter()
 diff --git a/crates/meowz-tunnel/src/rule_ir.rs b/crates/meowz-tunnel/src/rule_ir.rs
 index a983957b07a9e75e177f752fdaddcc2b5819735c..3ee87ae9d692566d4e2b6de97f2f8916e8119eac 100644
 --- a/crates/meowz-tunnel/src/rule_ir.rs
