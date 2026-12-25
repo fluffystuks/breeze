@@ -21,21 +21,25 @@ pub const PRESET_SMART_RU_YAML: &str = r#"proxy-groups:
     proxies:
       - DIRECT
       - Зарубежные сайты
+    include-all: true
   - name: 📺 YouTube
     type: select
     proxies:
       - Зарубежные сайты
       - DIRECT
+    include-all: true
   - name: Discord
     type: select
     proxies:
       - Зарубежные сайты
       - DIRECT
+    include-all: true
   - name: Telegram
     type: select
     proxies:
       - Зарубежные сайты
       - DIRECT
+    include-all: true
   - name: AI
     type: select
     proxies:
@@ -47,11 +51,13 @@ pub const PRESET_SMART_RU_YAML: &str = r#"proxy-groups:
     proxies:
       - DIRECT
       - Зарубежные сайты
+    include-all: true
   - name: 🧲 Торрент
     type: select
     proxies:
       - DIRECT
       - Зарубежные сайты
+    include-all: true
 rule-providers:
   private-domains:
     type: http
@@ -249,21 +255,25 @@ pub const PRESET_SMART_RU_LITE_YAML: &str = r#"proxy-groups:
     proxies:
       - DIRECT
       - Зарубежные сайты
+    include-all: true
   - name: 📺 YouTube
     type: select
     proxies:
       - Зарубежные сайты
       - DIRECT
+    include-all: true
   - name: Discord
     type: select
     proxies:
       - Зарубежные сайты
       - DIRECT
+    include-all: true
   - name: Telegram
     type: select
     proxies:
       - Зарубежные сайты
       - DIRECT
+    include-all: true
   - name: AI
     type: select
     proxies:
@@ -275,6 +285,7 @@ pub const PRESET_SMART_RU_LITE_YAML: &str = r#"proxy-groups:
     proxies:
       - DIRECT
       - Зарубежные сайты
+    include-all: true
 rule-providers:
   private-domains:
     type: http

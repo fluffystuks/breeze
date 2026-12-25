@@ -196,6 +196,37 @@ fn export_full_smart_ru() {
 }
 
 #[test]
+fn smart_selectors_keep_defaults_before_subscription_nodes() {
+    for preset in ["smart-ru", "smart-ru-lite"] {
+        for clash in [true, false] {
+            let cfg = fixture(preset, clash);
+            let adapted = adapt_fixture(cfg.clone()).unwrap();
+            let selectors = cfg["proxy-groups"].as_sequence().unwrap().iter()
+                .filter(|g| g["type"] == "select");
+            for group in selectors {
+                let name = group["name"].as_str().unwrap();
+                let defaults = match name {
+                    "Зарубежные сайты" => ["⚡ Авто (лучший пинг)", "DIRECT"],
+                    "Российские сайты" | "🎮 Игры" | "🧲 Торрент" => ["DIRECT", "Зарубежные сайты"],
+                    _ => ["Зарубежные сайты", "DIRECT"],
+                };
+                assert_eq!(group["include-all"], true, "{preset}: {name}");
+                assert_eq!(group["proxies"], serde_yaml_ng::to_value(defaults).unwrap());
+                let other = adapted["proxy-groups"].as_sequence().unwrap().iter()
+                    .find(|g| g["name"] == name).unwrap();
+                let mut expected = defaults.to_vec();
+                if clash {
+                    expected.extend(["sample", "second"]);
+                } else {
+                    assert_eq!(other["use"][0], "sub");
+                }
+                assert_eq!(other["proxies"], serde_yaml_ng::to_value(expected).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
 fn explicit_members_preserve_priority() {
     let cfg = fixture("smart-ru", true);
     let out = adapt_fixture(cfg.clone()).unwrap();
@@ -204,7 +235,9 @@ fn explicit_members_preserve_priority() {
     assert_eq!(groups[0]["proxies"][1], "DIRECT");
     assert_eq!(groups[0]["proxies"][2], "sample");
     assert_eq!(groups[1]["proxies"][1], "second");
-    assert_eq!(groups[2], cfg["proxy-groups"][2]);
+    assert_eq!(groups[2]["proxies"][0], "DIRECT");
+    assert_eq!(groups[2]["proxies"][1], "Зарубежные сайты");
+    assert_eq!(groups[2]["proxies"][2], "sample");
     assert_eq!(out["rules"], cfg["rules"]);
     let file = adapt_fixture(fixture("custom", false)).unwrap();
     assert_eq!(file["proxy-groups"][1]["use"][0], "sub");
