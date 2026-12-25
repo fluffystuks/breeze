@@ -2360,7 +2360,7 @@ index 059b5e4a4c0470025afecb19d6727e40f701ed19..480ce4c17c95196daf6efe2742837d46
      let probe = b"hello-http-connect";
      client_stream.write_all(probe).await.unwrap();
 diff --git a/crates/meowz-proxy/src/health.rs b/crates/meowz-proxy/src/health.rs
-index 5bbc57f77a4e9bb4c06c0afd1d31e9066b37ebef..7801ad0f8b97d368904adef01560c0133022acf3 100644
+index 5bbc57f77a4e9bb4c06c0afd1d31e9066b37ebef..e8206f57bdb8b62ad863da3a7b5cc93d5f2888aa 100644
 --- a/crates/meowz-proxy/src/health.rs
 +++ b/crates/meowz-proxy/src/health.rs
 @@ -20,9 +20,13 @@ use tracing::{debug, info, trace, warn};
@@ -2379,7 +2379,81 @@ index 5bbc57f77a4e9bb4c06c0afd1d31e9066b37ebef..7801ad0f8b97d368904adef01560c013
  
  #[derive(Debug)]
  pub struct NamedProbeResult {
-@@ -812,7 +816,7 @@ pub enum ChainDiagnosisError {
+@@ -204,19 +208,40 @@ async fn url_test_with(
+ 
+ /// Probe a proxy and record the result in its [`ProxyHealth`].
+ ///
+-/// On success the measured delay (ms) is recorded; on any failure `0` is
+-/// recorded so `last_delay == 0` and `alive() == false`.
++/// A queued request shares its deadline with the network probe. Expiry
++/// due to local contention must not mark the proxy as unreachable.
+ pub async fn probe_and_record(
+     proxy: &Arc<dyn Proxy>,
+     url: &str,
+     expected: Option<&str>,
+     timeout: Duration,
+ ) -> Result<u16, UrlTestError> {
+-    probe_and_record_with(proxy, url, expected, timeout, unified_delay()).await
++    probe_with_limit(proxy, url, expected, timeout, global_delay_probe_limiter()).await
+ }
+ 
+-/// [`probe_and_record`] under the caller's `unified-delay` mode; see
+-/// [`url_test_with`].
++async fn probe_with_limit(
++    proxy: &Arc<dyn Proxy>,
++    url: &str,
++    expected: Option<&str>,
++    timeout: Duration,
++    limiter: &Semaphore,
++) -> Result<u16, UrlTestError> {
++    let unified = unified_delay();
++    if let Ok(_permit) = limiter.try_acquire() {
++        return probe_and_record_with(proxy, url, expected, timeout, unified).await;
++    }
++    // Cancel a contended probe without recording a failure when it got
++    // less than the requested network budget. The measured RTT excludes
++    // queue time, just as it does on the uncontended path.
++    tokio::time::timeout(timeout, async {
++        let _permit = limiter.acquire().await.expect("probe limiter stays open");
++        probe_and_record_with(proxy, url, expected, timeout, unified).await
++    })
++    .await
++    .map_err(|_| UrlTestError::Timeout)?
++}
++
++/// Caller holds the global permit. A batch supplies its unified-delay snapshot.
+ async fn probe_and_record_with(
+     proxy: &Arc<dyn Proxy>,
+     url: &str,
+@@ -224,10 +249,6 @@ async fn probe_and_record_with(
+     timeout: Duration,
+     unified: bool,
+ ) -> Result<u16, UrlTestError> {
+-    let _permit = global_delay_probe_limiter()
+-        .acquire()
+-        .await
+-        .expect("global delay probe semaphore is never closed");
+     let adapter: &dyn ProxyAdapter = proxy.as_ref();
+     let result = url_test_with(adapter, url, expected, timeout, unified).await;
+     match &result {
+@@ -303,6 +324,16 @@ fn named_probe_future(
+     unified: bool,
+ ) -> BoxFuture<'static, NamedProbeResult> {
+     async move {
++        // A second concurrent batch must not consume the 32 desktop
++        // slots left by the first. Always acquire the batch permit first.
++        #[cfg(any(target_os = "macos", windows))]
++        static BATCH: Semaphore = Semaphore::const_new(GROUP_DELAY_CONCURRENCY);
++        #[cfg(any(target_os = "macos", windows))]
++        let _batch = BATCH.acquire().await.expect("batch limiter stays open");
++        let _permit = global_delay_probe_limiter()
++            .acquire()
++            .await
++            .expect("global delay probe semaphore is never closed");
+         match probe_and_record_with(&proxy, url.as_ref(), expected.as_deref(), timeout, unified)
+             .await
+         {
+@@ -812,7 +843,7 @@ pub enum ChainDiagnosisError {
  /// front hop forced to that member whether or not `owner` sets a
  /// `dialer-proxy`: `[member, owner]` to `url`, and the member alone, both
  /// over fresh connections. Results keep the order of `members`, probed
@@ -2388,7 +2462,7 @@ index 5bbc57f77a4e9bb4c06c0afd1d31e9066b37ebef..7801ad0f8b97d368904adef01560c013
  ///
  /// A diagnosis only: no delay, chain verdict or logbook entry is recorded,
  /// and `owner` is never registered anywhere.
-@@ -835,7 +839,7 @@ pub async fn diagnose_chain(
+@@ -835,7 +866,7 @@ pub async fn diagnose_chain(
          .map(|member| diagnose_member(owner, member, url, expected, timeout, unified))
          .collect();
      let mut found: Vec<MemberDiagnosis> = futures::stream::iter(probes)
@@ -2397,6 +2471,45 @@ index 5bbc57f77a4e9bb4c06c0afd1d31e9066b37ebef..7801ad0f8b97d368904adef01560c013
          .try_collect()
          .await?;
      let reached = found
+@@ -1357,6 +1388,38 @@ fn parse_expected(spec: Option<&str>) -> Result<Vec<(u16, u16)>, String> {
+ mod tests {
+     use super::*;
+ 
++    #[tokio::test(start_paused = true)]
++    async fn delay_queue_shares_deadline_without_marking_proxy_down() {
++        use crate::group::test_support::StreamProxy;
++        let node = StreamProxy::hanging("slow", "proxy.test:443");
++        node.set_delay(17);
++        let proxy: Arc<dyn Proxy> = node.clone();
++        let limit = Semaphore::new(0);
++        let budget = Duration::from_millis(100);
++        for queued_only in [true, false] {
++            let start = tokio::time::Instant::now();
++            let probe = probe_with_limit(&proxy, "http://probe.test/", None, budget, &limit);
++            let release = async {
++                if !queued_only {
++                    tokio::time::sleep(Duration::from_millis(70)).await;
++                    limit.add_permits(1);
++                }
++            };
++            let (result, ()) = tokio::join!(probe, release);
++            assert!(matches!(result, Err(UrlTestError::Timeout)));
++            assert_eq!(start.elapsed(), budget);
++            assert_eq!(node.dials(), usize::from(!queued_only));
++            assert_eq!(proxy.last_delay(), 17);
++            assert!(proxy.alive());
++        }
++        // Uncontended network timeouts still count as failures.
++        let result = probe_with_limit(&proxy, "http://probe.test/", None, budget, &limit).await;
++        assert!(matches!(result, Err(UrlTestError::Timeout)));
++        assert_eq!(node.dials(), 2);
++        assert!(!proxy.alive());
++        assert_eq!(limit.available_permits(), 1);
++    }
++
+     /// `unified-delay`: two HEADs on one connection, the first keep-alive;
+     /// the second's start is reported. A peer closing after the first
+     /// keeps the full measurement (None), as mihomo does.
 diff --git a/crates/meowz-proxy/src/trojan.rs b/crates/meowz-proxy/src/trojan.rs
 index ddfd36e2ec73079a6a64708f0525b3eb7ed929b7..a5632745085031b28f33f81647e457fbb830b164 100644
 --- a/crates/meowz-proxy/src/trojan.rs

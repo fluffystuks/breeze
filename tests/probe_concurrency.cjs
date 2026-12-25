@@ -1,10 +1,13 @@
 // node tests/probe_concurrency.cjs PATH_TO_MIHOMO PATH_TO_MEOWZ
+// Add --group before paths to test /group/delay during ordinary traffic.
+// First binary serves REALITY. Remaining binaries run sequentially as clients.
 // Requires Node 20+ and OpenSSL on PATH. Only loopback, no TUN or subscription.
 const { spawn, execFileSync } = require("node:child_process");
 const { generateKeyPairSync, randomUUID } = require("node:crypto");
 const { once } = require("node:events");
 const fs = require("node:fs");
 const http = require("node:http");
+const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const tls = require("node:tls");
@@ -34,7 +37,7 @@ async function freePort() {
   return port;
 }
 
-async function withCore(binary, dir, config, run) {
+async function withCore(binary, dir, config, port, run) {
   fs.mkdirSync(dir);
   const file = path.join(dir, "config.yaml");
   fs.writeFileSync(file, common + config);
@@ -43,9 +46,10 @@ async function withCore(binary, dir, config, run) {
   });
   await once(proc, "spawn");
   try {
+    await ready(port);
     await wait(800);
-    if (proc.exitCode !== null) throw Error(binary + " failed to start");
-    await run();
+    if (proc.exitCode !== null || proc.signalCode) throw Error(binary + " failed to start");
+    await run(proc);
   } finally {
     if (proc.exitCode === null && proc.signalCode === null) {
       const exited = once(proc, "exit");
@@ -55,9 +59,25 @@ async function withCore(binary, dir, config, run) {
   }
 }
 
+async function ready(port) {
+  for (let i = 0; i < 80; i++) {
+    const socket = net.connect(port, host);
+    try {
+      await once(socket, "connect");
+      return;
+    } catch {
+      await wait(100);
+    } finally {
+      socket.destroy();
+    }
+  }
+  throw Error("listener startup timeout");
+}
+
 function get(port, endpoint) {
   return new Promise((resolve, reject) => {
-    const req = http.get({host, port, path: endpoint}, res => {
+    const agent = endpoint.startsWith("http://") ? false : undefined;
+    const req = http.get({host, port, path: endpoint, agent}, res => {
       let body = "";
       res.on("data", chunk => body += chunk);
       res.on("error", reject);
@@ -70,6 +90,121 @@ function get(port, endpoint) {
   });
 }
 
+function cpuMs(pid) {
+  if (process.platform !== "darwin") return null;
+  const time = execFileSync("ps", ["-p", String(pid), "-o", "time="], {encoding: "utf8"});
+  return Math.round(time.trim().split(":").reduce((n, value) => n * 60 + Number(value), 0) * 1000);
+}
+
+function stats(values) {
+  values.sort((a, b) => a - b);
+  const at = p => Number(values[Math.ceil(values.length * p) - 1]?.toFixed(2));
+  return {n: values.length, median: at(.5), p95: at(.95), max: at(1)};
+}
+
+async function groupLoad(proc, api, mixed, target, url, label, peak) {
+  const stream = net.connect(mixed, host);
+  const read = async () => {
+    const [chunk] = await once(stream, "data", {signal: AbortSignal.timeout(5000)});
+    return chunk;
+  };
+  const address = host + ":" + target;
+  try {
+    await once(stream, "connect");
+    stream.write(`CONNECT ${address} HTTP/1.1\r\nHost: ${address}\r\n\r\n`);
+    let head = "";
+    while (!head.includes("\r\n\r\n")) head += await read();
+    if (!head.startsWith("HTTP/1.1 200")) throw Error("CONNECT failed");
+    async function exchange() {
+      stream.write(`GET /ordinary HTTP/1.1\r\nHost: ${address}\r\n\r\n`);
+      let data = "";
+      while (!data.endsWith('"ok"')) data += await read();
+      if (!data.startsWith("HTTP/1.1 200")) throw Error("tunnel response");
+    }
+    await exchange();
+    for (const size of [0, 127, 457]) {
+      const fresh = [], live = [], pending = [];
+      let errors = 0, busy = false;
+      peak(true);
+      const sample = () => {
+        const t = performance.now();
+        pending.push(get(mixed, `http://${address}/ordinary`).then(value => {
+          if (value !== "ok") throw Error("unexpected body");
+          fresh.push(performance.now() - t);
+        }).catch(() => errors++));
+        if (!busy) {
+          busy = true;
+          pending.push(exchange().then(() => live.push(performance.now() - t))
+            .catch(() => errors++).finally(() => busy = false));
+        }
+      };
+      const cpu = cpuMs(proc.pid);
+      const start = performance.now();
+      const timer = setInterval(sample, 30);
+      let result;
+      try {
+        sample();
+        result = size ? await get(api, `/group/g${size}/delay?url=${url}&timeout=3000`) : await wait(900);
+      } finally {
+        clearInterval(timer);
+      }
+      const elapsed = Math.round(performance.now() - start);
+      const cpuTime = cpuMs(proc.pid);
+      await Promise.all(pending);
+      const ok = size ? names.slice(0, size).filter(n => Number.isFinite(result[n])).length : 0;
+      console.log(JSON.stringify({label, size, ok, elapsed, peak: peak(false),
+        cpuMs: cpu === null ? null : cpuTime - cpu, errors, fresh: stats(fresh), live: stats(live)}));
+      if (errors || !fresh.length || !live.length) process.exitCode = 1;
+      await wait(600);
+    }
+  } finally {
+    stream.destroy();
+  }
+}
+
+// Two concurrent group requests must leave room for an independent probe.
+// Use stalled loopback HTTP proxies to keep the shared semaphore occupied.
+async function overlap(dir, label, binary, targetPort) {
+  const sockets = new Set();
+  const stall = net.createServer(socket => {
+    sockets.add(socket);
+    socket.on("error", () => {});
+    socket.on("close", () => sockets.delete(socket));
+    socket.resume();
+  });
+  const slowPort = await listen(stall);
+  try {
+    const port = await freePort();
+    const nodes = names.slice(0, 300);
+    const proxies = nodes.map(name =>
+      "  - " + JSON.stringify({name, type: "http", server: host, port: slowPort}));
+    const config = `external-controller: ${host}:${port}
+proxies:
+${proxies.join("\n")}
+proxy-groups:
+  - {name: slow, type: select, proxies: ${JSON.stringify(nodes)}}
+`;
+    await withCore(binary, path.join(dir, label + "-overlap"), config, port, async () => {
+      const url = encodeURIComponent(`http://${host}:${targetPort}/ordinary`);
+      const batch = () => get(port, `/group/slow/delay?url=${url}&timeout=2000`);
+      const single = () => get(port, `/proxies/DIRECT/delay?url=${url}&timeout=100`);
+      if (!(await single()).delay) throw Error("warm-up probe failed");
+      const groups = Promise.all([batch(), batch()]);
+      await wait(400);
+      const active = sockets.size;
+      const start = performance.now();
+      const result = await single();
+      const elapsed = Math.round(performance.now() - start);
+      await groups;
+      console.log(JSON.stringify({label, active, singleMs: elapsed, success: !!result.delay}));
+      if (!active || !result.delay || elapsed > 200 || !(await single()).delay) process.exitCode = 1;
+    });
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    stall.close();
+  }
+}
+
 async function benchmark(dir, mihomo, meowz) {
   execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt",
     "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1", "-subj",
@@ -80,10 +215,14 @@ async function benchmark(dir, mihomo, meowz) {
     ALPNProtocols: ["http/1.1"]
   }, socket => socket.on("error", () => {}));
   let lag = 0, active = 0, peak = 0;
-  const target = http.createServer(async (_, res) => {
+  const target = http.createServer(async (req, res) => {
+    if (req.url === "/ordinary") {
+      res.writeHead(200, {"Content-Length": 4}).end('"ok"');
+      return;
+    }
     peak = Math.max(peak, ++active);
+    res.once("close", () => active--);
     await wait(lag);
-    active--;
     res.writeHead(204).end();
   });
   try {
@@ -111,11 +250,27 @@ async function benchmark(dir, mihomo, meowz) {
       "reality-opts": {"public-key": key.x, "short-id": "0123456789abcdef"}
     })).join("\n");
     const url = encodeURIComponent(`http://${host}:${targetPort}/generate_204`);
-    await withCore(mihomo, path.join(dir, "server"), listener, async () => {
-      for (const [label, binary] of Object.entries({mihomo, meowz})) {
+    await withCore(mihomo, path.join(dir, "server"), listener, proxyPort, async () => {
+      const clients = groupMode ? binaries.slice(1).map((bin, i) => ["client" + i, bin])
+                                : Object.entries({mihomo, meowz});
+      for (const [label, binary] of clients) {
         const port = await freePort();
         const config = `external-controller: ${host}:${port}\nproxies:\n${proxies}\n`;
-        await withCore(binary, path.join(dir, label), config, async () => {
+        if (groupMode) {
+          const mixed = await freePort();
+          const groups = [127, 457].map(size =>
+            "  - " + JSON.stringify({name: "g" + size, type: "select", proxies: names.slice(0, size)}));
+          const profile = config + `mixed-port: ${mixed}\nproxy-groups:\n${groups.join("\n")}\n`;
+          lag = 450;
+          await withCore(binary, path.join(dir, label), profile, port, proc =>
+            groupLoad(proc, port, mixed, targetPort, url, label, reset => {
+              if (reset) peak = 0;
+              return peak;
+            }));
+          await overlap(dir, label, binary, targetPort);
+          continue;
+        }
+        await withCore(binary, path.join(dir, label), config, port, async () => {
           console.log(label, await get(port, "/version"));
           for (lag of [0, 450]) {
             peak = 0;
@@ -143,7 +298,9 @@ async function benchmark(dir, mihomo, meowz) {
   }
 }
 
-if (process.argv.length !== 4) throw Error("Expected paths to mihomo and meowz");
+const groupMode = process.argv[2] === "--group";
+const binaries = process.argv.slice(groupMode ? 3 : 2).map(bin => path.resolve(bin));
+if (groupMode ? binaries.length < 2 : binaries.length !== 2) throw Error("Expected paths to mihomo and meowz");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "probe-"));
-benchmark(tmp, path.resolve(process.argv[2]), path.resolve(process.argv[3]))
+benchmark(tmp, ...binaries)
   .finally(() => fs.rmSync(tmp, {recursive: true, force: true, maxRetries: 3}));
