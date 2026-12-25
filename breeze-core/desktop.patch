@@ -1201,11 +1201,53 @@ index 9670b52f981bfe270080d54e39218b4e9ff9029d..8bc7d0a87c5770acef4c7a22876567ef
      pub url: Option<String>,
      pub path: Option<String>,
      pub interval: Option<u64>,
+diff --git a/crates/meowz-dns/src/client.rs b/crates/meowz-dns/src/client.rs
+index cee8f1b5abda64629b2203041d1a27e61c47261a..bd751b71dfa1632f1b4c3524623b34d8d5c0768a 100644
+--- a/crates/meowz-dns/src/client.rs
++++ b/crates/meowz-dns/src/client.rs
+@@ -752,8 +752,7 @@ pub(crate) enum FamilyLookupResult {
+     Response(IpLookupResult),
+     /// Authoritative "name does not exist". Carries the RFC 2308 negative
+     /// cache TTL — `min(SOA.TTL, SOA.MINIMUM)` from the authority section, or
+-    /// `0` when the upstream omitted the SOA (the resolver's clamp floor
+-    /// still gives it a short cache lifetime).
++    /// `0` when the upstream omitted the SOA.
+     NxDomain(Duration),
+ }
+ 
+@@ -1441,7 +1440,7 @@ impl DnsClient {
+                 // `min(SOA.TTL, SOA.MINIMUM)` from the authority section. Cache
+                 // it so repeat queries for a bogus name don't re-query upstream
+                 // on every attempt (DGA / retry loops). `0` when no SOA is
+-                // present; the resolver clamp floor still yields a short life.
++                // present, so the next lookup can retry immediately.
+                 let ttl = negative_ttl(&message);
+                 return Ok(FamilyLookupResult::NxDomain(ttl));
+             }
+@@ -2668,8 +2667,7 @@ fn canonical_name(name: &Name) -> Name {
+ 
+ /// RFC 2308 negative-cache TTL for an NXDOMAIN/NODATA response: the minimum of
+ /// the SOA record's own TTL and its MINIMUM field, taken from the authority
+-/// (`authorities`) section. Returns `0` when no SOA is present — the
+-/// resolver's clamp floor still gives such a negative a short cache life.
++/// (`authorities`) section. Returns `0` when no SOA is present.
+ /// Mirrors mihomo's `minimalTTL(concat(Answer, Ns, Extra))` for negative
+ /// responses (the SOA lives in the authority section).
+ fn negative_ttl(message: &Message) -> Duration {
+@@ -5344,7 +5342,7 @@ mod tests {
+     /// `min(SOA.TTL, SOA.MINIMUM)` from the authority section. Verifies the
+     /// helper used by the NXDOMAIN-cache path picks the smaller of the record
+     /// TTL and the SOA MINIMUM field, and falls back to 0 when no SOA is
+-    /// present (the resolver clamp floor still gives it a short life).
++    /// present.
+     fn soa_record(name: &str, ttl: u32, minimum: u32) -> Record {
+         use hickory_proto::rr::rdata::SOA;
+         Record::from_rdata(
 diff --git a/crates/meowz-dns/src/resolver.rs b/crates/meowz-dns/src/resolver.rs
-index 61165a5c8c88f61f6464bc5347afebd568c44db3..7a83cdd849f30b66d720527b95c4b68b552dc90f 100644
+index 61165a5c8c88f61f6464bc5347afebd568c44db3..8f92b9e2b4f458d86c128f2df98fce7158f93eba 100644
 --- a/crates/meowz-dns/src/resolver.rs
 +++ b/crates/meowz-dns/src/resolver.rs
-@@ -476,10 +476,10 @@ pub const DEFAULT_FAKE_IP_TTL: Duration = Duration::from_secs(1);
+@@ -476,11 +476,7 @@ pub const DEFAULT_FAKE_IP_TTL: Duration = Duration::from_secs(1);
  /// answers behave exactly as before.
  pub const HOSTS_ANSWER_TTL: Duration = Duration::from_secs(60);
  
@@ -1213,14 +1255,12 @@ index 61165a5c8c88f61f6464bc5347afebd568c44db3..7a83cdd849f30b66d720527b95c4b68b
 -    const MIN_TTL: Duration = Duration::from_secs(10);
 -    const MAX_TTL: Duration = Duration::from_secs(3600);
 -    raw.clamp(MIN_TTL, MAX_TTL)
+-}
 +const MAX_TTL: Duration = Duration::from_secs(3600);
-+
-+fn clamp_negative_ttl(raw: Duration) -> Duration {
-+    raw.clamp(Duration::from_secs(10), MAX_TTL)
- }
  
  /// Read the platform's configured recursive resolvers, used as bootstrap
-@@ -528,13 +528,13 @@ impl FamilySet {
+ /// nameservers when `default-nameserver` is absent but an encrypted upstream
+@@ -528,13 +524,13 @@ impl FamilySet {
      /// True when at least one queried family has a non-empty answer — the
      /// signal that a pool/tier result is a positive resolution.
      fn has_positive(&self) -> bool {
@@ -1241,29 +1281,29 @@ index 61165a5c8c88f61f6464bc5347afebd568c44db3..7a83cdd849f30b66d720527b95c4b68b
      }
  
      /// Every IP carried by a positive (`Answer`) family — used by the
-@@ -575,16 +575,16 @@ impl FamilySet {
+@@ -575,7 +571,7 @@ impl FamilySet {
          !self.has_positive() && v4_ok && v6_ok
      }
  
 -    /// Clamp every carried TTL into the cache's `[MIN, MAX]` window. The client
-+    /// Cap positive TTLs without extending address lifetimes. The client
++    /// Cap TTLs without extending address lifetimes or negative answers. The client
      /// returns raw upstream TTLs; the resolver owns the clamp policy so it is
      /// applied exactly once, both for the answer and the cache write.
      fn clamped(mut self) -> Self {
-         for ans in [&mut self.v4, &mut self.v6].into_iter().flatten() {
+@@ -583,10 +579,8 @@ impl FamilySet {
              match ans {
--                FamilyAnswer::Answer { ttl, .. }
--                | FamilyAnswer::NoData(ttl)
+                 FamilyAnswer::Answer { ttl, .. }
+                 | FamilyAnswer::NoData(ttl)
 -                | FamilyAnswer::NxDomain(ttl) => {
 -                    *ttl = clamp_ttl(*ttl);
-+                // Extending a short-lived address can bypass IP-based routing rules.
-+                FamilyAnswer::Answer { ttl, .. } => *ttl = (*ttl).min(MAX_TTL),
-+                FamilyAnswer::NoData(ttl) | FamilyAnswer::NxDomain(ttl) => {
-+                    *ttl = clamp_negative_ttl(*ttl);
-                 }
-                 _ => {}
+-                }
+-                _ => {}
++                | FamilyAnswer::NxDomain(ttl) => *ttl = (*ttl).min(MAX_TTL),
++                FamilyAnswer::Failed => {}
              }
-@@ -682,6 +682,7 @@ async fn query_pool_set(
+         }
+         self
+@@ -682,6 +676,7 @@ async fn query_pool_set(
      host: &str,
      want: QueryFamilies,
      ipv6_enabled: bool,
@@ -1271,7 +1311,7 @@ index 61165a5c8c88f61f6464bc5347afebd568c44db3..7a83cdd849f30b66d720527b95c4b68b
      routing: UpstreamRouting,
  ) -> (Option<FamilySet>, Option<ClientError>) {
      if clients.is_empty() {
-@@ -698,6 +699,7 @@ async fn query_pool_set(
+@@ -698,6 +693,7 @@ async fn query_pool_set(
              (client, result)
          });
      }
@@ -1279,7 +1319,7 @@ index 61165a5c8c88f61f6464bc5347afebd568c44db3..7a83cdd849f30b66d720527b95c4b68b
      let mut negative: Option<FamilySet> = None;
      let mut upstream_err: Option<ClientError> = None;
      let mut negative_deadline: Option<tokio::time::Instant> = None;
-@@ -743,6 +745,16 @@ async fn query_pool_set(
+@@ -743,6 +739,16 @@ async fn query_pool_set(
              }
          };
          if set.has_positive() {
@@ -1296,7 +1336,7 @@ index 61165a5c8c88f61f6464bc5347afebd568c44db3..7a83cdd849f30b66d720527b95c4b68b
              conn_note!(
                  Dns,
                  "{} answered {host} → {} in {} ms",
-@@ -781,7 +793,7 @@ async fn query_pool_set(
+@@ -781,7 +787,7 @@ async fn query_pool_set(
              negative = Some(set);
          }
      }
@@ -1305,7 +1345,7 @@ index 61165a5c8c88f61f6464bc5347afebd568c44db3..7a83cdd849f30b66d720527b95c4b68b
  }
  
  /// [`query_pool_set`] with an optional tier share. A timeout is just another
-@@ -791,11 +803,11 @@ async fn query_pool_maybe_bounded(
+@@ -791,11 +797,11 @@ async fn query_pool_maybe_bounded(
      clients: &[Arc<DnsClient>],
      host: &str,
      want: QueryFamilies,
@@ -1319,7 +1359,7 @@ index 61165a5c8c88f61f6464bc5347afebd568c44db3..7a83cdd849f30b66d720527b95c4b68b
      let Some(budget) = tier_budget else {
          return query.await;
      };
-@@ -1268,6 +1280,7 @@ impl Resolver {
+@@ -1268,6 +1274,7 @@ impl Resolver {
                      host,
                      QueryFamilies::BOTH,
                      true,
@@ -1327,7 +1367,7 @@ index 61165a5c8c88f61f6464bc5347afebd568c44db3..7a83cdd849f30b66d720527b95c4b68b
                      UpstreamRouting::All,
                  )
                  .await;
-@@ -2345,7 +2358,7 @@ impl Resolver {
+@@ -2345,7 +2352,7 @@ impl Resolver {
                  &entry.nameservers,
                  host,
                  want,
@@ -1336,7 +1376,7 @@ index 61165a5c8c88f61f6464bc5347afebd568c44db3..7a83cdd849f30b66d720527b95c4b68b
                  routing,
                  tier_budget,
              )
-@@ -2376,7 +2389,7 @@ impl Resolver {
+@@ -2376,7 +2383,7 @@ impl Resolver {
                  &entry.nameservers,
                  host,
                  want,
@@ -1345,7 +1385,7 @@ index 61165a5c8c88f61f6464bc5347afebd568c44db3..7a83cdd849f30b66d720527b95c4b68b
                  routing,
                  tier_budget,
              )
-@@ -2411,8 +2424,7 @@ impl Resolver {
+@@ -2411,8 +2418,7 @@ impl Resolver {
          // Global nameservers (parallel, first-positive / first-definitive-negative).
          {
              let (set, err) =
@@ -1355,7 +1395,7 @@ index 61165a5c8c88f61f6464bc5347afebd568c44db3..7a83cdd849f30b66d720527b95c4b68b
              upstream_err = prefer_errno(upstream_err, err);
              if let Some(set) = set {
                  if set.has_positive() {
-@@ -2465,7 +2477,7 @@ impl Resolver {
+@@ -2465,7 +2471,7 @@ impl Resolver {
      ) -> (Option<FamilySet>, Option<ClientError>) {
          match self.fallback.as_deref() {
              Some(clients) => {
@@ -1364,7 +1404,7 @@ index 61165a5c8c88f61f6464bc5347afebd568c44db3..7a83cdd849f30b66d720527b95c4b68b
              }
              None => (None, None),
          }
-@@ -3876,6 +3888,7 @@ mod tests {
+@@ -3876,6 +3882,7 @@ mod tests {
              "split-error.example",
              QueryFamilies::IPV4,
              true,
@@ -1372,10 +1412,80 @@ index 61165a5c8c88f61f6464bc5347afebd568c44db3..7a83cdd849f30b66d720527b95c4b68b
              UpstreamRouting::All,
          )
          .await;
-@@ -4313,6 +4326,54 @@ mod tests {
+@@ -3897,6 +3904,22 @@ mod tests {
+         );
+     }
+ 
++    fn negative_soa(ttl: u32) -> Record {
++        Record::from_rdata(
++            "example.".parse().unwrap(),
++            60,
++            RData::SOA(SOA::new(
++                "ns.example.".parse().unwrap(),
++                "mail.example.".parse().unwrap(),
++                1,
++                3600,
++                900,
++                1209600,
++                ttl,
++            )),
++        )
++    }
++
+     #[tokio::test]
+     async fn nodata_family_is_cached_without_discarding_other_family() {
+         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+@@ -3916,6 +3939,8 @@ mod tests {
+                         60,
+                         RData::A(A(Ipv4Addr::new(192, 0, 2, 1))),
+                     ));
++                } else {
++                    response.add_authority(negative_soa(60));
+                 }
+                 socket
+                     .send_to(&response.to_bytes().unwrap(), peer)
+@@ -4313,6 +4338,92 @@ mod tests {
          assert!(!resolver.in_fake_ip_range("fd00::1".parse().unwrap()));
      }
  
++    #[tokio::test]
++    async fn fake_ip_only_primary_respects_fallback_filter() {
++        use crate::fakeip::MemoryStore;
++
++        let fake = Ipv4Addr::new(198, 18, 0, 9);
++        let real = Ipv4Addr::new(192, 0, 2, 99);
++        for gated in [false, true] {
++            let primary = one_shot_a_upstream(ResponseCode::NoError, Some(fake)).await;
++            let fallback = one_shot_a_upstream(ResponseCode::NoError, Some(real)).await;
++            let mut resolver = Resolver::new(
++                vec![primary],
++                vec![fallback],
++                DnsMode::FakeIp,
++                DomainTrie::new(),
++                false,
++                false,
++            );
++            let net = "198.18.0.0/16".parse().unwrap();
++            resolver.set_fakeip_v4(Arc::new(
++                Pool::new(net, Arc::new(MemoryStore::new(1024))).unwrap(),
++            ));
++            resolver.fallback_filter = Some(FallbackFilter {
++                geoip_enabled: false,
++                geoip_code: String::new(),
++                ipcidr: if gated { vec![net] } else { vec![] },
++                domain: DomainTrie::new(),
++                geoip_reader: None,
++            });
++            // mihomo only selects the fallback answer with the IP gate.
++            // An unfiltered virtual address must never reach the dialer.
++            let expected = gated.then(|| vec![IpAddr::V4(real)]);
++            assert_eq!(resolver.resolve_ips("node.test").await.unwrap(), expected);
++            assert_eq!(resolver.resolve_ips_local("node.test"), expected);
++            // Both upstreams stop after one response.
++            assert_eq!(resolver.resolve_ips("node.test").await.unwrap(), expected);
++        }
++    }
++
 +    #[tokio::test]
 +    async fn fake_ip_reply_does_not_preempt_real_sibling() {
 +        use crate::fakeip::MemoryStore;
@@ -1427,11 +1537,30 @@ index 61165a5c8c88f61f6464bc5347afebd568c44db3..7a83cdd849f30b66d720527b95c4b68b
      /// An upstream answer inside a local fake-IP range is not a dialable
      /// target — `resolve_ips`/`resolve_ips_local` filter it via
      /// `filter_enabled_ips`, so a rescued or poisoned name can never
-@@ -4391,7 +4452,27 @@ mod tests {
+@@ -4391,43 +4502,108 @@ mod tests {
      }
  
      #[test]
 -    fn clamp_ttl_table_driven() {
+-        // (label, raw TTL, expected clamped TTL) — MIN_TTL 10s, MAX_TTL 3600s.
+-        let cases: [(&str, Duration, Duration); 4] = [
+-            ("zero returns min", Duration::ZERO, Duration::from_secs(10)),
+-            (
+-                "below min returns min",
+-                Duration::from_secs(3),
+-                Duration::from_secs(10),
+-            ),
+-            (
+-                "in range returns raw",
+-                Duration::from_secs(120),
+-                Duration::from_secs(120),
+-            ),
+-            (
+-                "above max returns max",
+-                Duration::from_secs(99_999),
+-                Duration::from_secs(3600),
+-            ),
+-        ];
 +    fn positive_ttl_never_extends_address_lifetime() {
 +        for seconds in [0, 1, 9, 10, 120, 7200] {
 +            let answer = |ip| FamilyAnswer::Answer {
@@ -1450,32 +1579,134 @@ index 61165a5c8c88f61f6464bc5347afebd568c44db3..7a83cdd849f30b66d720527b95c4b68b
 +            }
 +        }
 +    }
-+
-+    #[test]
-+    fn clamp_negative_ttl_table_driven() {
-         // (label, raw TTL, expected clamped TTL) — MIN_TTL 10s, MAX_TTL 3600s.
-         let cases: [(&str, Duration, Duration); 4] = [
-             ("zero returns min", Duration::ZERO, Duration::from_secs(10)),
-@@ -4416,16 +4497,16 @@ mod tests {
-         // mismatches are reported in one failure.
-         let mut failures: Vec<String> = Vec::new();
-         for (label, raw, expected) in cases {
+ 
+-        // Collect instead of asserting inline so every case runs and all
+-        // mismatches are reported in one failure.
+-        let mut failures: Vec<String> = Vec::new();
+-        for (label, raw, expected) in cases {
 -            let got = clamp_ttl(raw);
-+            let got = clamp_negative_ttl(raw);
-             if got != expected {
-                 failures.push(format!(
+-            if got != expected {
+-                failures.push(format!(
 -                    "{label}: clamp_ttl({raw:?}) = {got:?}, expected {expected:?}"
-+                    "{label}: clamp_negative_ttl({raw:?}) = {got:?}, expected {expected:?}"
-                 ));
+-                ));
++    #[test]
++    fn negative_ttl_never_extends_upstream_lifetime() {
++        for seconds in [0, 1, 5, 30, 3600, 99_999] {
++            let ttl = Duration::from_secs(seconds);
++            let set = FamilySet {
++                v4: Some(FamilyAnswer::NxDomain(ttl)),
++                v6: Some(FamilyAnswer::NoData(ttl)),
++                source: String::new(),
              }
++            .clamped();
++            let expected = Duration::from_secs(seconds.min(3600));
++            assert!(matches!(set.v4, Some(FamilyAnswer::NxDomain(t)) if t == expected));
++            assert!(matches!(set.v6, Some(FamilyAnswer::NoData(t)) if t == expected));
          }
-         assert!(
-             failures.is_empty(),
+-        assert!(
+-            failures.is_empty(),
 -            "clamp_ttl cases failed:\n{}",
-+            "clamp_negative_ttl cases failed:\n{}",
-             failures.join("\n")
+-            failures.join("\n")
++    }
++
++    #[tokio::test]
++    async fn negative_ttl_expiry_allows_a_and_aaaa_recovery() {
++        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
++        let addr = socket.local_addr().unwrap();
++        let resolver = Resolver::new(
++            vec![addr],
++            vec![],
++            DnsMode::Normal,
++            DomainTrie::new(),
++            false,
++            true,
          );
++        let upstream = tokio::spawn(async move {
++            let mut seen = std::collections::HashSet::new();
++            let mut buf = [0; 1024];
++            loop {
++                let (len, peer) = socket.recv_from(&mut buf).await.unwrap();
++                let request = Message::from_bytes(&buf[..len]).unwrap();
++                let q = request.queries[0].clone();
++                let mut reply =
++                    Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
++                reply.add_query(q.clone());
++                let host = q.name.to_string();
++                if seen.insert((host.clone(), q.query_type)) {
++                    if host.starts_with("nx") {
++                        reply.metadata.response_code = ResponseCode::NXDomain;
++                    }
++                    let ttl = u32::from(host.contains("one"));
++                    reply.add_authority(negative_soa(ttl));
++                } else {
++                    let data = match q.query_type {
++                        RecordType::A => RData::A(A(Ipv4Addr::LOCALHOST)),
++                        RecordType::AAAA => RData::AAAA(AAAA(Ipv6Addr::LOCALHOST)),
++                        _ => unreachable!(),
++                    };
++                    reply.add_answer(Record::from_rdata(q.name, 60, data));
++                }
++                socket
++                    .send_to(&reply.to_bytes().unwrap(), peer)
++                    .await
++                    .unwrap();
++            }
++        });
++        for ttl in ["zero", "one"] {
++            for pass in 0..3 {
++                if ttl == "one" && pass == 2 {
++                    tokio::time::sleep(Duration::from_millis(1100)).await;
++                }
++                for kind in ["nx", "nodata"] {
++                    let host = format!("{kind}-{ttl}.example");
++                    for ty in [RecordType::A, RecordType::AAAA] {
++                        let result = resolver.lookup_real_with_ttl(&host, ty).await;
++                        if pass == 2 || (ttl == "zero" && pass == 1) {
++                            assert!(
++                                matches!(result, AddressLookupResult::Answer(ip, _) if ip.is_loopback()),
++                                "{host} {ty:?} pass {pass}"
++                            );
++                        } else if kind == "nx" {
++                            assert!(matches!(result, AddressLookupResult::NxDomain));
++                        } else {
++                            assert!(matches!(result, AddressLookupResult::NoData));
++                        }
++                    }
++                }
++            }
++        }
++        upstream.abort();
      }
+ 
+     #[tokio::test]
+@@ -5717,7 +5893,16 @@ mod tests {
+         let mut hosts: DomainTrie<HostEntry> = DomainTrie::new();
+         let pinned = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+         hosts.insert("node.test", vec![pinned].into());
+-        let mut resolver = Resolver::new(vec![], vec![], DnsMode::Normal, hosts, true, false);
++        let mut resolver = Resolver::new(vec![], vec![], DnsMode::FakeIp, hosts, true, false);
++        // A system resolver behind a local TUN can synthesize an A
++        // record even for .invalid. The dialer must reject our own pool.
++        resolver.set_fakeip_v4(Arc::new(
++            Pool::new(
++                "198.18.0.0/16".parse().unwrap(),
++                Arc::new(crate::fakeip::MemoryStore::new(1024)),
++            )
++            .unwrap(),
++        ));
+         let dials = Arc::new(AtomicUsize::new(0));
+         resolver.main = vec![Arc::new(
+             DnsClient::udp("203.0.113.53:53".parse().unwrap()).with_proxy(Arc::new(ErrnoProxy {
+@@ -5734,8 +5919,7 @@ mod tests {
+                 Some(vec![pinned])
+             );
+             // …and a miss goes to the system resolver, completing in
+-            // bounded time — `.invalid` NXDOMAINs (an `Err`) or answers
+-            // empty, but never fabricates an address list.
++            // bounded time without returning a synthetic address.
+             let miss = tokio::time::timeout(
+                 Duration::from_secs(15),
+                 resolver.resolve_ips("unresolvable.invalid"),
 diff --git a/crates/meowz-listener/src/socks5_udp.rs b/crates/meowz-listener/src/socks5_udp.rs
 index 1b289090a47f49191c3874a9937d709fa2ac108d..3ced1fb8471f5eebdddc3c4dea6400d59886b295 100644
 --- a/crates/meowz-listener/src/socks5_udp.rs
