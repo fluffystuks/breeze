@@ -1963,7 +1963,7 @@ index a95307fd64cc6c7140bda7193e5124afac18cf21..2e00a77e7a11fd41e41085195c5ac333
              continue;
          }
 diff --git a/crates/meowz-listener/src/tun/mod.rs b/crates/meowz-listener/src/tun/mod.rs
-index 39af32b0aa28b0ef8d15d8abff36224a5013816f..921b9c6e9d8a6f61bec554b815eea14f157bdfea 100644
+index 39af32b0aa28b0ef8d15d8abff36224a5013816f..f4021305c06dba433a7a567f698a00cd0c639242 100644
 --- a/crates/meowz-listener/src/tun/mod.rs
 +++ b/crates/meowz-listener/src/tun/mod.rs
 @@ -7,7 +7,7 @@
@@ -1994,33 +1994,29 @@ index 39af32b0aa28b0ef8d15d8abff36224a5013816f..921b9c6e9d8a6f61bec554b815eea14f
              // device-create failure into a bogus "offload unavailable"
              // warn-and-retry.
              let offload = cfg!(target_os = "linux") && cfg.stack == TunStack::System;
-@@ -1164,22 +1163,34 @@ impl TunListener {
+@@ -1164,22 +1163,33 @@ impl TunListener {
          }
          // `tun.stack: system`: TCP to the kernel through the pump's NAT.
          // Built before the pumps so the first SYN is already translated.
 -        let system = if cfg.stack == TunStack::System {
 -            if cfg!(target_os = "linux") {
 -                match system::SystemStack::bind(tun_net, used_addr, used_addr6, self.tcp_dns_hijack)
-+        let mut pending = std::collections::VecDeque::new();
-+        let supported = cfg!(target_os = "linux") || (cfg!(windows) && used_addr6.is_none());
-+        let system = if cfg.stack == TunStack::System && supported {
-+            let start = async {
-+                let sys =
-+                    system::SystemStack::bind(tun_net, used_addr, used_addr6, self.tcp_dns_hijack)
-+                        .await?;
-+                if cfg!(windows) {
-+                    timeout(
-+                        Duration::from_millis(500),
-+                        sys.probe(&device.device, &mut pending),
-+                    )
-                     .await
+-                    .await
 -                {
 -                    Ok(sys) => Some(sys),
 -                    Err(e) => {
 -                        warn!("tun.stack system unavailable ({e}); TCP stays on lwIP");
 -                        None
 -                    }
-+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TUN TCP probe"))??;
++        let mut pending = std::collections::VecDeque::new();
++        let supported = system::supported(std::env::consts::OS, used_addr6);
++        let system = if cfg.stack == TunStack::System && supported {
++            let start = async {
++                let sys =
++                    system::SystemStack::bind(tun_net, used_addr, used_addr6, self.tcp_dns_hijack)
++                        .await?;
++                if cfg!(windows) {
++                    system::probe_with_timeout(sys.probe(&device.device, &mut pending)).await?;
 +                }
 +                Ok::<_, io::Error>(sys)
 +            };
@@ -2036,12 +2032,16 @@ index 39af32b0aa28b0ef8d15d8abff36224a5013816f..921b9c6e9d8a6f61bec554b815eea14f
              }
          } else {
 +            if cfg.stack == TunStack::System {
-+                warn!("tun.stack system unavailable on this platform/address family; using lwIP");
++                warn!(
++                    os = std::env::consts::OS,
++                    tun_ipv6 = used_addr6.is_some(),
++                    "tun.stack system unavailable on this platform/address family; using lwIP"
++                );
 +            }
              None
          };
          let stack_name = if system.is_some() { "system" } else { "lwip" };
-@@ -1224,6 +1235,7 @@ impl TunListener {
+@@ -1224,6 +1234,7 @@ impl TunListener {
              stack,
              system.as_ref().map(|s| Arc::clone(&s.nat)),
              direct_udp,
@@ -2050,10 +2050,47 @@ index 39af32b0aa28b0ef8d15d8abff36224a5013816f..921b9c6e9d8a6f61bec554b815eea14f
          tasks.push(&pump_in);
          tasks.push(&pump_out);
 diff --git a/crates/meowz-listener/src/tun/system.rs b/crates/meowz-listener/src/tun/system.rs
-index 21ccb24e216adac4bddd74ade6461d5e416fde58..8448abc6d4ef4d531eea9d2625db1c7a696a3a86 100644
+index 21ccb24e216adac4bddd74ade6461d5e416fde58..91462b6a82efb1996031cbd479822be632ddb448 100644
 --- a/crates/meowz-listener/src/tun/system.rs
 +++ b/crates/meowz-listener/src/tun/system.rs
-@@ -526,6 +526,49 @@ impl SystemStack {
+@@ -467,6 +467,36 @@ pub(super) struct SystemStack {
+     pub v6: Option<TcpListener>,
+ }
+ 
++pub(super) fn supported(os: &str, tun_ipv6: Option<Ipv6Addr>) -> bool {
++    os == "linux" || (os == "windows" && tun_ipv6.is_none())
++}
++
++pub(super) async fn probe_with_timeout(
++    probe: impl std::future::Future<Output = io::Result<()>>,
++) -> io::Result<()> {
++    tokio::time::timeout(Duration::from_millis(500), probe)
++        .await
++        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TUN TCP probe"))?
++}
++
++// Permit short bursts during the Windows handshake. Keep the triggering
++// packet for lwIP too, since it has already been consumed from the device.
++fn queue_probe_packet(
++    pending: &mut VecDeque<Vec<u8>>,
++    bytes: &mut usize,
++    packet: &[u8],
++) -> io::Result<()> {
++    pending.push_back(packet.to_vec());
++    *bytes += packet.len();
++    if pending.len() >= 512 || *bytes >= 1024 * 1024 {
++        return Err(io::Error::other(format!(
++            "TUN probe backlog: {} packets, {bytes} bytes",
++            pending.len()
++        )));
++    }
++    Ok(())
++}
++
+ impl SystemStack {
+     /// Bind the listeners on the device's addresses (the device must be up
+     /// with them assigned) and pick the NAT peers. Fails when the IPv4
+@@ -526,6 +556,47 @@ impl SystemStack {
          })
      }
  
@@ -2079,6 +2116,7 @@ index 21ccb24e216adac4bddd74ade6461d5e416fde58..8448abc6d4ef4d531eea9d2625db1c7a
 +            Ok(())
 +        };
 +        tokio::pin!(handshake);
++        let mut queued_bytes = 0;
 +        let mut buf = vec![0; 65535];
 +        loop {
 +            tokio::select! {
@@ -2090,10 +2128,7 @@ index 21ccb24e216adac4bddd74ade6461d5e416fde58..8448abc6d4ef4d531eea9d2625db1c7a
 +                        device.send(packet).await?;
 +                    } else {
 +                        // Replay unrelated packets in order even on timeout.
-+                        pending.push_back(packet.to_vec());
-+                        if pending.len() >= 64 {
-+                            return Err(io::Error::other("TUN probe queue full"));
-+                        }
++                        queue_probe_packet(pending, &mut queued_bytes, packet)?;
 +                    }
 +                }
 +            }
@@ -2103,7 +2138,7 @@ index 21ccb24e216adac4bddd74ade6461d5e416fde58..8448abc6d4ef4d531eea9d2625db1c7a
      /// Accept the next kernel connection: (stream, client, original
      /// destination, its NAT guard). Connections no NAT entry knows are
      /// dropped here.
-@@ -554,6 +597,28 @@ impl SystemStack {
+@@ -554,6 +625,28 @@ impl SystemStack {
      }
  }
  
@@ -2132,10 +2167,59 @@ index 21ccb24e216adac4bddd74ade6461d5e416fde58..8448abc6d4ef4d531eea9d2625db1c7a
  /// Whether an IPv6 packet is a TCP fragment: its extension-header chain
  /// holds a Fragment header whose next-header is TCP. Only the
  /// unfragmentable part (headers before the Fragment) is walked — the
-@@ -732,6 +797,32 @@ mod tests {
+@@ -732,6 +825,81 @@ mod tests {
          p
      }
  
++    #[test]
++    fn system_support_follows_actual_tun_addresses() {
++        let v6 = Some(Ipv6Addr::LOCALHOST);
++        assert!(supported("windows", None));
++        assert!(!supported("windows", v6));
++        assert!(supported("linux", v6));
++        assert!(supported("linux", None));
++        assert!(!supported("macos", None));
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn probe_timeout_keeps_packets_for_lwip() {
++        let mut pending = VecDeque::new();
++        let start = tokio::time::Instant::now();
++        let result = probe_with_timeout(async {
++            let mut bytes = 0;
++            for i in 0..65u8 {
++                queue_probe_packet(&mut pending, &mut bytes, &[i])?;
++            }
++            std::future::pending().await
++        })
++        .await;
++        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
++        assert_eq!(start.elapsed(), Duration::from_millis(500));
++        for i in 0..65u8 {
++            assert_eq!(pending.pop_front().unwrap(), [i]);
++        }
++        assert!(pending.is_empty());
++    }
++
++    #[test]
++    fn probe_backlog_keeps_fifo_across_bursts_and_fallback() {
++        let mut queue = VecDeque::new();
++        let mut bytes = 0;
++        for i in 1..=512u16 {
++            let result = queue_probe_packet(&mut queue, &mut bytes, &i.to_be_bytes());
++            assert_eq!(result.is_ok(), i < 512);
++        }
++        for i in 1..=512u16 {
++            assert_eq!(queue.pop_front().unwrap(), i.to_be_bytes());
++        }
++        bytes = 0;
++        for i in 1..=17 {
++            let result = queue_probe_packet(&mut queue, &mut bytes, &[0; 65535]);
++            assert_eq!(result.is_ok(), i < 17);
++        }
++        assert_eq!(queue.len(), 17);
++    }
++
 +    #[test]
 +    fn probe_is_scoped_to_its_socket_pair() {
 +        let a = nat().addrs;
