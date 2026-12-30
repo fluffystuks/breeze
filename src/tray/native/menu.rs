@@ -1,22 +1,4 @@
 use super::TrayState;
-enum Action {
-    Connect,
-    Pause,
-    Resume,
-    Disconnect,
-}
-
-fn connection_item(action: Action) -> Entry {
-    use Action::*;
-    let (id, label) = match action {
-        Connect => ("vpn_on", "Подключиться"),
-        Resume => ("mode:rule", "Вернуться к правилам"),
-        Pause => ("mode:direct", "Приостановить VPN"),
-        Disconnect => ("vpn_off", "Отключить VPN"),
-    };
-    item(id, label, true)
-}
-
 use crate::core::Core;
 use crate::paths::{Paths, VERSION};
 use crate::system::{is_update_check_enabled, is_version_greater};
@@ -149,19 +131,11 @@ pub(super) fn build_menu(
     }
     let ready = st.process_error.is_none() && st.running && st.api_ok;
     if st.process_error.is_none() {
-        if !st.running {
-            menu.push(connection_item(Action::Connect));
+        menu.push(if st.running {
+            item("vpn_off", "Отключить VPN", true)
         } else {
-            if ready {
-                let action = if st.mode == "direct" {
-                    Action::Resume
-                } else {
-                    Action::Pause
-                };
-                menu.push(connection_item(action));
-            }
-            menu.push(connection_item(Action::Disconnect));
-        }
+            item("vpn_on", "Подключиться", true)
+        });
     }
 
     if ready {

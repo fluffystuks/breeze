@@ -290,11 +290,6 @@ pub(super) fn snapshot() -> Option<Vec<Row>> {
                 ..Default::default()
             });
         }
-        if let Some(i) = list.iter().position(|r| r.id == "vpn_off") {
-            if i > 2 && list[i - 1].id.starts_with("mode:") {
-                list.swap(i - 1, i);
-            }
-        }
         list.dedup_by(|a, b| a.id == "separator" && b.id == "separator");
         Some(list)
     })
@@ -367,13 +362,13 @@ fn tweed_preserves_actions_nodes_and_wait_state() {
     assert_eq!(list[0].title, "Подключение…");
     assert_eq!(list[2].id, "vpn_off");
     assert!(!list[2].enabled);
-    assert_eq!(list[3].id, "mode:direct");
+    assert!(!list.iter().any(|row| row.id.starts_with("mode:")));
     #[cfg(any(windows, target_os = "macos"))]
     {
         std::fs::write(paths.subscription_url(), "https://example.invalid/test").unwrap();
         let with_dates = snapshot().unwrap();
         let ids: Vec<_> = with_dates.iter().take(6).map(|row| row.id.as_str()).collect();
-        assert_eq!(ids, ["hdr", "sub_updated", "sub_expiry", "separator", "vpn_off", "mode:direct"]);
+        assert_eq!(ids, ["hdr", "sub_updated", "sub_expiry", "separator", "vpn_off", "separator"]);
     }
     #[cfg(target_os = "linux")]
     {

@@ -108,7 +108,7 @@ int main(int argc, char **argv) {
         NSDictionary *sep = row(@"separator",@"",@"",@[]);
         NSArray *rows = @[
             row(@"hdr",@"Нидерланды · Hysteria 2",@"ON",@[]),sep,
-            row(@"vpn_off",@"VPN",@"",@[]),row(@"mode:direct",@"Приостановить VPN",@"",@[]),sep,
+            row(@"vpn_off",@"VPN",@"",@[]),sep,
             row(@"",@"Сменить сервер",@"",servers),
             row(@"",@"Режим",@"По правилам",@[row(@"mode:rule",@"По правилам",@"",@[])]),sep,
             row(@"ui",@"Веб-панель VPN",@"",@[]),row(@"update_sub",@"Обновить подписку",@"",@[]),
@@ -129,7 +129,7 @@ int main(int argc, char **argv) {
             key(125);
             NSCAssert([rootMenu.selection.entry[@"id"] isEqual:@"vpn_off"],@"Skip disabled header");
             MLRow *button=rootMenu.selection;
-            MLRow *serversRow=rootMenu.list.subviews[5];
+            MLRow *serversRow=rootMenu.list.subviews[4];
             [serversRow mouseEntered:[NSEvent new]];
             [button mouseExited:[NSEvent new]];
             NSCAssert(serversRow.hot && !rootMenu.child, @"Hover must only highlight");
@@ -140,7 +140,7 @@ int main(int argc, char **argv) {
                 [rootMenu open:serversRow];
                 MLMenu *popup=rootMenu.child;
                 [serversRow mouseExited:[NSEvent new]];
-                MLRow *settings=rootMenu.list.subviews[10];
+                MLRow *settings=rootMenu.list.subviews[9];
                 [settings mouseEntered:[NSEvent new]];
                 NSCAssert(settings.hot && popup && rootMenu.child==popup, @"Hover closed server list");
                 [rootMenu open:settings];
