@@ -332,6 +332,7 @@ fn tweed_preserves_actions_nodes_and_wait_state() {
     let mut st = TrayState {
         running: true,
         api_ok: true,
+        tun_enabled: Some(true),
         mode: "rule".into(),
         group: "PROXY".into(),
         nodes: vec!["A&B".into(), "B".into()],

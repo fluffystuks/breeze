@@ -68,17 +68,6 @@ fn memory_label(_core: Core) -> String {
     String::new()
 }
 
-// Keep the existing reload threshold based on RSS, independent of status formatting.
-pub fn mihomo_ram_mb() -> Option<f64> {
-    #[cfg(unix)]
-    {
-        process_memory(Core::Mihomo).map(|(_, rss)| rss)
-    }
-
-    #[cfg(windows)]
-    windows_ram_mb(Core::Mihomo)
-}
-
 #[cfg(windows)]
 fn windows_ram_mb(core: Core) -> Option<f64> {
     let command = format!(
@@ -191,21 +180,27 @@ pub fn cmd_status(paths: &Paths, measure: bool) -> i32 {
         return 0;
     };
 
-    println!("Статус: ВКЛЮЧЁН ({})", core.display_name());
+    let response = api_get(paths, "/configs", 2);
+    let api_unavailable = response.is_err();
+    let cfg = response.ok().and_then(|v| serde_json::from_value::<crate::api::RuntimeConfig>(v).ok());
+    let tun = cfg.as_ref().and_then(|cfg| cfg.tun_state());
+    if tun == Some(true) {
+        println!("Статус: ВКЛЮЧЁН ({})", core.display_name());
+    } else {
+        let reason = match tun {
+            Some(false) => "TUN выключен",
+            _ if api_unavailable => "API недоступен",
+            _ => "состояние TUN неизвестно",
+        };
+        println!("Статус: VPN не подтверждён ({} запущен, {reason})", core.display_name());
+    }
     show_status_memory(Some(core));
-
-    let mode = match api_get(paths, "/configs", 2) {
-        Ok(cfg) => {
-            let mode = cfg.get("mode").and_then(|v| v.as_str()).unwrap_or(&saved_mode);
-            println!("Пресет: {preset} | Режим: {mode}");
-            mode.to_owned()
-        }
-        Err(_) => {
-            println!("Пресет: {preset} | API недоступен ({API_BASE})");
-            show_update_hint(paths);
-            return 0;
-        }
-    };
+    let mode = cfg.and_then(|cfg| cfg.mode).unwrap_or(saved_mode);
+    println!("Пресет: {preset} | Режим: {mode}");
+    if tun != Some(true) {
+        show_update_hint(paths);
+        return 1;
+    }
 
     if let Ok(root) = api_get(paths, "/proxies", 2) {
         if let Some(proxies) = root.get("proxies").and_then(|v| v.as_object()) {
@@ -365,11 +360,11 @@ pub fn cmd_doctor(paths: &Paths) -> i32 {
                 };
                 println!("[OK] API {API_BASE} отвечает ({name} {ver}, {auth_state})");
                 if let Ok(cfg) = api_get(paths, "/configs", 3) {
-                    let tun_on = cfg
-                        .get("tun")
-                        .and_then(|t| t.get("enable"))
-                        .and_then(|e| e.as_bool())
-                        .unwrap_or(false);
+                    let (tun_status, tun_label) = match crate::api::tun_state(&cfg) {
+                        Some(true) => ("OK", "включён"),
+                        Some(false) => ("FAIL", "выключен"),
+                        None => ("WARN", "состояние неизвестно"),
+                    };
                     let sniff_on = cfg
                         .get("sniffing")
                         .and_then(|s| s.as_bool())
@@ -388,9 +383,7 @@ pub fn cmd_doctor(paths: &Paths) -> i32 {
                         }
                     }
                     println!(
-                        "[{}] TUN по данным API: {} | Sniffer: {} | Режим: {mode}",
-                        if tun_on { "OK" } else { "FAIL" },
-                        if tun_on { "включён" } else { "выключен" },
+                        "[{tun_status}] TUN по данным API: {tun_label} | Sniffer: {} | Режим: {mode}",
                         if sniff_on { "включён" } else { "выключен" }
                     );
                 } else {

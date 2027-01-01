@@ -38,6 +38,7 @@ pub(super) fn prepare(
 ) -> Result<(PrivateDir, String)> {
     let deadline = Instant::now() + timeout;
     let meowz::AdaptedProfile { yaml, document: cfg } = candidate;
+    crate::config::require_rules(cfg.get("rules"))?;
     let dir = PrivateDir::new(&paths.cfg_dir).map_err(|e| e.to_string())?;
     let mut missing = Vec::new();
     // A warm profile needs neither bundled preset. Parse each at most once per preparation.

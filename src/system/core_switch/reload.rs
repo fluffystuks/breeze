@@ -63,8 +63,8 @@ pub(crate) fn update_profile(
         let preset = crate::presets::get_preset(paths);
         return install_profile(paths, &mut service, staged, files, Some(&preset));
     }
-    if action == Update::Rules {
-        return reload_rules(
+    if action == Update::Reload {
+        return reload_profile(
             &mut service,
             &config,
             &candidate,
@@ -72,11 +72,11 @@ pub(crate) fn update_profile(
                 api_request(
                     paths,
                     "PUT",
-                    "/configs?force=true",
+                    "/configs",
                     Some(&json!({"path":config})),
                     5,
-                )
-                .map(|_| ())
+                )?;
+                crate::api::wait_for_tun(paths)
             },
             || save_config(paths, files),
         );
@@ -206,7 +206,7 @@ fn migrate_only_dashboard() {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Update {
     Unchanged,
-    Rules,
+    Reload,
     Restart,
 }
 
@@ -216,25 +216,35 @@ pub(super) fn profile_update(
     subscription: Option<(&Path, &str)>,
 ) -> Result<Update> {
     let after = candidate.document.as_mapping().ok_or("Некорректный профиль Breeze Core")?;
-    let new_rules = after
-        .get("rules")
-        .filter(|rules| rules.is_sequence())
-        .ok_or("В профиле Breeze Core отсутствует список rules")?;
+    let new_rules = crate::config::require_rules(after.get("rules"))?;
     if active != candidate.yaml {
         let mut before = serde_yaml_ng::from_str::<serde_yaml_ng::Mapping>(active)
             .map_err(|_| "Некорректный профиль Breeze Core")?;
         let old_rules = before.remove("rules");
-        // Only the candidate still has its rules key. Compare all other fields by name.
+        // Inline subscriptions can rotate endpoints and group membership together.
+        // Leave provider files and listener, DNS and TUN settings out of this path.
+        let mut inline_changed = false;
+        if subscription.is_none() && before.contains_key("proxies") && after.contains_key("proxies") {
+            for field in ["proxies", "proxy-groups"] {
+                if before.get(field) != after.get(field) {
+                    inline_changed = true;
+                    match after.get(field) {
+                        Some(value) => { before.insert(field.into(), value.clone()); }
+                        None => { before.remove(field); }
+                    }
+                }
+            }
+        }
         if before.len() + 1 != after.len()
             || before.iter().any(|(key, value)| after.get(key) != Some(value))
         {
             return Ok(Update::Restart);
         }
-        if old_rules.as_ref() != Some(new_rules) {
+        if inline_changed || old_rules.as_ref() != Some(new_rules) {
             let changed = subscription.is_some_and(|(source, new)| {
                 fs::read_to_string(source).as_deref().ok() != Some(new)
             });
-            let action = if changed { Update::Restart } else { Update::Rules };
+            let action = if changed { Update::Restart } else { Update::Reload };
             return Ok(action);
         }
     }
@@ -248,7 +258,7 @@ pub(super) fn profile_update(
     Ok(Update::Unchanged)
 }
 
-pub(super) fn reload_rules(
+pub(super) fn reload_profile(
     service: &mut impl Service,
     path: &Path,
     candidate: &str,

@@ -233,6 +233,7 @@ pub(crate) fn configure_autostart(paths: &Paths, action: &str) -> Result<()> {
             {
                 return Err("Не найдены установленное ядро, служба или конфигурация Breeze Core".into());
             }
+            crate::config::prepare_start_profile(paths, Core::MeowZ)?;
             startup::set_mac(Core::MeowZ, true)
         }
         _ => Err("Использование: vpn autostart <on|off|status>".into()),
@@ -302,8 +303,12 @@ pub(crate) fn start_meowz(paths: &Paths, restart: bool, cached: bool) -> Result<
     let mut service = PlatformService(paths);
     let groups = match service.running()? {
         Some(Core::Mihomo) => return Err("mihomo ещё запущен".into()),
-        Some(Core::MeowZ) if !restart => return Ok(false),
+        Some(Core::MeowZ) if !restart => {
+            crate::api::check_tun(paths)?;
+            return Ok(false);
+        }
         Some(Core::MeowZ) => {
+            crate::config::prepare_start_profile(paths, Core::MeowZ)?;
             let groups = service.groups()?;
             service.stop(Core::MeowZ)?;
             groups
@@ -372,6 +377,7 @@ pub(crate) fn select(paths: &Paths, target: Core) -> Result<()> {
         }
         Some(work)
     } else {
+        crate::config::prepare_start_profile(paths, Core::Mihomo)?;
         validate(
             &target.binary(paths),
             &paths.cfg_dir,
@@ -797,7 +803,7 @@ impl PlatformService<'_> {
         Err(format!("{} не завершился", core.name()))
     }
 
-    fn platform_start(&mut self, core: Core) -> Result<()> {
+    fn platform_start(&mut self, core: Core, tun: bool) -> Result<()> {
         match core {
             #[cfg(feature = "macos-host-smoke")]
             Core::Mihomo if smoke_profile(self.0) => {
@@ -820,27 +826,33 @@ impl PlatformService<'_> {
         {
             return Err("VM trial: injected Breeze Core readiness failure".into());
         }
-        self.wait_ready(core)
+        self.wait_ready(core, tun)
     }
+}
 
-    fn wait_ready(&self, core: Core) -> Result<()> {
-        // Cold starts can outlast the normal API probe. Allow extra time
-        // only while MeowZ remains the sole running core.
+impl PlatformService<'_> {
+    fn wait_ready(&self, core: Core, tun: bool) -> Result<()> {
+        // Cold TUN setup (especially Windows DNS) can outlast the first API probe.
         let started = std::time::Instant::now();
-        let mut ready = wait_for_api(self.0);
-        while !ready && core == Core::MeowZ && started.elapsed() < Duration::from_secs(20) {
-            if self.running()? != Some(core) {
-                break;
+        let limit = Duration::from_secs(if cfg!(windows) { 30 } else { 20 });
+        if tun {
+            let mut ready = crate::api::wait_for_tun(self.0);
+            while ready.is_err() && core == Core::MeowZ && started.elapsed() < limit {
+                if self.running()? != Some(core) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                ready = crate::api::check_tun(self.0);
             }
-            std::thread::sleep(Duration::from_millis(500));
-            ready = api_get(self.0, "/version", 1).is_ok_and(|v| v["version"].is_string());
-        }
-        if !ready || self.running()? != Some(core) {
+            ready?;
+        } else if !wait_for_api(self.0) {
             return Err(format!("{} не подтвердил готовность API", core.name()));
+        }
+        if self.running()? != Some(core) {
+            return Err("Не подтверждён запуск ядра".into());
         }
         Ok(())
     }
-
 }
 
 #[cfg(target_os = "macos")]
@@ -860,7 +872,7 @@ pub(super) fn replace_live(paths: &Paths, binary: &Path, sha: &str, next_start: 
         .ok_or("Не найден установленный Breeze Core")?;
     let script = include_str!("core_switch/replace-macos.sh");
     let ready = |service: &mut PlatformService<'_>| {
-        service.wait_ready(Core::MeowZ)?;
+        service.wait_ready(Core::MeowZ, true)?;
         restore_groups(service, &groups)
     };
     println!("Переподключаем Breeze Core…");
@@ -893,7 +905,8 @@ impl Service for PlatformService<'_> {
     }
 
     fn start(&mut self, core: Core) -> Result<()> {
-        self.platform_start(core)
+        let tun = crate::config::prepare_start_profile(self.0, core)?;
+        self.platform_start(core, tun)
     }
 
     fn stop(&mut self, core: Core) -> Result<()> {

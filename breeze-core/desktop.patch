@@ -3324,7 +3324,7 @@ index a5d8175c4a62f5a59dc52d09d5c15ef47c18c16b..7e21ee9c7a88f59f747ad33f534515b9
                              if let Some(transfer) = adaptive_transfer.as_ref() {
                                  transfer.on_relay_error(&e, true);
 diff --git a/crates/meowz-tunnel/src/tunnel.rs b/crates/meowz-tunnel/src/tunnel.rs
-index 6a10fdc15ac0f00dd1f97849fd8e112de4f8ddb9..93eede69124133a3ab8c6472956188b674843468 100644
+index 6a10fdc15ac0f00dd1f97849fd8e112de4f8ddb9..d593c7ef61b57dd3aa9afab6c0bf57f556d5bc5d 100644
 --- a/crates/meowz-tunnel/src/tunnel.rs
 +++ b/crates/meowz-tunnel/src/tunnel.rs
 @@ -592,7 +592,10 @@ impl TunnelInner {
@@ -3339,7 +3339,66 @@ index 6a10fdc15ac0f00dd1f97849fd8e112de4f8ddb9..93eede69124133a3ab8c6472956188b6
              if let Some(host) = resolver.reverse_lookup(ip).filter(|h| is_valid_host(h)) {
                  conn_note!(Dns, "{ip} was resolved earlier for {host}; using that name");
                  metadata.host = host;
-@@ -1149,10 +1152,8 @@ impl TunnelInner {
+@@ -892,17 +895,12 @@ impl TunnelInner {
+     /// table; the caller decides the failure mode (listener-seeded
+     /// selections fail closed, rematch selections re-read the main list —
+     /// issue #974).
+-    fn rule_scan<'a>(
+-        route: &'a RouteTable,
+-        name: &str,
+-        fail_closed_udp: bool,
+-    ) -> Result<RuleScan<'a>, ()> {
++    fn rule_scan<'a>(route: &'a RouteTable, name: &str) -> Result<RuleScan<'a>, ()> {
+         if name.is_empty() {
+             return Ok(RuleScan {
+                 rules: route.rules.as_slice(),
+                 compiled: &route.compiled_rules,
+                 stats: Some(&route.rule_stats),
+-                fail_closed_udp,
+             });
+         }
+         route
+@@ -915,7 +913,6 @@ impl TunnelInner {
+                 // disabled, and a block-local index must not alias the
+                 // top-level stats.
+                 stats: None,
+-                fail_closed_udp,
+             })
+             .ok_or(())
+     }
+@@ -1068,7 +1065,7 @@ impl TunnelInner {
+         let mut ip_attempted = false;
+         let mut visited: std::collections::HashSet<SmolStr> = std::collections::HashSet::new();
+         loop {
+-            let scan = match Self::rule_scan(route, &active, listener_seeded) {
++            let scan = match Self::rule_scan(route, &active) {
+                 Ok(scan) => scan,
+                 Err(()) if listener_seeded => {
+                     return self.missing_block_reject(route, metadata, record_hit, hits);
+@@ -1079,7 +1076,7 @@ impl TunnelInner {
+                     // list (upstream `parseRules` semantics).
+                     debug!("rematch target-sub-rule '{active}' is not a declared block; scanning the main rules");
+                     active = SmolStr::default();
+-                    Self::rule_scan(route, "", false).expect("the main rule list always resolves")
++                    Self::rule_scan(route, "").expect("the main rule list always resolves")
+                 }
+             };
+             let (result, candidate) = self
+@@ -1135,12 +1132,7 @@ impl TunnelInner {
+             }
+             if let Some(block) = candidate.sub_rule {
+                 active = block;
+-                // Whatever seeded this scan no longer owns the policy: a
+-                // rematch-chosen block is an ordinary list — a
+-                // UDP-incapable match slides like the main rules — only
+-                // the listener's own selection fails closed. A name-only
+-                // transition restarts the *same* list, so the provenance
+-                // must survive untouched.
++                // Missing rematch blocks fall back to the main list.
+                 listener_seeded = false;
+             }
+         }
+@@ -1149,10 +1141,8 @@ impl TunnelInner {
      /// The rule-table scan both dispatch paths share: a demand-stop pass,
      /// materialize the *reached* slot's own demands (`dst_ip` into
      /// `metadata` when `allow_ip`, the owning process into a match-only
@@ -3352,7 +3411,7 @@ index 6a10fdc15ac0f00dd1f97849fd8e112de4f8ddb9..93eede69124133a3ab8c6472956188b6
      ///
      /// `find-process-mode` plugs in here: `always` already filled
      /// `metadata` pre-dispatch so process demand is never actionable;
-@@ -1179,6 +1180,7 @@ impl TunnelInner {
+@@ -1179,6 +1169,7 @@ impl TunnelInner {
          // copy so the scan sees it without a second OS walk.
          let mut enriched = stored_process_clone(metadata);
          let rematch = std::cell::Cell::new(None);
@@ -3360,7 +3419,7 @@ index 6a10fdc15ac0f00dd1f97849fd8e112de4f8ddb9..93eede69124133a3ab8c6472956188b6
          loop {
              let input = enriched.as_ref().unwrap_or(&*metadata);
              let gate = DemandGate {
-@@ -1189,11 +1191,12 @@ impl TunnelInner {
+@@ -1189,11 +1180,12 @@ impl TunnelInner {
              // Bind the outcome first: the probe's `&Cell` would otherwise
              // live as a match scrutinee temporary across the enrichment
              // awaits below, and `&Cell` is not `Send`.
@@ -3368,13 +3427,14 @@ index 6a10fdc15ac0f00dd1f97849fd8e112de4f8ddb9..93eede69124133a3ab8c6472956188b6
 +            let outcome = scan.compiled.match_rules_lazy_from(
                  input,
                  scan.rules,
-                 &Self::target_probe(route, input, scan.stats, scan.fail_closed_udp, &rematch),
+-                &Self::target_probe(route, input, scan.stats, scan.fail_closed_udp, &rematch),
++                &Self::target_probe(route, input, scan.stats, &rematch),
                  gate,
 +                Some(cursor),
              );
              match outcome {
                  LazyMatchOutcome::Matched(m) => return (Some(m), rematch.take()),
-@@ -1203,6 +1206,7 @@ impl TunnelInner {
+@@ -1203,6 +1195,7 @@ impl TunnelInner {
                      needs_process,
                      blocked_rule,
                  } => {
@@ -3382,7 +3442,169 @@ index 6a10fdc15ac0f00dd1f97849fd8e112de4f8ddb9..93eede69124133a3ab8c6472956188b6
                      if let Some(rule) = scan.rules.get(blocked_rule) {
                          let needs = match (needs_ip, needs_process) {
                              (true, true) => "the destination IP and the owning process",
-@@ -2435,6 +2439,37 @@ impl Tunnel {
+@@ -1338,26 +1331,18 @@ impl TunnelInner {
+         meowz_common::find_process_async(metadata.network, local).await
+     }
+ 
+-    /// Registry probe for the match engines — upstream `match()`'s three
+-    /// checks between `rule.Match` and returning the adapter:
+-    /// `proxies[ada]` membership, the `Unwrap` walk for the `PASS`
+-    /// built-in (`continue GetRules`), and the UDP `SupportUDP` continue
+-    /// (issue #513). `DIRECT` is hard-coded as always usable: the tunnel
+-    /// owns that adapter unconditionally. `stats` is the scanned vector's
+-    /// own disable table — `None` for a `sub-rules` block, whose rules
+-    /// are never disabled.
++    /// Resolve membership and control hops before committing the rule.
++    /// UDP capability is checked once, on the committed target.
+     fn target_probe<'a>(
+         route: &'a RouteTable,
+         metadata: &'a Metadata,
+         stats: Option<&'a crate::rule_stats::RuleStats>,
+-        fail_closed_udp: bool,
+         rematch: &'a std::cell::Cell<Option<RematchCandidate>>,
+     ) -> RouteTargetProbe<'a> {
+         RouteTargetProbe {
+             route,
+             metadata,
+             stats,
+-            fail_closed_udp,
+             rematch,
+         }
+     }
+@@ -1384,29 +1369,20 @@ impl TunnelInner {
+         match result {
+             Some(m) => {
+                 let target = m.adapter_name;
+-                // Bucket by adapter type, not name — a `type: direct` leaf
+-                // or the COMPATIBLE built-in dial direct, PASS-RULE rejects.
+-                let mut action = match route.proxies.get(target).map(|p| p.adapter_type()) {
+-                    _ if target == "DIRECT" => "DIRECT",
+-                    Some(AdapterType::Direct | AdapterType::Compatible) => "DIRECT",
+-                    Some(AdapterType::Reject | AdapterType::RejectDrop | AdapterType::PassRule) => {
+-                        "REJECT"
+-                    }
+-                    _ => "PROXY",
+-                };
+                 let proxy: Arc<dyn ProxyAdapter> = match route.proxies.get(target).cloned() {
+-                    // A `sub-rules` block match on a UDP-incapable target
+-                    // fails closed rather than dial it: the override owns
+-                    // the flow's whole policy (same fail-closed contract
+-                    // as a forced `proxy:`), so the outcome is REJECT,
+-                    // not a doomed relay session.
+-                    Some(p)
+-                        if hit_stats.is_none()
+-                            && metadata.network == Network::Udp
+-                            && !p.support_udp() =>
+-                    {
+-                        action = "REJECT";
+-                        Arc::clone(&self.reject) as Arc<dyn ProxyAdapter>
++                    // Unsupported UDP is terminal even for a selector or a
++                    // final MATCH. Skipping it can send the flow to DIRECT.
++                    Some(p) if metadata.network == Network::Udp && !p.support_udp() => {
++                        if hit_stats.is_some() && p.is_dialer_proxy_non_transparent() {
++                            // Pinned top-level chains report their own dial error (#969).
++                            p as Arc<dyn ProxyAdapter>
++                        } else {
++                            warn!(
++                                "rule {}: target '{target}' does not support UDP; rejecting flow",
++                                m.rule_type.as_str()
++                            );
++                            Arc::clone(&self.reject) as Arc<dyn ProxyAdapter>
++                        }
+                     }
+                     Some(p) => p as Arc<dyn ProxyAdapter>,
+                     // DIRECT needs no registry entry: the tunnel owns a direct
+@@ -1433,7 +1409,6 @@ impl TunnelInner {
+                              the registry; rejecting",
+                             m.rule_type.as_str()
+                         );
+-                        action = "REJECT";
+                         Arc::clone(&self.reject) as Arc<dyn ProxyAdapter>
+                     }
+                 };
+@@ -1444,15 +1419,16 @@ impl TunnelInner {
+                 if hit_stats.is_some() {
+                     hits.slots.push(m.rule_index);
+                 }
+-                hits.outcome = Some((m.rule_type.as_str(), action));
++                hits.outcome = Some((m.rule_type.as_str(), proxy_action(proxy.adapter_type())));
+                 if record_hit {
+                     hits.record(route, &self.stats);
+                 }
+                 conn_note!(
+                     Rule,
+-                    "Matched rule #{} {} → {target}",
++                    "Matched rule #{} {} → {}",
+                     m.rule_index + 1,
+-                    RuleText::parts(m.rule_type.as_str(), m.rule_payload)
++                    RuleText::parts(m.rule_type.as_str(), m.rule_payload),
++                    proxy.name()
+                 );
+                 // mihomo's type name (`DomainSuffix`), a `&'static str` —
+                 // wrapped inline without heap.
+@@ -1694,11 +1670,6 @@ struct RuleScan<'a> {
+     /// The scanned vector's own disable table — `None` for a `sub-rules`
+     /// block, whose rules are never disabled and never hit-counted.
+     stats: Option<&'a crate::rule_stats::RuleStats>,
+-    /// Fail a UDP flow closed on a matched UDP-incapable target — the
+-    /// listener-seeded `rule:` block selection's contract only. A
+-    /// rematch-selected block scan uses the ordinary skip instead
+-    /// (issue #974): the transition, not the listener, selected it.
+-    fail_closed_udp: bool,
+ }
+ 
+ /// The re-entry a matched rematch target commits (issue #974): the leaf's
+@@ -1734,11 +1705,6 @@ struct RouteTargetProbe<'a> {
+     /// The scanned vector's own disable table — `None` for a `sub-rules`
+     /// block, whose rules have no /rules surface and are never disabled.
+     stats: Option<&'a crate::rule_stats::RuleStats>,
+-    /// Fail a UDP flow closed on a matched UDP-incapable target — the
+-    /// listener-seeded `rule:` block selection's contract only. A
+-    /// rematch-selected block scan uses the ordinary skip instead
+-    /// (issue #974): the transition, not the listener, selected it.
+-    fail_closed_udp: bool,
+     /// The rematch leaf a matched target unwrapped to — stashed so the
+     /// caller can commit its re-entry after the scan returns it.
+     rematch: &'a std::cell::Cell<Option<RematchCandidate>>,
+@@ -1863,37 +1829,10 @@ impl TargetProbe for RouteTargetProbe<'_> {
+         if self.unwraps_to(Arc::clone(p), AdapterType::Pass) {
+             return TargetCheck::Pass;
+         }
+-        // A rematch leaf redirects the scan before any transport check —
+-        // it claims `support_udp()` for exactly that reason, so it must be
+-        // unwrapped ahead of the capability gate (issue #974).
+         if let Some(candidate) = self.rematch_leaf(Arc::clone(p)) {
+             self.rematch.set(Some(candidate));
+             return TargetCheck::Rematch;
+         }
+-        if self.metadata.network == Network::Udp && !p.support_udp() {
+-            // mihomo `continue`s a UDP-incapable target: a plain node's
+-            // `udp: false` is a routing preference, so the scan slides
+-            // and a later rule can still pick the flow up. The single
+-            // exception is a `dialer-proxy` wrapper over a
+-            // non-transparent inner — the operator chained *every* flow
+-            // through that node, so sliding (e.g. to `MATCH,DIRECT`)
+-            // would silently reroute what the config pinned; the scan
+-            // stops on the match and the dial fails loudly (issue #969).
+-            if p.is_dialer_proxy_non_transparent() {
+-                return TargetCheck::Unusable;
+-            }
+-            // A listener-seeded `sub-rules` block scan fails closed the
+-            // same way: the `rule:` override replaced the whole policy
+-            // for this flow, so sliding past a matched rule to
+-            // block-exhaustion DIRECT would silently reroute what the
+-            // override pinned — matching the forced `proxy:` contract.
+-            // A rematch-selected block keeps the ordinary slide: the
+-            // transition, not the listener, chose that list (issue #974).
+-            if self.fail_closed_udp {
+-                return TargetCheck::Unusable;
+-            }
+-            return TargetCheck::Missing;
+-        }
+         TargetCheck::Usable
+     }
+ 
+@@ -2435,6 +2374,37 @@ impl Tunnel {
              .filter(|(_, adapter)| adapter.adapter_type() == meowz_common::AdapterType::Dns)
              .map(|(name, _)| name.clone())
              .collect();
@@ -3420,7 +3642,7 @@ index 6a10fdc15ac0f00dd1f97849fd8e112de4f8ddb9..93eede69124133a3ab8c6472956188b6
          let route = Arc::new(RouteTable::new(
              proxies,
              rules,
-@@ -2445,13 +2480,7 @@ impl Tunnel {
+@@ -2445,13 +2415,7 @@ impl Tunnel {
          let _publication = meowz_common::route_check::publishing();
          let mut generation = self.inner.tcp_generation.write();
          *generation = generation.checked_add(1).expect("TCP generation exhausted");
@@ -3435,7 +3657,24 @@ index 6a10fdc15ac0f00dd1f97849fd8e112de4f8ddb9..93eede69124133a3ab8c6472956188b6
          let old = self.install_routing(route);
          if let Some(mode) = mode {
              self.set_mode(mode);
-@@ -4183,6 +4212,44 @@ mod tests {
+@@ -3664,14 +3628,8 @@ mod tests {
+         );
+     }
+ 
+-    /// Issue #969: a UDP flow matched to a rule targeting a
+-    /// `dialer-proxy` chain over a non-transparent inner
+-    /// (`support_udp() == false` by construction) must NOT slide to a
+-    /// later rule's target the way a missing target — or a plain
+-    /// `udp: false` node — does. `TargetCheck::Unusable` stops the scan
+-    /// *on* the match: resolution returns the named outbound and the
+-    /// flow fails at its dial, loudly, instead of silently rerouting
+-    /// through DIRECT.
++    /// A pinned non-transparent chain reports its own UDP dial error
++    /// and never slides to a later DIRECT rule (issue #969).
+     #[tokio::test]
+     async fn udp_flow_to_udp_incapable_target_fails_closed() {
+         use meowz_rules::{domain_suffix::DomainSuffixRule, final_rule::FinalRule};
+@@ -4183,6 +4141,44 @@ mod tests {
          );
      }
  
@@ -3480,6 +3719,39 @@ index 6a10fdc15ac0f00dd1f97849fd8e112de4f8ddb9..93eede69124133a3ab8c6472956188b6
      /// The probe's decision stays the committed route even when the
      /// direct-nameserver fill it performs would change a later scan: an
      /// `IP-CIDR,…,no-resolve` front slot sees no `dst_ip` at probe time,
+@@ -5774,12 +5770,8 @@ rules:
+             assert_eq!(md.rematch_name(), "stage1");
+         }
+ 
+-        /// A name-only rematch restarts the *listener-seeded* list, so
+-        /// its provenance survives: the `rule:` override still owns the
+-        /// flow's whole policy and a UDP-incapable match fails closed
+-        /// instead of sliding to block-exhaustion DIRECT. Clearing the
+-        /// flag on a transition that never named a new list would drop
+-        /// exactly that pin (issue #974).
++        /// A name-only rematch restarts the listener block. Its UDP
++        /// refusal must not fall through to block-exhaustion DIRECT.
+         #[tokio::test]
+         async fn name_only_transition_keeps_listener_fail_closed_udp() {
+             let tunnel = rematch_tunnel(
+@@ -5993,7 +5985,7 @@ sub-rules:
+                 ..Default::default()
+             };
+             let rematch = std::cell::Cell::new(None);
+-            let probe = TunnelInner::target_probe(&route, &md, None, false, &rematch);
++            let probe = TunnelInner::target_probe(&route, &md, None, &rematch);
+             let g1 = Arc::clone(route.proxies.get("g1").unwrap());
+             let (leaf, warns) = crate::capture_warns(|| probe.rematch_leaf(g1));
+             assert!(leaf.is_none(), "the leaf sits past the probe horizon");
+@@ -6028,7 +6020,7 @@ sub-rules:
+                 ..Default::default()
+             };
+             let rematch = std::cell::Cell::new(None);
+-            let probe = TunnelInner::target_probe(&route, &md, None, false, &rematch);
++            let probe = TunnelInner::target_probe(&route, &md, None, &rematch);
+             let p1 = Arc::clone(route.proxies.get("p1").unwrap());
+             let (is_pass, warns) =
+                 crate::capture_warns(|| probe.unwraps_to(p1, AdapterType::PassRule));
 diff --git a/crates/meowz-tunnel/src/udp.rs b/crates/meowz-tunnel/src/udp.rs
 index c6b94a1e9efe71fdcc391df20c49048c787b19c9..4dbaf9eaf544f6e8353072a83475a9cc21620388 100644
 --- a/crates/meowz-tunnel/src/udp.rs
@@ -3677,6 +3949,25 @@ index c6b94a1e9efe71fdcc391df20c49048c787b19c9..4dbaf9eaf544f6e8353072a83475a9cc
      #[tokio::test]
      async fn udp_port_53_obeys_reject_rule() {
          let tunnel = mk_tunnel();
+diff --git a/crates/meowz-tunnel/tests/listener_route_override_test.rs b/crates/meowz-tunnel/tests/listener_route_override_test.rs
+index 917d0b43db521e41c8f75037ee5c03946d220426..98b9adc7d64f6d4990706cd48a8db2ee4bafa844 100644
+--- a/crates/meowz-tunnel/tests/listener_route_override_test.rs
++++ b/crates/meowz-tunnel/tests/listener_route_override_test.rs
+@@ -213,12 +213,8 @@ async fn config_rejects_listener_rule_without_block() {
+     assert!(err.contains("ghost") && err.contains("sub-rules"), "{err}");
+ }
+ 
+-/// A block match on a UDP-incapable target fails closed: `udp: false` is
+-/// a routing preference the TOP-LEVEL scan slides past (issue #969), but
+-/// a `rule:` override owns the flow's whole policy, so the block scan
+-/// stops on the match and the materialize arm rejects rather than slide
+-/// to block-exhaustion DIRECT (`RouteTargetProbe::check`'s
+-/// `stats.is_none()` arm).
++/// A listener block rejects an unsupported UDP target at the matched
++/// rule, just like the main rule list.
+ #[tokio::test]
+ async fn named_rule_block_udp_incapable_match_rejects() {
+     let yaml = "\
 diff --git a/crates/meowz-tunnel/tests/route_inbound_tcp_test.rs b/crates/meowz-tunnel/tests/route_inbound_tcp_test.rs
 index 90a12e1b4fe52dea04b90ef8afe1e1665f16e703..7ba9c2da678bb6f0b06d0bb5f7cd6c4a2db34eb0 100644
 --- a/crates/meowz-tunnel/tests/route_inbound_tcp_test.rs
@@ -3797,6 +4088,274 @@ index 90a12e1b4fe52dea04b90ef8afe1e1665f16e703..7ba9c2da678bb6f0b06d0bb5f7cd6c4a
 +    assert_eq!(tunnel.statistics().snapshot(), (0, 0));
 +    assert_eq!(tunnel.statistics().active_connection_count(), 0);
 +}
+diff --git a/crates/meowz-tunnel/tests/rule_target_missing_falls_back_visibly.rs b/crates/meowz-tunnel/tests/rule_target_missing_falls_back_visibly.rs
+index 7eaf4f561550822f115af7fd0197d6b217ed9a54..efd0803ed1070de1a9a6ec241874e4f102dba191 100644
+--- a/crates/meowz-tunnel/tests/rule_target_missing_falls_back_visibly.rs
++++ b/crates/meowz-tunnel/tests/rule_target_missing_falls_back_visibly.rs
+@@ -87,9 +87,10 @@ async fn a_skipped_match_does_not_count_as_a_rule_hit() {
+         .await
+         .expect("the no-match tail always resolves");
+ 
+-    assert!(
+-        tunnel.statistics().rule_match.snapshot().is_empty(),
+-        "a skipped rule must not be counted as a match — the DIRECT dial is the no-match tail"
++    assert_eq!(tunnel.route_snapshot().rule_stats.view(0).hits, 0);
++    assert_eq!(
++        tunnel.statistics().rule_match.snapshot(),
++        vec![(("Final", "DIRECT"), 1)]
+     );
+ }
+ 
+@@ -144,9 +145,10 @@ async fn the_lazy_resolve_path_skips_the_same_way() {
+ 
+     assert_eq!(rule, "Final");
+     assert_eq!(proxy.adapter_type(), AdapterType::Direct);
+-    assert!(
+-        tunnel.statistics().rule_match.snapshot().is_empty(),
+-        "both resolve paths share the skipping scan, so both report no match"
++    assert_eq!(tunnel.route_snapshot().rule_stats.view(0).hits, 0);
++    assert_eq!(
++        tunnel.statistics().rule_match.snapshot(),
++        vec![(("Final", "DIRECT"), 1)]
+     );
+ }
+ 
+@@ -205,8 +207,6 @@ async fn a_rule_naming_direct_needs_no_registry_entry() {
+ 
+ #[tokio::test]
+ async fn no_rule_matching_still_falls_through_to_direct() {
+-    // Nothing matching at all is the ordinary end of the rule list, which has
+-    // never touched the match counters.
+     let tunnel = tunnel_with_builtin_registry();
+     let rules: Vec<Box<dyn Rule>> = vec![];
+     tunnel.update_rules(rules);
+@@ -224,70 +224,75 @@ async fn no_rule_matching_still_falls_through_to_direct() {
+ 
+     assert_eq!(rule, "Final");
+     assert_eq!(proxy.adapter_type(), AdapterType::Direct);
+-    assert!(
+-        tunnel.statistics().rule_match.snapshot().is_empty(),
+-        "the fall-through is not a rule match and must not be counted as one"
++    assert_eq!(
++        tunnel.statistics().rule_match.snapshot(),
++        vec![(("Final", "DIRECT"), 1)]
+     );
+ }
+ 
+-/// mihomo's `match()` runs a second `continue` for UDP flows: a matched rule
+-/// whose target lacks `SupportUDP()` is skipped, not dialed to failure.
++/// A matched outbound that cannot carry UDP still owns the flow. Check
++/// both the eager resolver and the lazy path shared by SOCKS5 and TUN.
+ #[tokio::test]
+-async fn udp_flow_skips_a_target_without_udp_support() {
+-    let yaml =
+-        "proxies:\n  - name: TCP-ONLY\n    type: http\n    server: 127.0.0.1\n    port: 8080\n";
++async fn udp_incapable_targets_reject_at_the_matched_rule() {
++    let yaml = r#"
++proxies:
++  - {name: web, type: http, server: 127.0.0.1, port: 8080}
++  - {name: tcp-only, type: socks5, server: 127.0.0.1, port: 1080, udp: false}
++  - {name: udp-ok, type: socks5, server: 127.0.0.1, port: 1081, udp: true}
++proxy-groups:
++  - {name: pick, type: select, proxies: [tcp-only, DIRECT]}
++"#;
+     let raw: meowz_config::raw::RawConfig = serde_saphyr::from_str(yaml).unwrap();
+-    let res = meowz_config::rebuild_from_raw(&raw).expect("http node parses");
+-
++    let res = meowz_config::rebuild_from_raw(&raw).unwrap();
+     let tunnel = Tunnel::new(resolver());
+     tunnel.update_proxies(res.proxies, res.dialer_registry);
+     tunnel.set_mode(TunnelMode::Rule);
+-    let rules: Vec<Box<dyn Rule>> = vec![
+-        Box::new(meowz_rules::domain::DomainRule::new(
+-            "example.test",
+-            "TCP-ONLY",
+-        )),
+-        Box::new(FinalRule::new("REJECT")),
+-    ];
+-    tunnel.update_rules(rules);
+-
+-    let mut udp_meta = metadata();
+-    udp_meta.network = Network::Udp;
+-    let ResolvedTarget {
+-        adapter: proxy,
+-        rule_name: rule,
+-        rule_payload: _payload,
+-        route: _route,
+-    } = tunnel
+-        .inner()
+-        .resolve_proxy(&udp_meta)
+-        .await
+-        .expect("the later rule must win");
+-
+-    // TCP flow still lands on the http adapter; UDP flow skips to REJECT —
+-    // exactly upstream's `!adapter.SupportUDP()` continue.
+-    assert_eq!(rule, "Match");
+-    assert_eq!(proxy.adapter_type(), AdapterType::Reject);
+-
+-    let ResolvedTarget {
+-        adapter: tcp_proxy,
+-        rule_name: _r,
+-        rule_payload: _p,
+-        route: _route,
+-    } = tunnel
+-        .inner()
+-        .resolve_proxy(&metadata())
+-        .await
+-        .expect("tcp resolves");
+-    assert_eq!(tcp_proxy.adapter_type(), AdapterType::Http);
++    let mut udp = metadata();
++    udp.network = Network::Udp;
++
++    for target in ["web", "tcp-only", "pick"] {
++        tunnel.update_rules(vec![Box::new(FinalRule::new(target))]);
++        let last = tunnel.inner().resolve_proxy_lazy(&mut udp).await.unwrap();
++        assert_eq!(last.rule_name, "Match");
++        assert_eq!(last.adapter.adapter_type(), AdapterType::Reject, "{target}");
++
++        tunnel.update_rules(vec![
++            Box::new(meowz_rules::domain::DomainRule::new("example.test", target)),
++            Box::new(FinalRule::new("DIRECT")),
++        ]);
++        for hit in [
++            tunnel.inner().resolve_proxy(&udp).await.unwrap(),
++            tunnel.inner().resolve_proxy_lazy(&mut udp).await.unwrap(),
++        ] {
++            assert_eq!(hit.rule_name, "Domain");
++            assert_eq!(hit.rule_payload, "example.test");
++            assert_eq!(hit.adapter.adapter_type(), AdapterType::Reject, "{target}");
++        }
++        let route = tunnel.route_snapshot();
++        assert_eq!(route.rule_stats.view(0).hits, 2);
++        assert_eq!(route.rule_stats.view(1).hits, 0);
++        let tcp = tunnel.inner().resolve_proxy(&metadata()).await.unwrap();
++        assert_eq!(tcp.adapter.name(), target);
++    }
++    let counts = tunnel.statistics().rule_match.snapshot();
++    assert!(counts.contains(&(("MATCH", "REJECT"), 3)));
++    assert!(counts.contains(&(("DOMAIN", "REJECT"), 6)));
++
++    for target in ["DIRECT", "udp-ok"] {
++        tunnel.update_rules(vec![
++            Box::new(meowz_rules::domain::DomainRule::new("example.test", target)),
++            Box::new(FinalRule::new("tcp-only")),
++        ]);
++        let allowed = tunnel.inner().resolve_proxy_lazy(&mut udp).await.unwrap();
++        assert_eq!(allowed.adapter.name(), target);
++    }
+ }
+ 
+ /// Issue #969 on the injected path: a `dialer-proxy` leaf whose adapter
+ /// carries the chain by *injection* — no `DialerProxyAdapter` wrapper —
+ /// must fail a matched UDP rule closed exactly like the relay fallback.
+ /// The config build marks the registry entry `ChainedProxy` for this
+-/// verdict; an unmarked leaf reads as a plain `udp: false` node and would
+-/// slide to `MATCH,DIRECT` in plaintext.
++/// verdict so the chain itself reports the dial failure.
+ #[tokio::test]
+ async fn injected_http_chained_udp_fails_closed_not_slides_to_direct() {
+     let yaml = "proxies:\n\
+@@ -421,49 +426,6 @@ async fn transparent_direct_relay_fallback_still_routes_udp() {
+     );
+ }
+ 
+-/// The narrowing must not widen (issue #969): an *unchained* node that
+-/// cannot carry UDP keeps mihomo's `continue` — `udp: false` is a routing
+-/// preference, not a chain the flow must die inside — so the scan still
+-/// slides to the next rule.
+-#[tokio::test]
+-async fn plain_udp_false_unchained_still_slides() {
+-    let yaml = "proxies:\n  - name: no-udp\n    type: socks5\n    server: 127.0.0.1\n    port: 1080\n    udp: false\n";
+-    let raw: meowz_config::raw::RawConfig = serde_saphyr::from_str(yaml).unwrap();
+-    let res = meowz_config::rebuild_from_raw(&raw).expect("socks5 node parses");
+-
+-    let tunnel = Tunnel::new(resolver());
+-    tunnel.update_proxies(res.proxies, res.dialer_registry);
+-    tunnel.set_mode(TunnelMode::Rule);
+-    let rules: Vec<Box<dyn Rule>> = vec![
+-        Box::new(meowz_rules::domain::DomainRule::new(
+-            "example.test",
+-            "no-udp",
+-        )),
+-        Box::new(FinalRule::new("REJECT")),
+-    ];
+-    tunnel.update_rules(rules);
+-
+-    let mut udp_meta = metadata();
+-    udp_meta.network = Network::Udp;
+-    let ResolvedTarget {
+-        adapter: proxy,
+-        rule_name: rule,
+-        rule_payload: _payload,
+-        route: _route,
+-    } = tunnel
+-        .inner()
+-        .resolve_proxy(&udp_meta)
+-        .await
+-        .expect("the later rule must win");
+-
+-    assert_eq!(rule, "Match");
+-    assert_eq!(
+-        proxy.adapter_type(),
+-        AdapterType::Reject,
+-        "an unchained udp:false target stays Missing, not Unusable"
+-    );
+-}
+-
+ /// The group counterpart of `transparent_direct_relay_fallback_still_routes_udp`
+ /// (issue #969): a `type: direct` member chained via `dialer-proxy` rides the
+ /// relay-based `DialerProxyAdapter`, whose transparent inner legitimately
+@@ -511,50 +473,6 @@ async fn transparent_direct_member_in_group_still_routes_udp() {
+     );
+ }
+ 
+-/// The group counterpart of `plain_udp_false_unchained_still_slides`
+-/// (issue #969): an *unchained* `udp: false` member inside a group is a
+-/// routing preference, not a chain the flow must die inside — the group
+-/// reports `support_udp() == false` without the fail-closed verdict, so
+-/// mihomo's `continue` is preserved and the scan still slides.
+-#[tokio::test]
+-async fn plain_udp_false_member_unchained_in_group_still_slides() {
+-    let yaml = "proxies:\n\
+-        \x20 - name: no-udp\n    type: socks5\n    server: 127.0.0.1\n    port: 1080\n    udp: false\n\
+-        proxy-groups:\n\
+-        \x20 - name: g\n    type: select\n    proxies: [no-udp]\n";
+-    let raw: meowz_config::raw::RawConfig = serde_saphyr::from_str(yaml).unwrap();
+-    let res = meowz_config::rebuild_from_raw(&raw).expect("group over udp:false member parses");
+-
+-    let tunnel = Tunnel::new(resolver());
+-    tunnel.update_proxies(res.proxies, res.dialer_registry);
+-    tunnel.set_mode(TunnelMode::Rule);
+-    let rules: Vec<Box<dyn Rule>> = vec![
+-        Box::new(meowz_rules::domain::DomainRule::new("example.test", "g")),
+-        Box::new(FinalRule::new("REJECT")),
+-    ];
+-    tunnel.update_rules(rules);
+-
+-    let mut udp_meta = metadata();
+-    udp_meta.network = Network::Udp;
+-    let ResolvedTarget {
+-        adapter: proxy,
+-        rule_name: rule,
+-        rule_payload: _payload,
+-        route: _route,
+-    } = tunnel
+-        .inner()
+-        .resolve_proxy(&udp_meta)
+-        .await
+-        .expect("the later rule must win");
+-
+-    assert_eq!(rule, "Match");
+-    assert_eq!(
+-        proxy.adapter_type(),
+-        AdapterType::Reject,
+-        "a group whose pick is an unchained udp:false member stays Missing, not Unusable"
+-    );
+-}
+-
+ /// The residual #969 hole this change closes end-to-end: a rule targeting a
+ /// *group* whose pick is a chained, UDP-incapable member must stop on the
+ /// match — the group forwards `is_dialer_proxy_non_transparent` to the same
 diff --git a/crates/meowz/src/main.rs b/crates/meowz/src/main.rs
 index c860d3c0992d43f94621cd7aa6477eb1a41c108c..32ddc5a99a7ff2a9d93d23d254fcf1ef525d274d 100644
 --- a/crates/meowz/src/main.rs

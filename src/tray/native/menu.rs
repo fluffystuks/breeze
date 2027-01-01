@@ -129,7 +129,7 @@ pub(super) fn build_menu(
     if let Some(error) = &st.core_error {
         menu.push(item("core_error", error, false));
     }
-    let ready = st.process_error.is_none() && st.running && st.api_ok;
+    let ready = st.process_error.is_none() && st.running && st.connection_ready();
     if st.process_error.is_none() {
         menu.push(if st.running {
             item("vpn_off", "Отключить VPN", true)
@@ -333,6 +333,7 @@ fn status_shows_only_matching_latency_and_prioritizes_errors() {
     let mut st = TrayState {
         running: true,
         api_ok: true,
+        tun_enabled: Some(true),
         server: "Berlin".into(),
         ..Default::default()
     };

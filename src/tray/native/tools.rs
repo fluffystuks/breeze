@@ -552,6 +552,7 @@ mod tests {
         let state = super::super::TrayState {
             running: true,
             api_ok: true,
+            tun_enabled: Some(true),
             mode: "rule".into(),
             ..Default::default()
         };

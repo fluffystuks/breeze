@@ -230,6 +230,78 @@ pub fn wait_for_api(paths: &Paths) -> bool {
     probe_api(paths, startup_probe_delays())
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct RuntimeConfig {
+    pub mode: Option<String>,
+    tun: Option<TunConfig>,
+    #[serde(rename = "tun-enable")]
+    tun_enable: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+struct TunConfig {
+    enable: Option<bool>,
+}
+
+impl RuntimeConfig {
+    pub fn tun_state(&self) -> Option<bool> {
+        let nested = self.tun.as_ref().and_then(|tun| tun.enable);
+        match (nested, self.tun_enable) {
+            (Some(a), Some(b)) if a != b => None,
+            _ => nested.or(self.tun_enable),
+        }
+    }
+}
+
+pub(crate) fn tun_state(cfg: &Value) -> Option<bool> {
+    use serde::Deserialize;
+    RuntimeConfig::deserialize(cfg).ok()?.tun_state()
+}
+
+pub(crate) fn check_tun(paths: &Paths) -> Result<(), String> {
+    let cfg = api_get(paths, "/configs", 1)
+        .map_err(|_| "API ядра не ответил при проверке TUN")?;
+    match tun_state(&cfg) {
+        Some(true) => Ok(()),
+        Some(false) => Err("Ядро запущено, но TUN выключен".into()),
+        None => Err("API ядра не подтвердил состояние TUN".into()),
+    }
+}
+
+// The controller may answer before the TUN listener has finished starting.
+pub(crate) fn wait_for_tun(paths: &Paths) -> Result<(), String> {
+    probe_tun(startup_probe_delays(), || check_tun(paths))
+}
+
+fn probe_tun(
+    delays: impl IntoIterator<Item = u64>,
+    mut check: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut last = Err("Не подтверждён запуск TUN".into());
+    for delay in delays {
+        std::thread::sleep(Duration::from_millis(delay));
+        last = check();
+        if last.is_ok() {
+            break;
+        }
+    }
+    last
+}
+
+#[test]
+fn tun_readiness_requires_a_positive_runtime_signal() {
+    for cfg in [json!({"version":"1"}), json!({}), json!({"tun":{"enable":"true"}}),
+        json!({"tun":{"enable":false},"tun-enable":true})] {
+        assert_eq!(tun_state(&cfg), None);
+    }
+    assert_eq!(tun_state(&json!({"tun":{"enable":false}})), Some(false));
+    assert_eq!(tun_state(&json!({"tun":{"enable":true}})), Some(true));
+    assert_eq!(tun_state(&json!({"tun-enable":true})), Some(true));
+    let mut responses = [Err("offline".into()), Err("disabled".into()), Ok(())].into_iter();
+    assert!(probe_tun([0; 4], || responses.next().unwrap()).is_ok());
+    assert_eq!(probe_tun([0; 3], || Err("disabled".into())), Err("disabled".into()));
+}
+
 fn probe_api(paths: &Paths, delays_ms: impl IntoIterator<Item = u64>) -> bool {
     for delay in delays_ms {
         std::thread::sleep(Duration::from_millis(delay));
@@ -240,24 +312,13 @@ fn probe_api(paths: &Paths, delays_ms: impl IntoIterator<Item = u64>) -> bool {
     false
 }
 
-pub fn reload_mihomo(paths: &Paths, ram_mb: Option<f64>) -> bool {
-    if let Some(mb) = ram_mb {
-        if mb > 180.0
-            && api_request(paths, "POST", "/restart", None, 5).is_ok()
-        {
-            std::thread::sleep(Duration::from_millis(500));
-            // A restarting controller may still serve the old instance briefly.
-            if !probe_api(paths, [400; 10]) {
-                eprintln!("После перезапуска API mihomo не ответил");
-                return false;
-            }
-            println!("mihomo перезагружен (память очищена)");
-            return true;
-        }
-    }
-
+pub fn reload_mihomo(paths: &Paths) -> bool {
     let body = json!({ "path": paths.config_yaml().to_string_lossy() });
     if api_request(paths, "PUT", "/configs?force=true", Some(&body), 5).is_ok() {
+        if let Err(error) = wait_for_tun(paths) {
+            eprintln!("После обновления mihomo: {error}");
+            return false;
+        }
         println!("mihomo обновлён без разрыва соединений");
         true
     } else {

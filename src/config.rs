@@ -6,6 +6,7 @@ pub(crate) use subscription::transport_reason;
 mod title;
 
 use profile::build_profile;
+pub(crate) use profile::require_rules;
 use subscription::{fetch_subscription, Format, Subscription};
 
 use std::env;
@@ -16,12 +17,94 @@ use std::time::{Duration, Instant};
 use std::path::PathBuf;
 
 use crate::api::{ensure_secret, reload_mihomo};
+use crate::core::Core;
 use crate::paths::{read_trimmed, write_utf8_file, Paths};
 use crate::presets::{get_mode, get_preset};
-use crate::system::{is_mihomo_running, mihomo_ram_mb};
+use crate::system::is_mihomo_running;
 
 pub(crate) fn save_config(paths: &Paths, files: Vec<(PathBuf, String)>) -> Result<(), String> {
     save_checked(paths, files, || Ok(())).map_err(CommitError::message)
+}
+
+// Both system services start from YAML, including at login without the CLI.
+// Keep the generated profiles and mode.txt in the same rollback transaction.
+pub(crate) fn save_mode(
+    paths: &Paths,
+    mode: &str,
+    apply: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut files = vec![(paths.mode_txt(), format!("{mode}\n"))];
+    let mut profiles = vec![paths.config_yaml()];
+    if crate::system::core_switch::managed(paths)? == Core::MeowZ {
+        profiles.push(paths.cfg_dir.join("meowz/config.yaml"));
+    }
+    for path in profiles {
+        if path.try_exists().map_err(|e| e.to_string())? {
+            let (cfg, yaml) = read_profile(&path)?;
+            if let Some(yaml) = set_profile_mode(cfg, yaml, mode)? {
+                files.push((path, yaml));
+            }
+        }
+    }
+    save_checked(paths, files, apply).map_err(CommitError::message)
+}
+
+fn read_profile(path: &std::path::Path) -> Result<(serde_yaml_ng::Mapping, String), String> {
+    if path.is_symlink() || path.parent().is_some_and(|p| p.is_symlink()) {
+        return Err("Недопустимая ссылка на профиль VPN".into());
+    }
+    let yaml = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let cfg: serde_yaml_ng::Mapping = serde_yaml_ng::from_str(&yaml)
+        .map_err(|_| "Некорректный YAML профиля VPN")?;
+    Ok((cfg, yaml))
+}
+
+fn set_profile_mode(
+    mut cfg: serde_yaml_ng::Mapping,
+    mut yaml: String,
+    mode: &str,
+) -> Result<Option<String>, String> {
+    if let Some(old) = cfg.get("mode").and_then(|v| v.as_str()) {
+        if old == mode {
+            return Ok(None);
+        }
+        // Generated profiles use a plain top-level scalar. Preserve their exact
+        // formatting, including the indentation used when inserting local rules.
+        if matches!(old, "direct" | "global" | "rule") {
+            let mut offset = 0;
+            for line in yaml.split_inclusive('\n') {
+                if line.strip_prefix("mode: ").is_some_and(|v| v.trim_end() == old) {
+                    let start = offset + "mode: ".len();
+                    yaml.replace_range(start..start + old.len(), mode);
+                    return Ok(Some(yaml));
+                }
+                offset += line.len();
+            }
+        }
+    }
+    cfg.insert("mode".into(), mode.into());
+    serde_yaml_ng::to_string(&cfg).map(Some).map_err(|_| "Не удалось записать режим в профиль".into())
+}
+
+// Called under the update lock before a cached start or restart. Repair
+// profiles written by clients that persisted the mode only in mode.txt.
+pub(crate) fn prepare_start_profile(paths: &Paths, core: Core) -> Result<bool, String> {
+    let path = match core {
+        Core::MeowZ => paths.cfg_dir.join("meowz/config.yaml"),
+        Core::Mihomo => paths.config_yaml(),
+    };
+    let (cfg, yaml) = read_profile(&path)?;
+    require_rules(cfg.get("rules"))?;
+    let tun = cfg.get("tun").is_some_and(|t| t["enable"].as_bool() == Some(true));
+    if core == Core::MeowZ && !tun {
+        return Err("В профиле Breeze Core выключен TUN".into());
+    }
+    if paths.mode_txt().try_exists().map_err(|e| e.to_string())? {
+        if let Some(yaml) = set_profile_mode(cfg, yaml, &get_mode(paths))? {
+            save_config(paths, vec![(path, yaml)])?;
+        }
+    }
+    Ok(tun)
 }
 
 fn save_checked(
@@ -444,9 +527,7 @@ rules:
     let result = save_checked(paths, files, || {
         if live {
             attempted = true;
-            // Keep the process running when changing subscriptions.
-            let ram = if new_url.is_some() { None } else { mihomo_ram_mb() };
-            if !reload_mihomo(paths, ram) {
+            if !reload_mihomo(paths) {
                 return Err("Не удалось применить обновлённый профиль".into());
             }
         }
@@ -455,7 +536,7 @@ rules:
     if let Err(error) = result {
         // A timeout may mean the API applied the candidate without replying.
         if attempted && matches!(error, CommitError::Unchanged(_))
-            && (!paths.config_yaml().exists() || !reload_mihomo(paths, None))
+            && (!paths.config_yaml().exists() || !reload_mihomo(paths))
         {
             return Err(format!("{}; не удалось подтвердить восстановление профиля", error.message()));
         }
@@ -501,6 +582,52 @@ mod meow_fixtures;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_start_reconciles_old_modes_and_checks_breeze_tun() {
+        let home = crate::paths::PrivateDir::new(&env::temp_dir()).unwrap();
+        let paths = Paths { cfg_dir: home.0.clone(), mihomo_bin: home.0.join("missing") };
+        fs::create_dir(home.0.join("meowz")).unwrap();
+        fs::write(paths.mode_txt(), "global\n").unwrap();
+        let breeze = home.0.join("meowz/config.yaml");
+        for (core, path) in [(Core::Mihomo, paths.config_yaml()), (Core::MeowZ, breeze.clone())] {
+            fs::write(&path, "mode: 'direct'\ntun: {enable: true}\nrules: ['MATCH,REJECT']\n").unwrap();
+            assert!(prepare_start_profile(&paths, core).unwrap());
+            let (cfg, _) = read_profile(&path).unwrap();
+            assert_eq!(cfg["mode"], "global");
+            assert_eq!(cfg["rules"][0], "MATCH,REJECT");
+        }
+        for invalid in ["tun: {enable: false}\nrules: ['MATCH,REJECT']", "tun: {enable: true}\nrules: []"] {
+            fs::write(&breeze, invalid).unwrap();
+            assert!(prepare_start_profile(&paths, Core::MeowZ).is_err());
+            assert_eq!(fs::read_to_string(&breeze).unwrap(), invalid);
+        }
+    }
+
+    #[test]
+    fn invalid_provider_keeps_previous_subscription_and_profile() {
+        let home = crate::paths::PrivateDir::new(&env::temp_dir()).unwrap();
+        let paths = Paths { cfg_dir: home.0.clone(), mihomo_bin: home.0.join("missing") };
+        let previous = "rules: ['MATCH,REJECT']\n";
+        fs::write(paths.config_yaml(), previous).unwrap();
+        fs::write(paths.subscription_url(), "https://old.invalid").unwrap();
+        fs::write(paths.custom_rules(), "DOMAIN,local.invalid,DIRECT\n").unwrap();
+        for body in ["proxies: []\n", "proxies: []\nrules: []\n"] {
+            let cached = Subscription {
+                body: body.into(), format: Format::Clash(None), usage: Default::default(), title: None,
+            };
+            let err = update_locked(&paths, accounts::Accounts::load(&paths).unwrap(), UpdateRequest {
+                url: Some("https://new.invalid"),
+                preset: Some("provider"),
+                cached: Some(cached),
+                ..UpdateRequest::startup()
+            }).unwrap_err();
+            assert!(err.contains("rules"), "{err}");
+            assert_eq!(fs::read_to_string(paths.config_yaml()).unwrap(), previous);
+            assert_eq!(fs::read_to_string(paths.subscription_url()).unwrap(), "https://old.invalid");
+            assert!(!paths.preset_txt().exists());
+        }
+    }
 
     #[cfg(unix)]
     #[test]

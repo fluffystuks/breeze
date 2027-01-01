@@ -202,7 +202,7 @@ fn verify_files(paths: &Paths, core: Core, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn start(paths: &Paths, core: Core) -> Result<()> {
+pub(super) fn start(paths: &Paths, core: Core, tun: bool) -> Result<()> {
     check_files(paths, core)?;
     let status = hidden("sc.exe")
         .args(["start", "mihomo-lite", core.name()])
@@ -211,9 +211,9 @@ pub(super) fn start(paths: &Paths, core: Core) -> Result<()> {
     if !status.status.success() {
         return Err("Не удалось запустить службу mihomo-lite".into());
     }
-    if !wait_for_core_api(paths, core) || PlatformService(paths).running()? != Some(core) {
+    if let Err(error) = PlatformService(paths).wait_ready(core, tun) {
         let _ = stop();
-        return Err(format!("{} не подтвердил готовность API", core.name()));
+        return Err(error);
     }
     Ok(())
 }

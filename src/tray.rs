@@ -221,13 +221,14 @@ mod native {
         Error,
         ApiUnavailable,
         TunDisabled,
+        TunUnknown,
         Direct,
         Active,
     }
 
     impl TrayState {
         fn connection_ready(&self) -> bool {
-            self.api_ok && self.tun_enabled != Some(false)
+            self.api_ok && self.tun_enabled == Some(true)
         }
 
         fn status(&self) -> Indicator {
@@ -243,6 +244,8 @@ mod native {
                 Indicator::ApiUnavailable
             } else if self.tun_enabled == Some(false) {
                 Indicator::TunDisabled
+            } else if self.tun_enabled.is_none() {
+                Indicator::TunUnknown
             } else if self.mode == "direct" {
                 Indicator::Direct
             } else {
@@ -253,7 +256,7 @@ mod native {
         fn light(&self) -> &'static str {
             match self.status() {
                 Indicator::Connecting | Indicator::Checking => "WAIT",
-                Indicator::Error | Indicator::ApiUnavailable | Indicator::TunDisabled => "ERR",
+                Indicator::Error | Indicator::ApiUnavailable | Indicator::TunDisabled | Indicator::TunUnknown => "ERR",
                 Indicator::Off | Indicator::Direct => "OFF",
                 Indicator::Active => "ON",
             }
@@ -267,6 +270,7 @@ mod native {
                 Indicator::Off => "Выключен",
                 Indicator::ApiUnavailable => "API недоступен",
                 Indicator::TunDisabled => "TUN выключен",
+                Indicator::TunUnknown => "Состояние TUN неизвестно",
                 Indicator::Direct => "Пауза (Direct)",
                 Indicator::Active => &self.server,
             }
@@ -286,6 +290,7 @@ mod native {
         state.running = true;
         assert_eq!(state.indicator().0, Indicator::ApiUnavailable);
         state.api_ok = true;
+        state.tun_enabled = Some(true);
         state.mode = "rule".into();
         state.server = "Test".into();
         assert_eq!(
@@ -326,17 +331,6 @@ mod native {
         TweedClick(tray_icon::Rect, i32, i32),
         #[cfg(any(windows, target_os = "macos"))]
         ThemeChanged,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct Mode {
-        mode: String,
-        tun: Option<TunConfig>,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct TunConfig {
-        enable: Option<bool>,
     }
 
     #[derive(serde::Deserialize)]
@@ -454,14 +448,15 @@ mod native {
                 return Some(st);
             }
         }
-        let Some(config) = tray_get::<Mode>(paths, "/configs") else {
+        let Some(config) = tray_get::<crate::api::RuntimeConfig>(paths, "/configs") else {
             return Some(st);
         };
+        let Some(mode) = config.mode.as_deref() else { return Some(st) };
         if let Some(t) = timing {
             t.api.get_or_insert(t.start.elapsed());
         }
         let previous = {
-            st.tun_enabled = config.tun.and_then(|tun| tun.enable);
+            st.tun_enabled = config.tun_state();
             previous.filter(|old| {
                 old.subscriptions_modified == st.subscriptions_modified
                     && old.cores == st.cores
@@ -469,7 +464,7 @@ mod native {
                     && old.tun_enabled == st.tun_enabled
             })
         };
-        if let Some(old) = previous.filter(|old| can_reuse_nodes(old, &config.mode)) {
+        if let Some(old) = previous.filter(|old| can_reuse_nodes(old, mode)) {
             let path = format!("/proxies/{}", percent_encode(&old.group));
             if let Some(group) = crate::api::tray_reader(paths, &path) {
                 if selection_unchanged(old, group, |name| {
@@ -484,7 +479,7 @@ mod native {
             }
         }
         st.api_ok = true;
-        st.mode = config.mode.to_lowercase();
+        st.mode = mode.to_lowercase();
 
         if let Some(catalogue) = tray_get::<catalogue::Catalogue>(paths, "/proxies") {
             catalogue.apply(&mut st, || tray_get(paths, "/providers/proxies"));
@@ -730,7 +725,7 @@ mod native {
     fn restart_retries_until_ready_or_timeout() {
         let now = Instant::now();
         let mut since = None;
-        let active = TrayState { running: true, api_ok: true, ..Default::default() };
+        let active = TrayState { running: true, api_ok: true, tun_enabled: Some(true), ..Default::default() };
         let offline = TrayState { running: true, ..Default::default() };
         let mut waiting = offline.clone();
         waiting.connecting = reconnecting(&active, &offline, &mut since, now);
@@ -819,7 +814,8 @@ mod native {
         assert!(st.connection_ready());
         assert_eq!(st.light(), "ON");
         st.tun_enabled = None;
-        assert!(st.connection_ready());
+        assert!(!st.connection_ready());
+        assert_eq!(st.status(), Indicator::TunUnknown);
     }
 
     #[test]

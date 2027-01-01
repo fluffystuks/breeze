@@ -8,7 +8,7 @@ mod upgrade;
 
 pub use autoupdate::cmd_autoupdate;
 pub(crate) use autoupdate::update_hours;
-pub use diagnostics::{cmd_doctor, cmd_status, mihomo_ram_mb};
+pub use diagnostics::{cmd_doctor, cmd_status};
 pub use tray_process::cmd_tray;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) use tray_process::{set_tray_mode, tray_mode};
@@ -368,12 +368,14 @@ pub(crate) fn start_with_feedback(paths: &Paths, no_update: bool) -> Result<bool
     }
     #[cfg(windows)]
     if managed_core_running(paths)? {
+        crate::api::check_tun(paths)?;
         println!("VPN уже включён");
         return Ok(false);
     }
 
     #[cfg(target_os = "macos")]
     if is_mihomo_running() {
+        crate::api::check_tun(paths)?;
         println!("VPN уже включён");
         return Ok(false);
     }
@@ -398,32 +400,45 @@ pub(crate) fn start_with_feedback(paths: &Paths, no_update: bool) -> Result<bool
         ).into());
     }
 
+    #[cfg(unix)]
+    let _lock = crate::config::update_lock(paths)?;
+    #[cfg(unix)]
+    let tun = crate::config::prepare_start_profile(paths, Core::Mihomo)?;
+
     #[cfg(target_os = "macos")]
     {
         if is_mihomo_running() {
+            crate::api::check_tun(paths)?;
             println!("VPN уже включён");
             return Ok(false);
         }
         if !mac_mihomo_service(true, paths) {
             return Err(LifecycleError::MihomoService("Не удалось запустить службу mihomo".into()));
         }
-        println!("VPN включён (mihomo TUN)");
     }
 
     #[cfg(target_os = "linux")]
     {
         let already_running = is_mihomo_running();
         core_switch::linux_backend::control_mihomo(paths, "start")?;
-        println!("VPN включён (systemd mihomo)");
         if already_running {
+            crate::api::check_tun(paths)?;
             return Ok(false);
         }
+    }
+
+    #[cfg(unix)]
+    if tun {
+        crate::api::wait_for_tun(paths)?;
+        println!("VPN включён (mihomo TUN)");
+    } else {
+        println!("Служба mihomo запущена. Работа TUN не подтверждена.");
     }
 
     #[cfg(windows)]
     {
         core_switch::windows_lifecycle(paths, true)?;
-        println!("VPN включён");
+        println!("Ядро запущено");
     }
     Ok(true)
 }
@@ -471,6 +486,14 @@ pub fn cmd_restart(paths: &Paths) -> i32 {
         return exit_code(result);
     }
 
+    // Don't tear down a working session if the saved profile cannot start.
+    let preflight = crate::config::update_lock(paths).and_then(|_lock| {
+        crate::config::prepare_start_profile(paths, core_switch::managed(paths)?)
+    });
+    if let Err(error) = preflight {
+        eprintln!("{error}");
+        return 1;
+    }
     if cmd_off(paths) != 0 {
         return 1;
     }

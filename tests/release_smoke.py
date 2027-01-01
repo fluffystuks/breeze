@@ -14,8 +14,8 @@ if os.getenv("RUNNER_ENVIRONMENT") != "github-hosted":
 
 windows = sys.platform == "win32"
 mac = sys.platform == "darwin"
-# The Windows backend checks readiness on the client's standard API port.
-controller_port = 9090 if windows else 19090
+# All backends check TUN readiness on the client's controller port.
+controller_port = 9090
 if windows:
     cfg = Path(os.environ["LOCALAPPDATA"]) / "mihomo"
     vpn = cfg / "bin/vpn.exe"

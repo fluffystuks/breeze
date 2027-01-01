@@ -1,4 +1,4 @@
-use super::reload::{refresh_subscription, reload_rules, replace_subscription, Update};
+use super::reload::{refresh_subscription, reload_profile, replace_subscription, Update};
 use super::*;
 use Core::{MeowZ, Mihomo};
 const LIMIT: Duration = Duration::from_secs(10);
@@ -191,7 +191,7 @@ fn profile_update(active: &str, candidate: &str, sub: Option<(&Path, &str)>) -> 
 
 #[test]
 fn identical_profile_still_requires_valid_rules() {
-    for yaml in ["rules: [", "mode: rule", "rules: invalid", "rules: []\nrules: []"] {
+    for yaml in ["rules: [", "mode: rule", "rules: invalid", "rules: []", "rules: []\nrules: []"] {
         assert!(profile_update(yaml, yaml, None).is_err());
     }
 }
@@ -209,7 +209,7 @@ rules: ['MATCH,choice']
     let active = meowz::adapt(yaml).unwrap();
     for (before, expected) in [
         (active.clone(), Update::Unchanged),
-        (active.replace("MATCH,choice", "MATCH,DIRECT"), Update::Rules),
+        (active.replace("MATCH,choice", "MATCH,DIRECT"), Update::Reload),
         (active.replace("../sub.txt", "./sub.txt"), Update::Restart),
     ] {
         let candidate = meowz::adapt_profile(&paths, yaml).unwrap();
@@ -233,6 +233,18 @@ fn profile_comparison_ignores_formatting_but_detects_fields_on_either_side() {
 }
 
 #[test]
+fn inline_subscription_reloads_without_restarting_tun() {
+    let old = "proxies: [{name: a, server: old}]\nproxy-groups: [{name: g, proxies: [a]}]\nrules: ['MATCH,g']";
+    let next = old.replace("old", "new");
+    assert_eq!(profile_update(old, &next, None), Ok(Update::Reload));
+    let groups = next.replace("[a]", "[a, DIRECT]").replace("MATCH,g", "MATCH,DIRECT");
+    assert_eq!(profile_update(old, &groups, None), Ok(Update::Reload));
+    for field in ["tun: {enable: true}", "dns: {}", "mixed-port: 7890"] {
+        assert_eq!(profile_update(old, &format!("{groups}\n{field}"), None), Ok(Update::Restart));
+    }
+}
+
+#[test]
 fn choose_profile_update_for_running_meowz() {
     let config = "mode: rule\nrules: ['MATCH,choice']".to_owned();
     let blocked = config.replace("MATCH,choice", "MATCH,REJECT");
@@ -240,8 +252,8 @@ fn choose_profile_update_for_running_meowz() {
     let source = paths.sub_txt();
     fs::write(&source, "old").unwrap();
     let new = Some((source.as_path(), "new"));
-    assert_eq!(profile_update(&config, &blocked, None), Ok(Update::Rules));
-    assert_eq!(profile_update(&config, &blocked, Some((&source, "old"))), Ok(Update::Rules));
+    assert_eq!(profile_update(&config, &blocked, None), Ok(Update::Reload));
+    assert_eq!(profile_update(&config, &blocked, Some((&source, "old"))), Ok(Update::Reload));
     assert_eq!(profile_update(&config, &blocked, new), Ok(Update::Restart));
     assert_eq!(profile_update(&config, &config, None), Ok(Update::Unchanged));
     let changed = config.replace("mode: rule", "mode: direct");
@@ -349,7 +361,7 @@ fn validation_uses_private_profile_and_only_its_dependencies() {
     fs::write(p.sub_txt(), "test").unwrap();
     fs::create_dir(p.cfg_dir.join("rule-sets")).unwrap();
     fs::write(p.cfg_dir.join("rule-sets/list.yaml"), "payload: []").unwrap();
-    let yaml = "proxy-providers: {sub: {type: file, path: ./sub.txt}}\nrule-providers: {a: {path: ./rule-sets/list.yaml}}\nrules: []";
+    let yaml = "proxy-providers: {sub: {type: file, path: ./sub.txt}}\nrule-providers: {a: {path: ./rule-sets/list.yaml}}\nrules: ['MATCH,DIRECT']";
     let tmp = prepare(&p, yaml, Path::new("/usr/bin/true"), None, LIMIT).unwrap();
     assert_eq!(fs::read_to_string(tmp.0.join("sub.txt")).unwrap(), "test");
     assert!(tmp.0.join("rule-sets/list.yaml").exists());
@@ -747,7 +759,7 @@ fn local_provider_rollback() {
             .map(|_| ())
             .map_err(|e| e.to_string())
     };
-    let failed = reload_rules(&mut service, &config_path, &blocked, reload, || {
+    let failed = reload_profile(&mut service, &config_path, &blocked, reload, || {
         Err("synthetic commit failure".into())
     });
     assert!(failed
@@ -755,7 +767,7 @@ fn local_provider_rollback() {
         .contains("Прежняя конфигурация восстановлена"));
     assert_eq!(fs::read_to_string(&config_path).unwrap(), config);
     assert_eq!(service.groups().unwrap(), selection);
-    reload_rules(&mut service, &config_path, &blocked, reload, || Ok(())).unwrap();
+    reload_profile(&mut service, &config_path, &blocked, reload, || Ok(())).unwrap();
     assert_eq!(fs::read_to_string(&config_path).unwrap(), blocked);
     assert_eq!(service.groups().unwrap(), selection);
     echo(&mut stream, b'c');
@@ -814,7 +826,7 @@ fn managed_rules_survive_missing_mihomo_cache_and_untrusted_urls_are_rejected() 
         assert_eq!(fs::read_to_string(staged.0.join(path)).unwrap(), path);
     }
     assert!(!p.cfg_dir.join("rule-sets").exists());
-    let sub = "proxy-providers: {sub: {path: ./sub.txt}}";
+    let sub = "proxy-providers: {sub: {path: ./sub.txt}}\nrules: ['MATCH,DIRECT']";
     assert!(prepare(&p, sub, binary, None, LIMIT).err().unwrap().contains("sub.txt"));
 }
 

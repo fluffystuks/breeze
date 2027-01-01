@@ -500,35 +500,52 @@ fn apply_mode(
     running: bool,
     mut request: impl FnMut(&str, &str, Option<&serde_json::Value>) -> Result<(), String>,
 ) -> Result<(), String> {
-    if running {
-        request("PATCH", "/configs", Some(&serde_json::json!({ "mode": mode })))
-            .map_err(|e| format!("Не удалось переключить режим через API: {e}"))?;
-        let _ = request("DELETE", "/connections", None);
-    }
-    write_utf8_file(&paths.mode_txt(), &format!("{mode}\n")).map_err(|e| {
+    crate::config::save_mode(paths, mode, || {
         if running {
-            format!("Режим переключён, но сохранить его не удалось: {e}")
-        } else {
-            format!("Не удалось сохранить режим: {e}")
+            request("PATCH", "/configs", Some(&serde_json::json!({ "mode": mode })))
+                .map_err(|e| format!("Не удалось переключить режим через API: {e}"))?;
+            let _ = request("DELETE", "/connections", None);
         }
+        Ok(())
     })
 }
 
 #[test]
 fn mode_changes_only_after_successful_patch() {
+    use std::fs;
     let dir = crate::paths::PrivateDir::new(&std::env::temp_dir()).unwrap();
     let paths = Paths { cfg_dir: dir.0.clone(), mihomo_bin: dir.0.join("missing") };
+    fs::write(dir.0.join("managed-core.txt"), "meowz").unwrap();
+    fs::create_dir(dir.0.join("meowz")).unwrap();
+    let profiles = [paths.config_yaml(), dir.0.join("meowz/config.yaml")];
+    let profile = |mode: &str| format!(
+        "mode: {mode}\ntun: {{enable: true}}\n# keep this\ndns:\n  mode: rule\nrules: ['MATCH,REJECT']\n"
+    );
+    for path in &profiles {
+        fs::write(path, profile("rule")).unwrap();
+    }
+    let assert_saved = |mode: &str| {
+        assert_eq!(get_mode(&paths), mode);
+        for path in &profiles {
+            assert_eq!(fs::read_to_string(path).unwrap(), profile(mode));
+        }
+    };
     apply_mode(&paths, "global", false, |_, _, _| panic!()).unwrap();
+    assert_saved("global");
     assert!(apply_mode(&paths, "direct", true, |method, _, _| {
         assert_eq!(method, "PATCH");
         Err("offline".into())
     }).is_err());
-    assert_eq!(get_mode(&paths), "global");
+    assert_saved("global");
     let mut calls = Vec::new();
     apply_mode(&paths, "direct", true, |method, _, _| {
         calls.push(method.to_owned());
         Ok(())
     }).unwrap();
     assert_eq!(calls, ["PATCH", "DELETE"]);
+    assert_saved("direct");
+    fs::write(&profiles[1], "mode: [").unwrap();
+    assert!(apply_mode(&paths, "rule", true, |_, _, _| panic!()).is_err());
     assert_eq!(get_mode(&paths), "direct");
+    assert_eq!(fs::read_to_string(&profiles[0]).unwrap(), profile("direct"));
 }

@@ -137,6 +137,9 @@ pub(in crate::system) fn check_switch() -> Result<()> {
 pub(crate) fn autostart(paths: &Paths, sub: &str) -> Result<()> {
     paths.ensure_cfg_dir().map_err(|e| e.to_string())?;
     let _lock = update_lock(paths)?;
+    if sub == "on" && paths.config_yaml().is_file() {
+        crate::config::prepare_start_profile(paths, managed(paths)?)?;
+    }
     if service::installed(paths)? {
         let on = service::login(paths, sub)?;
         println!(
@@ -326,22 +329,6 @@ pub(crate) fn check_trial(paths: &Paths) -> Result<()> {
     }
 }
 
-// Cold PowerShell DNS setup can outlast the normal four-second API probe.
-fn wait_for_core_api(paths: &Paths, core: Core) -> bool {
-    let started = std::time::Instant::now();
-    loop {
-        if wait_for_api(paths) {
-            return true;
-        }
-        if core != Core::MeowZ
-            || started.elapsed() >= Duration::from_secs(30)
-            || windows_process::running() != Ok(Some(core))
-        {
-            return false;
-        }
-    }
-}
-
 pub(crate) fn lifecycle(paths: &Paths, start: bool) -> std::result::Result<(), LifecycleError> {
     paths.ensure_cfg_dir().map_err(|e| e.to_string())?;
     let _lock = update_lock(paths)?;
@@ -362,6 +349,7 @@ pub(crate) fn lifecycle(paths: &Paths, start: bool) -> std::result::Result<(), L
             }
             Ok(())
         }
+        (true, Some(_)) => crate::api::check_tun(paths).map_err(Into::into),
         (false, Some(_)) => service.stop(core).map_err(Into::into),
         _ => Ok(()),
     }
@@ -414,7 +402,7 @@ impl PlatformService<'_> {
         Ok(())
     }
 
-    pub(super) fn platform_start(&mut self, core: Core) -> Result<()> {
+    pub(super) fn platform_start(&mut self, core: Core, tun: bool) -> Result<()> {
         if core == Core::MeowZ {
             crate::system::upgrade::meowz::apply_pending_locked(self.0);
             check_trial(self.0)?;
@@ -438,7 +426,7 @@ impl PlatformService<'_> {
             return Err("Порт API 127.0.0.1:9090 уже занят".into());
         }
         if service::installed(self.0)? {
-            return service::start(self.0, core);
+            return service::start(self.0, core, tun);
         }
         let launcher = install_launcher(self.0).map_err(|e| e.to_string())?;
         elevated(&format!(
@@ -453,10 +441,7 @@ impl PlatformService<'_> {
             literal(&home),
             literal(&config),
         ))?;
-        if !wait_for_core_api(self.0, core) || self.running()? != Some(core) {
-            return Err(format!("{} не подтвердил готовность API", core.name()));
-        }
-        Ok(())
+        self.wait_ready(core, tun)
     }
 }
 

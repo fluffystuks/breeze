@@ -146,16 +146,13 @@ impl PlatformService<'_> {
         Ok(())
     }
 
-    pub(super) fn platform_start(&mut self, core: Core) -> Result<()> {
+    pub(super) fn platform_start(&mut self, core: Core, tun: bool) -> Result<()> {
         check_home(self.0)?;
         if core == Core::MeowZ && enabled(Core::Mihomo)? {
             return Err("Отключите автозапуск mihomo".into());
         }
         control("start", core)?;
-        if !wait_for_api(self.0) {
-            return Err(format!("{} не подтвердил готовность API", core.name()));
-        }
-        Ok(())
+        self.wait_ready(core, tun)
     }
 }
 

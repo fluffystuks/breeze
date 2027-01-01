@@ -31,6 +31,13 @@ fn offline_start_and_service_failures() {
     assert!(!run(&["on"]).status.success());
     assert!(!dir.join("calls").exists());
     fs::write(dir.join("config.yaml"), "mode: rule").unwrap();
+    let unsafe_start = run(&["on", "--no-update"]);
+    assert!(!unsafe_start.status.success());
+    assert!(String::from_utf8_lossy(&unsafe_start.stderr).contains("rules"));
+    assert!(!run(&["restart"]).status.success());
+    assert!(!dir.join("calls").exists());
+    let valid = "mode: rule\nrules: ['MATCH,REJECT']\n";
+    fs::write(dir.join("config.yaml"), valid).unwrap();
     // A preference alone must never redirect a service operation.
     fs::write(dir.join("core.txt"), "meowz\n").unwrap();
     #[cfg(target_os = "macos")]
@@ -45,7 +52,7 @@ fn offline_start_and_service_failures() {
     let result = run(&["on"]);
     assert!(result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("текущий конфиг"));
-    assert_eq!(fs::read_to_string(dir.join("config.yaml")).unwrap(), "mode: rule");
+    assert_eq!(fs::read_to_string(dir.join("config.yaml")).unwrap(), valid);
     assert!(run(&["off"]).status.success());
     let services = fs::read_to_string(dir.join("calls")).unwrap();
     assert_eq!(services.lines().count(), 2);

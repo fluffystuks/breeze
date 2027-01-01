@@ -90,33 +90,43 @@ pub fn write_update_state(paths: &Paths, st: &UpdateState) {
     let _ = write_utf8_file(&paths.client_update_state(), &body);
 }
 
-pub fn fetch_remote_version(timeout_secs: u64) -> Option<String> {
+pub(super) fn retry_download<T>(
+    mut download: impl FnMut() -> Result<T, ureq::Error>,
+) -> Result<T, ureq::Error> {
+    use ureq::ErrorKind::{ConnectionFailed, Dns, Io, ProxyConnect};
+    match download() {
+        Err(ureq::Error::Status(408 | 500 | 502..=504, _)) => {}
+        Err(ureq::Error::Transport(e)) if matches!(e.kind(), Dns | ConnectionFailed | Io | ProxyConnect) => {}
+        result => return result,
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    download()
+}
+
+pub fn fetch_remote_version(timeout_secs: u64) -> Result<String, String> {
     let agent = ureq::AgentBuilder::new()
         .https_only(true)
         .timeout_connect(Duration::from_secs(timeout_secs))
         .timeout_read(Duration::from_secs(timeout_secs))
         .build();
-    let text = agent
-        .get(&format!("https://github.com/{GITHUB_REPO}/releases/{RELEASE_CHANNEL}/VERSION"))
-        .set("User-Agent", "Breeze")
-        .call()
-        .ok()?
-        .into_string()
-        .ok()?;
+    let url = format!("https://github.com/{GITHUB_REPO}/releases/{RELEASE_CHANNEL}/VERSION");
+    let text = retry_download(|| {
+        Ok(agent.get(&url).set("User-Agent", "Breeze").call()?.into_string()?)
+    }).map_err(|e| format!("Не удалось проверить последнюю версию на GitHub: {e}"))?;
     let trimmed = text.trim();
     if trimmed.split('.').count() == 3 && trimmed
         .split('.')
         .all(|p| p.parse::<u32>().is_ok() && p.bytes().all(|b| b.is_ascii_digit()))
     {
-        Some(trimmed.to_string())
+        Ok(trimmed.to_string())
     } else {
-        None
+        Err("GitHub вернул некорректный файл VERSION".into())
     }
 }
 
 pub fn check_client_update(paths: &Paths) -> Option<String> {
     let checked_at = now_unix_secs();
-    let remote = fetch_remote_version(4)?;
+    let remote = fetch_remote_version(4).ok()?;
     let has_update = is_version_greater(&remote, VERSION);
     let mut state = read_update_state(paths);
     state.checked_at = checked_at;
@@ -177,6 +187,27 @@ pub fn cmd_update_check(paths: &Paths, arg: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_download_recovers_once_and_skips_permanent_errors() {
+        let mut attempts = 0;
+        let result = retry_download(|| {
+            attempts += 1;
+            if attempts == 1 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+            }
+            Ok(attempts)
+        });
+        assert_eq!(result.unwrap(), 2);
+        let mut attempts = 0;
+        let result = retry_download(|| {
+            attempts += 1;
+            Err::<(), _>(ureq::Error::Status(404, ureq::Response::new(404, "Missing", "").unwrap()))
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+    }
+
 
     #[test]
     fn test_version_compare() {

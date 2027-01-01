@@ -6,7 +6,7 @@ use std::{env, fs};
 
 use super::tray_process::{is_tray_running, spawn_tray_at, stop_tray};
 use super::update_check::{
-    fetch_remote_version, is_version_greater, now_unix_secs, write_update_state, UpdateState,
+    fetch_remote_version, is_version_greater, now_unix_secs, retry_download, write_update_state, UpdateState,
 };
 use super::{cmd_off, cmd_on, is_mihomo_running};
 use crate::paths::{Paths, GITHUB_REPO, VERSION};
@@ -84,8 +84,7 @@ fn replace_client(current: &std::path::Path, new: &std::path::Path) -> Result<()
 }
 
 pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
-    let remote = fetch_remote_version(5)
-        .ok_or_else(|| "Не удалось проверить последнюю версию на GitHub".to_string())?;
+    let remote = fetch_remote_version(5)?;
     if !is_version_greater(&remote, VERSION) {
         println!("У вас уже установлена последняя версия Breeze (v{VERSION})");
         #[cfg(any(windows, target_os = "macos"))]
@@ -134,22 +133,19 @@ pub fn upgrade_client(paths: &Paths) -> Result<bool, String> {
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(60))
         .build();
-    let sums = agent.get(&format!("{base}/SHA256SUMS.txt")).call()
-        .map_err(|e| format!("Ошибка загрузки SHA256SUMS: {e}"))?
-        .into_string().map_err(|e| e.to_string())?;
+    let sums = retry_download(|| {
+        Ok(agent.get(&format!("{base}/SHA256SUMS.txt")).call()?.into_string()?)
+    }).map_err(|e| format!("Ошибка загрузки SHA256SUMS: {e}"))?;
     let expected = client_hash(&sums, asset)?;
-    let resp = agent
-        .get(&url)
-        .set("User-Agent", "Breeze")
-        .call()
-        .map_err(|e| format!("Ошибка скачивания {url}: {e}"))?;
-
     const MAX_CLIENT_SIZE: u64 = 64 * 1024 * 1024;
-    let mut bytes = Vec::new();
-    resp.into_reader()
-        .take(MAX_CLIENT_SIZE + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("Ошибка чтения бинарника: {e}"))?;
+    let bytes = retry_download(|| {
+        let mut bytes = Vec::new();
+        agent.get(&url).set("User-Agent", "Breeze").call()?
+            .into_reader()
+            .take(MAX_CLIENT_SIZE + 1)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }).map_err(|e| format!("Ошибка скачивания {url}: {e}"))?;
     if bytes.len() as u64 > MAX_CLIENT_SIZE {
         return Err("Размер клиента превышает 64 МиБ".into());
     }

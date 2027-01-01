@@ -16,15 +16,16 @@ pub(in crate::system) fn artifact(source: &str, sha: &str) -> Result<Vec<u8>, St
     let mut bytes = Vec::new();
     if source.starts_with("https://") {
         let agent = ureq::AgentBuilder::new().https_only(true).build();
-        agent
-            .get(source)
-            .timeout(Duration::from_secs(90))
-            .call()
-            .map_err(|e| e.to_string())?
-            .into_reader()
-            .take(256 * 1024 * 1024 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
+        super::retry_download(|| {
+            bytes.clear();
+            agent.get(source)
+                .timeout(Duration::from_secs(90))
+                .call()?
+                .into_reader()
+                .take(256 * 1024 * 1024 + 1)
+                .read_to_end(&mut bytes)?;
+            Ok(())
+        }).map_err(|e| e.to_string())?;
         if bytes.len() > 256 * 1024 * 1024 {
             return Err("Размер загрузки Breeze Core превысил 256 МиБ".into());
         }

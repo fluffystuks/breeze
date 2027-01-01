@@ -249,8 +249,10 @@ fn upgrade(_paths: &Paths, reply: &Proxy) {
     };
     report("Скачиваем клиент…", false);
     if let Ok(mut updater) = tray_command() {
-        #[cfg(windows)]
-        if let Ok(log) = std::fs::File::create(_paths.cfg_dir.join("client-upgrade.log")) {
+        let log_path = _paths.cfg_dir.join("client-upgrade.log");
+        let log = std::fs::File::create(&log_path);
+        let logging = log.is_ok();
+        if let Ok(log) = log {
             updater.stderr(log);
         }
         updater
@@ -285,6 +287,20 @@ fn upgrade(_paths: &Paths, reply: &Proxy) {
         match result {
             Ok(status) if status.success() => {
                 let _ = reply.send_event(UserEvent::UpgradeFinished);
+                return;
+            }
+            Ok(_) if logging => {
+                let error = std::fs::read_to_string(log_path).unwrap_or_default();
+                let message = match error.lines().last().unwrap_or_default() {
+                    line if line.starts_with("Не удалось проверить последнюю версию") =>
+                        "Не удалось проверить версию на GitHub",
+                    line if line.starts_with("Ошибка загрузки SHA256SUMS") =>
+                        "Не удалось скачать контрольные суммы",
+                    line if line.starts_with("Ошибка скачивания") =>
+                        "Не удалось скачать клиент с GitHub",
+                    _ => "Ошибка обновления. См. client-upgrade.log",
+                };
+                report(message, true);
                 return;
             }
             _ => {}

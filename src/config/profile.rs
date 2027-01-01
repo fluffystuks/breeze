@@ -168,6 +168,14 @@ pub(super) fn transform_clash_yaml(
     transform_clash(clash_document(raw, None)?, saved_mode, api_secret, preset)
 }
 
+pub(crate) fn require_rules(rules: Option<&Value>) -> Result<&Value, &'static str> {
+    rules.filter(|value| {
+        value.as_sequence().is_some_and(|items| {
+            !items.is_empty() && items.iter().all(|r| r.as_str().is_some_and(|s| !s.trim().is_empty()))
+        })
+    }).ok_or("В профиле нет непустого списка правил маршрутизации (rules)")
+}
+
 fn transform_clash(
     mut doc: Value,
     saved_mode: &str,
@@ -210,6 +218,10 @@ fn transform_clash(
     }
     root.insert("log-level".into(), "error".into());
     let rules = root.remove("rules");
+    // Validate the subscription before adding local or Windows-only rules.
+    if preset == Some(Preset::Provider) {
+        require_rules(rules.as_ref())?;
+    }
     let mut out = String::from("mixed-port: 7890\nallow-lan: false\nbind-address: 127.0.0.1\nipv6: false\nexternal-controller: 127.0.0.1:9090\n");
     append_extra_block(&mut out, api_secret, saved_mode, root.contains_key("sniffer"));
     out.push_str(&serde_yaml_ng::to_string(root).map_err(invalid)?);
@@ -370,8 +382,21 @@ mod tests {
             assert!(!out.contains("'dns':"));
         }
 
-        let out = transform_clash_yaml(input, "rule", "test", "provider").unwrap();
+        let provider = input.replace("rules: []", "rules: ['MATCH,REJECT']");
+        let out = transform_clash_yaml(&provider, "rule", "test", "provider").unwrap();
         assert!(out.contains("rule-set:category-ru,ru-apps"));
+    }
+
+    #[test]
+    fn provider_requires_rules_before_injecting_local_overrides() {
+        for rules in ["", "rules: []", "rules: null", "rules: ['  ']", "rules: [null]"] {
+            let raw = format!("proxies: []\n{rules}\n");
+            let doc = clash_document(&raw, None).unwrap();
+            let err = build_profile(Some(doc), "rule", "sample", "provider",
+                Some("DOMAIN,blocked.test,REJECT")).unwrap_err();
+            assert!(err.contains("rules"));
+            assert!(transform_clash_yaml(&raw, "rule", "test", "custom").is_ok());
+        }
     }
 
     #[test]

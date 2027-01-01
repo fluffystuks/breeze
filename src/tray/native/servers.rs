@@ -330,7 +330,7 @@ fn render() {
             current,
             selected,
             testing,
-            on: p.state.running && p.state.api_ok,
+            on: p.state.running && p.state.connection_ready(),
             total: names.len(),
             stars: names.iter().filter(|n| p.favorites.contains(*n)).count(),
             favorites_only: p.favorites_only,
