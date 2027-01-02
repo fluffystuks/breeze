@@ -50,7 +50,7 @@ fn offline_start_and_service_failures() {
         stub("pgrep", "exit 1");
     }
     let result = run(&["on"]);
-    assert!(result.status.success());
+    assert!(result.status.success(), "vpn on: {}", String::from_utf8_lossy(&result.stderr));
     assert!(String::from_utf8_lossy(&result.stderr).contains("текущий конфиг"));
     assert_eq!(fs::read_to_string(dir.join("config.yaml")).unwrap(), valid);
     assert!(run(&["off"]).status.success());

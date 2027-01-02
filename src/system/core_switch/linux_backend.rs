@@ -41,8 +41,8 @@ pub(super) fn check_switch(paths: &Paths, source: Core) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn control_mihomo(paths: &Paths, action: &str) -> Result<()> {
-    let _lock = update_lock(paths)?;
+// The caller holds the update lock through the service operation.
+pub(crate) fn control_mihomo_locked(paths: &Paths, action: &str) -> Result<()> {
     if managed(paths)? != Core::Mihomo {
         return Err("Ядро изменилось. Повторите команду.".into());
     }

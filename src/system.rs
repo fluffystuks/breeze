@@ -420,7 +420,7 @@ pub(crate) fn start_with_feedback(paths: &Paths, no_update: bool) -> Result<bool
     #[cfg(target_os = "linux")]
     {
         let already_running = is_mihomo_running();
-        core_switch::linux_backend::control_mihomo(paths, "start")?;
+        core_switch::linux_backend::control_mihomo_locked(paths, "start")?;
         if already_running {
             crate::api::check_tun(paths)?;
             return Ok(false);
@@ -461,7 +461,10 @@ pub fn cmd_off(_paths: &Paths) -> i32 {
 
     #[cfg(target_os = "linux")]
     {
-        if let Err(e) = core_switch::linux_backend::control_mihomo(_paths, "stop") {
+        let result = crate::config::update_lock(_paths).and_then(|_lock| {
+            core_switch::linux_backend::control_mihomo_locked(_paths, "stop")
+        });
+        if let Err(e) = result {
             eprintln!("{e}");
             return 1;
         }
