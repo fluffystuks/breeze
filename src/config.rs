@@ -409,71 +409,11 @@ rules:
         cfg_yaml
     };
 
-    // Validate via mihomo -t in temp directory
-    let work = crate::paths::PrivateDir::new(&env::temp_dir())
-        .map_err(|e| format!("Ошибка создания temp dir: {e}"))?;
-    let work_dir = &work.0;
-    let tmp_cfg = work_dir.join("config.yaml");
-    let tmp_sub = work_dir.join("sub.txt");
-    let test_cfg = if !is_clash {
-        write_utf8_file(&tmp_sub, &raw_body)
-            .map_err(|e| format!("Ошибка записи sub.txt: {e}"))?;
-        let replaced = cfg_yaml.replace(
-            "    path: ./sub.txt",
-            &format!("    path: {}", tmp_sub.to_string_lossy()),
-        );
-        let validate_path = work_dir.join("validate.yaml");
-        write_utf8_file(&validate_path, &replaced)
-            .map_err(|e| format!("Ошибка записи validate.yaml: {e}"))?;
-        validate_path
-    } else {
-        write_utf8_file(&tmp_cfg, &cfg_yaml)
-            .map_err(|e| format!("Ошибка записи config.yaml: {e}"))?;
-        tmp_cfg.clone()
-    };
-
-    println!("Проверяю конфиг через mihomo -t...");
-    #[cfg(windows)]
-    let mut cmd = crate::windows::hidden(&paths.mihomo_bin);
-    #[cfg(not(windows))]
-    let mut cmd = Command::new(&paths.mihomo_bin);
-    cmd.env("GOGC", "50").env("GOMEMLIMIT", "64MiB").args(["-t", "-f"])
-        .arg(&test_cfg)
-        .arg("-d")
-        .arg(&paths.cfg_dir);
-    if !is_clash {
-        let sep = if cfg!(windows) { ";" } else { ":" };
-        let existing = env::var("SAFE_PATHS").unwrap_or_default();
-        let combined = if existing.is_empty() {
-            work_dir.to_string_lossy().to_string()
-        } else {
-            format!("{existing}{sep}{}", work_dir.to_string_lossy())
-        };
-        cmd.env("SAFE_PATHS", combined);
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Не удалось запустить {} -t: {e}", paths.mihomo_bin.display()))?;
-    let status = if let Some(limit) = timeout_override {
-        loop {
-            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-                break status;
-            }
-            if started.elapsed() >= Duration::from_secs(limit) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("Истекло время проверки подписки".into());
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    } else {
-        child.wait().map_err(|e| e.to_string())?
-    };
-    drop(work);
-
-    if !status.success() {
-        return Err("Проверка не прошла! Старый конфиг и ссылка сохранены.".into());
+    let raw = (!is_clash).then_some(raw_body.as_str());
+    let validate = || validate_mihomo(paths, &cfg_yaml, raw, started, timeout_override);
+    let parallel_start = managed_meowz && timeout_override.is_some();
+    if !parallel_start {
+        validate()?;
     }
 
     // Both update and on use this path. A preview must never replace mihomo's YAML.
@@ -510,10 +450,16 @@ rules:
             files.push((paths.sub_txt(), raw_body.clone()));
         }
         files.push((paths.config_yaml(), cfg_yaml.clone()));
-        crate::system::core_switch::update_profile(
-            paths, &cfg_yaml, (!is_clash).then_some(raw_body.as_str()), files, remaining(),
-            new_preset.filter(|p| *p != get_preset(paths)),
-        )?;
+        if parallel_start {
+            crate::system::core_switch::prepare_startup_update(
+                paths, &cfg_yaml, raw, files, remaining(), validate,
+            )?;
+        } else {
+            crate::system::core_switch::update_profile(
+                paths, &cfg_yaml, raw, files, remaining(),
+                new_preset.filter(|p| *p != get_preset(paths)),
+            )?;
+        }
         if let Some(path) = cache { let _ = fs::remove_file(path); }
         println!("Профиль Breeze Core обновлён");
         return Ok(());
@@ -551,6 +497,82 @@ rules:
         );
     }
     println!("Конфиг обновлён успешно!");
+    Ok(())
+}
+
+fn validate_mihomo(
+    paths: &Paths,
+    cfg_yaml: &str,
+    raw: Option<&str>,
+    started: Instant,
+    timeout_override: Option<u64>,
+) -> Result<(), String> {
+    // Validate via mihomo -t in temp directory
+    let work = crate::paths::PrivateDir::new(&env::temp_dir())
+        .map_err(|e| format!("Ошибка создания temp dir: {e}"))?;
+    let work_dir = &work.0;
+    let tmp_cfg = work_dir.join("config.yaml");
+    let tmp_sub = work_dir.join("sub.txt");
+    let test_cfg = if let Some(raw_body) = raw {
+        write_utf8_file(&tmp_sub, raw_body)
+            .map_err(|e| format!("Ошибка записи sub.txt: {e}"))?;
+        let replaced = cfg_yaml.replace(
+            "    path: ./sub.txt",
+            &format!("    path: {}", tmp_sub.to_string_lossy()),
+        );
+        let validate_path = work_dir.join("validate.yaml");
+        write_utf8_file(&validate_path, &replaced)
+            .map_err(|e| format!("Ошибка записи validate.yaml: {e}"))?;
+        validate_path
+    } else {
+        write_utf8_file(&tmp_cfg, cfg_yaml)
+            .map_err(|e| format!("Ошибка записи config.yaml: {e}"))?;
+        tmp_cfg.clone()
+    };
+
+    println!("Проверяю конфиг через mihomo -t...");
+    #[cfg(windows)]
+    let mut cmd = crate::windows::hidden(&paths.mihomo_bin);
+    #[cfg(not(windows))]
+    let mut cmd = Command::new(&paths.mihomo_bin);
+    cmd.env("GOGC", "50").env("GOMEMLIMIT", "64MiB").args(["-t", "-f"])
+        .arg(&test_cfg)
+        .arg("-d")
+        .arg(&paths.cfg_dir);
+    if raw.is_some() {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let existing = env::var("SAFE_PATHS").unwrap_or_default();
+        let combined = if existing.is_empty() {
+            work_dir.to_string_lossy().to_string()
+        } else {
+            format!("{existing}{sep}{}", work_dir.to_string_lossy())
+        };
+        cmd.env("SAFE_PATHS", combined);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Не удалось запустить {} -t: {e}", paths.mihomo_bin.display()))?;
+    let status = if let Some(limit) = timeout_override {
+        loop {
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                break status;
+            }
+            if started.elapsed() >= Duration::from_secs(limit) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Истекло время проверки подписки".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    } else {
+        child.wait().map_err(|e| e.to_string())?
+    };
+    drop(work);
+
+    if !status.success() {
+        return Err("Проверка не прошла! Старый конфиг и ссылка сохранены.".into());
+    }
     Ok(())
 }
 

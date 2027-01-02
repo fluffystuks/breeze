@@ -8,7 +8,7 @@ mod validation;
 #[cfg(any(windows, test))]
 mod windows_process;
 
-pub(crate) use reload::{check_provider_session, update_profile};
+pub(crate) use reload::{check_provider_session, prepare_startup_update, update_profile};
 use validation::prepare;
 pub(crate) use validation::preview;
 pub(super) use validation::validate;
@@ -284,11 +284,13 @@ pub(crate) fn uninstall_helper(paths: &Paths) -> Result<()> {
 
 #[cfg(unix)]
 pub(crate) fn start_meowz(paths: &Paths, restart: bool, cached: bool) -> Result<bool> {
+    let began = std::time::Instant::now();
     let _lock = if restart {
         update_lock(paths)?
     } else {
         crate::config::prepare_meowz_start(paths, cached)?
     };
+    let prepared = began.elapsed();
     if managed(paths)? != Core::MeowZ {
         return Err("Ядро изменилось. Повторите команду.".into());
     }
@@ -315,7 +317,19 @@ pub(crate) fn start_meowz(paths: &Paths, restart: bool, cached: bool) -> Result<
         }
         None => Groups::new(),
     };
-    if let Err(cause) = start_checked(&mut service, Core::MeowZ, &groups) {
+    let launch = std::time::Instant::now();
+    let result = start_checked(&mut service, Core::MeowZ, &groups);
+    if !restart {
+        let _ = crate::paths::write_utf8_file(
+            &paths.cfg_dir.join("breeze-start.log"),
+            &format!(
+                "cached={cached} prepare_ms={} launch_ms={} total_ms={} success={}\n",
+                prepared.as_millis(), launch.elapsed().as_millis(), began.elapsed().as_millis(),
+                result.is_ok()
+            ),
+        );
+    }
+    if let Err(cause) = result {
         return match service.stop(Core::MeowZ) {
             Ok(()) => Err(cause),
             Err(error) => Err(format!("{cause}. Не удалось остановить Breeze Core: {error}")),
@@ -445,6 +459,10 @@ fn start_checked(service: &mut impl Service, core: Core, expected: &Groups) -> R
 
 fn restore_groups(service: &mut impl Service, expected: &Groups) -> Result<()> {
     let current = service.groups()?;
+    // A cold start still checks the catalogue, but has no selections to verify again.
+    if expected.is_empty() {
+        return Ok(());
+    }
     for (name, selection) in expected {
         let found = current.get(name).ok_or("В новом ядре отсутствует группа")?;
         if found.is_some() != selection.is_some() {

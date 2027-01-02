@@ -25,6 +25,46 @@ pub(crate) fn check_provider_session(paths: &Paths, preset: &str) -> Result<()> 
     Ok(())
 }
 
+// Startup holds update.lock. Both checks use private staging directories,
+// and install_profile rechecks that the service is still stopped before commit.
+pub(crate) fn prepare_startup_update(
+    paths: &Paths,
+    yaml: &str,
+    raw: Option<&str>,
+    files: Vec<(std::path::PathBuf, String)>,
+    timeout: Duration,
+    validate_mihomo: impl FnOnce() -> Result<()> + Send,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    let staged = check_both_profiles(validate_mihomo, || {
+        let candidate = meowz::adapt_profile(paths, yaml)?;
+        let remaining = deadline.checked_duration_since(std::time::Instant::now())
+            .ok_or("Истекло время подготовки Breeze Core")?;
+        let (staged, _) = prepare(paths, candidate, &Core::MeowZ.binary(paths), raw, remaining)?;
+        Ok(staged)
+    })?;
+    install_profile(paths, &mut PlatformService(paths), staged, files, None)
+}
+
+fn check_both_profiles<T>(
+    mihomo: impl FnOnce() -> Result<()> + Send,
+    breeze: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    std::thread::scope(|scope| {
+        let check = scope.spawn(mihomo);
+        let staged = breeze();
+        check.join().map_err(|_| "Ошибка потока проверки mihomo")??;
+        staged
+    })
+}
+
+#[test]
+fn startup_requires_both_checks_before_install() {
+    assert_eq!(check_both_profiles(|| Ok(()), || Ok(42)), Ok(42));
+    assert_eq!(check_both_profiles(|| Err("mihomo".into()), || Ok(42)), Err("mihomo".into()));
+    assert_eq!(check_both_profiles(|| Ok(()), || Err::<(), _>("breeze".into())), Err("breeze".into()));
+}
+
 pub(crate) fn update_profile(
     paths: &Paths,
     yaml: &str,
